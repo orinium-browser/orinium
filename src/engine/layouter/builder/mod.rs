@@ -18,7 +18,10 @@ mod layout_fix;
 mod tests;
 
 pub use anchor::{parse_anchor_spec, resolve_anchor_positioning};
-pub use apply::{apply_declaration, blockify_out_of_flow_positioned};
+pub use apply::{
+    apply_declaration, blockify_out_of_flow_positioned, declaration_apply_key,
+    hoisted_font_declaration,
+};
 pub use layout_fix::{
     constrain_auto_grid_track_items, correct_atomic_inline_spacing,
     correct_atomic_inline_spacing_with_info, is_block_layout_child, is_collapsible_whitespace_info,
@@ -594,10 +597,19 @@ pub fn build_layout_and_info_from_snapshot(
             // regardless of whether they came from a stylesheet or the
             // element's inline style. Install inline custom properties before
             // applying stylesheet declarations that may reference them.
-            let inline_declarations = html_node
+            let mut inline_declarations = html_node
                 .get_attr("style")
                 .map(resolve_inline_style)
                 .unwrap_or_default();
+            // Stable sort: the font declaration first, otherwise source order.
+            let hoisted = hoisted_font_declaration(
+                inline_declarations
+                    .iter()
+                    .enumerate()
+                    .map(|(order, (name, _, _))| (name.as_str(), order)),
+            );
+            inline_declarations
+                .sort_by_key(|(name, _, _)| declaration_apply_key(name, 0, hoisted.as_deref()));
             for (name, value, important) in &inline_declarations {
                 if !name.starts_with("--") {
                     continue;
@@ -685,7 +697,14 @@ pub fn build_layout_and_info_from_snapshot(
                 // them in random order, so re-sort by source order to make the
                 // cascade deterministic.
                 let mut candidates: Vec<_> = candidates.values().collect();
-                candidates.sort_by_key(|declaration| declaration.order);
+                let hoisted = hoisted_font_declaration(
+                    candidates
+                        .iter()
+                        .map(|declaration| (declaration.name.as_str(), declaration.order)),
+                );
+                candidates.sort_by_key(|declaration| {
+                    declaration_apply_key(&declaration.name, declaration.order, hoisted.as_deref())
+                });
 
                 for declaration in candidates {
                     if declaration.name.starts_with("--") {
@@ -752,13 +771,13 @@ pub fn build_layout_and_info_from_snapshot(
             // `!important`, which still wins over a non-`!important` inline
             // declaration.
             {
-                for (name, value, important) in inline_declarations {
+                for (name, value, important) in &inline_declarations {
                     if name.starts_with("--") {
                         continue;
                     }
                     let stylesheet_important = candidates
                         .as_ref()
-                        .and_then(|c| c.get(&name))
+                        .and_then(|c| c.get(name.as_str()))
                         .is_some_and(|declaration| declaration.important);
                     if !important && stylesheet_important {
                         continue;
@@ -878,6 +897,15 @@ pub fn build_layout_and_info_from_snapshot(
 
             // Apply animated overrides (runtime overlay) on top of base/inline styles.
             if let Some(overrides) = animated_overrides.get(&stack[top_idx].dom) {
+                let mut overrides: Vec<_> = overrides.iter().collect();
+                let hoisted = hoisted_font_declaration(
+                    overrides
+                        .iter()
+                        .enumerate()
+                        .map(|(order, (name, _))| (name.as_str(), order)),
+                );
+                overrides
+                    .sort_by_key(|(name, _)| declaration_apply_key(name, 0, hoisted.as_deref()));
                 for (name, value) in overrides {
                     let Some(value) = DeclarationResolver::resolve_var(
                         value,
@@ -2514,7 +2542,14 @@ fn build_pseudo_slot(
     // The cascade map is already ordered per-property; re-sort by source order
     // so shorthand/longhand interactions apply deterministically.
     let mut cascade: Vec<_> = declarations.values().collect();
-    cascade.sort_by_key(|declaration| declaration.order);
+    let hoisted = hoisted_font_declaration(
+        cascade
+            .iter()
+            .map(|declaration| (declaration.name.as_str(), declaration.order)),
+    );
+    cascade.sort_by_key(|declaration| {
+        declaration_apply_key(&declaration.name, declaration.order, hoisted.as_deref())
+    });
 
     let mut content: Option<CssValue> = None;
     for declaration in cascade {

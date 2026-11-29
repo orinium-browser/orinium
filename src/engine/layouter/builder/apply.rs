@@ -398,6 +398,51 @@ fn named_grid_lines(value: &CssValue) -> Vec<(String, Vec<usize>)> {
     lines
 }
 
+/// The font declaration a block may apply before the rest of it.
+///
+/// `em` lengths resolve against the element's own `font-size` (CSS 2.1
+/// §4.3.2), wherever the declaration that sets it sits in the block, so that
+/// declaration moves first. Hoisting it past another declaration of the same
+/// property would flip their precedence, so it only happens when neither
+/// `font-size` nor `line-height` — the two properties that decide `em` and
+/// line box heights, and that the `font` shorthand sets — precedes it.
+pub fn hoisted_font_declaration<'a>(
+    declarations: impl Iterator<Item = (&'a str, usize)>,
+) -> Option<String> {
+    let orders: Vec<(&str, usize)> = declarations
+        .filter(|(name, _)| matches!(*name, "font" | "font-size" | "line-height"))
+        .collect();
+    let order_of = |name: &str| {
+        orders
+            .iter()
+            .find(|(other, _)| *other == name)
+            .map(|(_, order)| *order)
+    };
+
+    let font = order_of("font");
+    let font_size = order_of("font-size");
+    let line_height = order_of("line-height");
+
+    if font.is_some_and(|font| {
+        [font_size, line_height]
+            .iter()
+            .flatten()
+            .all(|other| *other > font)
+    }) {
+        return Some("font".to_string());
+    }
+    match font_size {
+        Some(size) if font.is_none_or(|font| font > size) => Some("font-size".to_string()),
+        _ => None,
+    }
+}
+
+/// Sort key ordering a declaration block: the hoisted font declaration first,
+/// then the original source order.
+pub fn declaration_apply_key(name: &str, order: usize, hoisted: Option<&str>) -> (u8, usize) {
+    (u8::from(hoisted != Some(name)), order)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_declaration(
     name: &str,

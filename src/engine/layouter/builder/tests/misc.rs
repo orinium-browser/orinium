@@ -331,3 +331,67 @@ fn shadow_dom_slot_projection_does_not_panic() {
     );
     // If we reach here without panicking, the test passes.
 }
+#[test]
+fn em_margin_uses_the_elements_own_font_size() {
+    // `em` lengths resolve against the element's own `font-size` (CSS 2.1
+    // §4.3.2) even when `font-size` comes later in the same block.
+    let (layout, _) = layout_and_info_for(
+        "<div id=\"a\">x</div><div id=\"b\">y</div>",
+        "body { margin: 0 } div { width: 100px; margin-left: .5em; font-size: 10px }",
+    );
+
+    let child = body_layout_children(&layout)
+        .iter()
+        .find_map(|child| child.node())
+        .expect("block child");
+    assert_eq!(
+        child.style.spacing.margin_left,
+        LengthOrAuto::Length(Length::Px(5.0)),
+        "0.5em of the element's own 10px font, not the parent's 16px"
+    );
+}
+
+#[test]
+fn font_shorthand_keeps_its_source_order_against_line_height() {
+    // `font` also sets `line-height`, and a later declaration of the same
+    // property wins in the cascade. Moving `font` to the front of the block
+    // (to make `em` lengths resolve early) must not flip this.
+    let (mut layout, _) = layout_and_info_for(
+        "<p>x</p><p>y</p>",
+        "body { margin: 0 } p { margin: 0; line-height: 3; font: 20px/1.25 sans-serif }",
+    );
+    ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+
+    let paragraph = body_layout_children(&layout)
+        .iter()
+        .find_map(|child| child.node())
+        .expect("paragraph");
+    assert_eq!(
+        paragraph.layout_box.height_box(),
+        25.0,
+        "the `font` shorthand's `20px/1.25` wins over the earlier `line-height: 3`"
+    );
+}
+
+#[test]
+fn em_lengths_after_a_font_shorthand_use_its_font_size() {
+    // `font: 20px/1.5 ...` also sets `font-size`, so the `1em` padding resolves
+    // to 20px even when the declaration block is applied in source order.
+    let (mut layout, _) = layout_and_info_for(
+        "<p>x</p><div id=\"d\">y</div>",
+        "body { margin: 0 } p { margin: 0 } \
+         div#d { padding-top: 1em; font: 20px/1.5 sans-serif }",
+    );
+    ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+
+    let div = body_layout_children(&layout)
+        .iter()
+        .filter_map(|child| child.node())
+        .last()
+        .expect("div");
+    assert_eq!(
+        div.layout_box.height_box(),
+        50.0,
+        "`1em` of the 20px font plus the 30px line"
+    );
+}
