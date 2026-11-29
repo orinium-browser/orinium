@@ -331,6 +331,7 @@ fn shadow_dom_slot_projection_does_not_panic() {
     );
     // If we reach here without panicking, the test passes.
 }
+
 #[test]
 fn em_margin_uses_the_elements_own_font_size() {
     // `em` lengths resolve against the element's own `font-size` (CSS 2.1
@@ -349,6 +350,108 @@ fn em_margin_uses_the_elements_own_font_size() {
         LengthOrAuto::Length(Length::Px(5.0)),
         "0.5em of the element's own 10px font, not the parent's 16px"
     );
+}
+
+#[test]
+fn img_keeps_its_aspect_ratio_in_inline_layout() {
+    let mut images = std::collections::HashMap::new();
+    let image = crate::engine::renderer_model::Image::from_rgba(200, 100, vec![255; 200 * 100 * 4])
+        .expect("image");
+    images.insert("x.png".to_string(), image);
+
+    let (mut layout, _) = layout_and_info_with_images(
+        "<div><img src=\"x.png\" style=\"width:100px\"></div><div><img src=\"x.png\"></div>",
+        "body { margin: 0 }",
+        &images,
+    );
+    ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+
+    let children = body_layout_children(&layout);
+    let sized = children[0]
+        .node()
+        .and_then(|div| div.children.iter().find_map(|child| child.node()))
+        .expect("img");
+    assert_eq!(sized.layout_box.width_box(), 100.0);
+    assert_eq!(sized.layout_box.height_box(), 50.0);
+
+    let auto = children[1]
+        .node()
+        .and_then(|div| div.children.iter().find_map(|child| child.node()))
+        .expect("img");
+    assert_eq!(auto.layout_box.width_box(), 200.0);
+    assert_eq!(auto.layout_box.height_box(), 100.0);
+}
+
+#[test]
+fn img_derives_the_auto_axis_from_the_definite_one() {
+    let mut images = std::collections::HashMap::new();
+    let image = crate::engine::renderer_model::Image::from_rgba(200, 100, vec![255; 200 * 100 * 4])
+        .expect("image");
+    images.insert("x.png".to_string(), image);
+    let small = crate::engine::renderer_model::Image::from_rgba(40, 20, vec![255; 40 * 20 * 4])
+        .expect("image");
+    images.insert("s.png".to_string(), small);
+
+    let cases = [
+        (
+            "100px",
+            "<img src=\"x.png\" style=\"width:100%\">",
+            (100.0, 50.0),
+        ),
+        (
+            "100px",
+            "<img src=\"x.png\" style=\"height:50px\">",
+            (100.0, 50.0),
+        ),
+        (
+            "100px",
+            "<img src=\"x.png\" style=\"width:100px;padding:10px\">",
+            (120.0, 70.0),
+        ),
+        // A `max-width` alone does not stretch an image that already fits.
+        (
+            "400px",
+            "<img src=\"x.png\" style=\"max-width:100%\">",
+            (200.0, 100.0),
+        ),
+        // A clamped width re-derives the height from the ratio (CSS 2.1 §10.4).
+        (
+            "100px",
+            "<img src=\"x.png\" style=\"max-width:50px\">",
+            (50.0, 25.0),
+        ),
+        (
+            "400px",
+            "<img src=\"x.png\" style=\"width:60%\">",
+            (240.0, 120.0),
+        ),
+        // The element's box is its content box; the line strut must not
+        // stretch an image that is shorter than the line.
+        (
+            "400px",
+            "<img src=\"s.png\" style=\"width:16px\">",
+            (16.0, 8.0),
+        ),
+        ("400px", "<img src=\"s.png\">", (40.0, 20.0)),
+    ];
+
+    for (width, markup, expected) in cases {
+        let (mut layout, _) = layout_and_info_with_images(
+            &format!("<div style=\"width:{width}\">{markup}</div><div><img src=\"x.png\"></div>"),
+            "body { margin: 0 }",
+            &images,
+        );
+        ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+        let img = body_layout_children(&layout)[0]
+            .node()
+            .and_then(|div| div.children.iter().find_map(|child| child.node()))
+            .expect("img");
+        assert_eq!(
+            (img.layout_box.width_box(), img.layout_box.height_box()),
+            expected,
+            "{markup}"
+        );
+    }
 }
 
 #[test]

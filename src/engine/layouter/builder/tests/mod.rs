@@ -189,6 +189,31 @@ fn layout_and_info_for(html: &str, css: &str) -> (LayoutNode, InfoNode) {
     (layout, info)
 }
 
+fn layout_and_info_with_images(
+    html: &str,
+    css: &str,
+    images: &std::collections::HashMap<String, crate::engine::renderer_model::Image>,
+) -> (LayoutNode, InfoNode) {
+    let dom = HtmlParser::new(html).parse();
+    let mut resolved = ResolvedStyles::default();
+    if !css.is_empty() {
+        let sheet = CssParser::new(css).parse().unwrap();
+        resolved.extend(CssResolver::resolve(&sheet));
+    }
+    build_layout_and_info_with_images(
+        &dom.root,
+        &resolved,
+        Arc::new(FallbackTextMeasurer),
+        Arc::new(NullAudioSinkFactory),
+        InheritedCss::default(),
+        ElementChain::default(),
+        ColorScheme::Light,
+        ScriptingMode::default(),
+        (0.0, 0.0),
+        images,
+    )
+}
+
 fn text_content(info: &InfoNode) -> String {
     let mut text = match &info.kind {
         NodeKind::Text { text, .. } => text.clone(),

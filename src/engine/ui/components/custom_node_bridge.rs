@@ -53,6 +53,21 @@ impl CustomNodeBridge {
             auto_behavior: AutoSizeBehavior::ShrinkToFit,
             ..Default::default()
         };
+        if node.preserves_intrinsic_aspect_ratio() {
+            // A replaced element derives its auto axis from the definite one
+            // (CSS 2.1 §10.6.2). Its content box is the element's content box,
+            // so a definite axis becomes `100%` and the intrinsic ratio (or the
+            // intrinsic size when both axes are auto) fills the rest. The
+            // element's own min/max carry over so `max-width: 100%` re-derives
+            // the height (§10.4) instead of just clipping the width.
+            let size = &element_style.size;
+            content_style.size.width = fill_definite_axis(&size.width);
+            content_style.size.height = fill_definite_axis(&size.height);
+            content_style.size.min_width = size.min_width.clone();
+            content_style.size.max_width = size.max_width.clone();
+            content_style.size.min_height = size.min_height.clone();
+            content_style.size.max_height = size.max_height.clone();
+        }
         content_style.box_sizing = Default::default();
         content_style.spacing = Default::default();
         Self::new(node, content_style)
@@ -81,6 +96,23 @@ impl CustomNodeBridge {
             viewport_width,
             viewport_height,
         )
+    }
+}
+
+/// The content-box length for an axis the element sizes.
+///
+/// A percentage becomes `100%`, i.e. the element's content box, which is what
+/// the content box of a replaced element is. Absolute and font-relative lengths
+/// pass through: they are definite on their own, while a percentage height does
+/// not resolve inside a content-sized box (the containing height is unknown).
+/// An `auto` axis stays `auto` so the intrinsic size or the ratio decides it.
+fn fill_definite_axis(axis: &ui_layout::LengthOrAuto) -> ui_layout::LengthOrAuto {
+    match axis {
+        ui_layout::LengthOrAuto::Auto => ui_layout::LengthOrAuto::Auto,
+        ui_layout::LengthOrAuto::Length(ui_layout::Length::Percent(_)) => {
+            ui_layout::LengthOrAuto::Length(ui_layout::Length::Percent(100.0))
+        }
+        _ => axis.clone(),
     }
 }
 

@@ -1054,6 +1054,7 @@ pub fn build_layout_and_info_from_snapshot(
                 // Replaced elements (button/img/input) size by their intrinsic
                 // content when auto-sized, not by filling the containing block.
                 style.size.auto_behavior = AutoSizeBehavior::ShrinkToFit;
+
                 let media_source = html_node.get_attr("src").map(str::to_string).or_else(|| {
                     snapshot
                         .children(stack[top_idx].dom)
@@ -1091,6 +1092,12 @@ pub fn build_layout_and_info_from_snapshot(
                         .expect("registry must handle every tag it reports")
                 });
 
+                if node.preserves_intrinsic_aspect_ratio() {
+                    // The box of a replaced element is its content box, so the
+                    // strut of its own flow must not inflate it: a 16px-wide
+                    // image would otherwise be stretched to the line height.
+                    style.line_height = ui_layout::Length::Px(0.0);
+                }
                 let bridge = CustomNodeBridge::new_content(Arc::clone(&node), &style);
                 let container_opacity = container_style.opacity;
                 let kind = NodeKind::Custom {
