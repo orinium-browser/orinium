@@ -249,10 +249,8 @@ fn correct_atomic_inline_spacing_impl(node: &mut LayoutNode, info: Option<&InfoN
     );
     let mut previous: Option<(f32, f32)> = None;
     let mut line_y: Option<f32> = None;
-    let mut line_start_x = 0.0;
     let mut line_bottom = 0.0;
     let mut line_margin_bottom = 0.0;
-    let mut preceding_block_bottom: Option<(f32, f32)> = None;
 
     for (child_index, child) in node.children.iter_mut().enumerate() {
         let LayoutChild::Node(child) = child else {
@@ -275,46 +273,46 @@ fn correct_atomic_inline_spacing_impl(node: &mut LayoutNode, info: Option<&InfoN
             if line_y.is_none_or(|y| (y - rect.y).abs() >= 0.5) {
                 previous = None;
                 line_y = Some(rect.y);
-                line_start_x = rect.x;
                 line_bottom = rect.bottom();
                 line_margin_bottom = margin_bottom;
             }
 
+            // Horizontal position of a box that starts a line: the line origin
+            // plus its own margin, aligned inside the containing block by
+            // `text-align` (CSS 2.1 §16.2). Child coordinates are relative to
+            // this content origin.
+            let line_origin_x = || {
+                let margin_width = margin_left + rect.width + margin_right;
+                let aligned_x = containing_rect.map_or(rect.x, |containing| {
+                    let free_space = (containing.width - margin_width).max(0.0);
+                    match text_align {
+                        TextAlign::Left => 0.0,
+                        TextAlign::Center => free_space / 2.0,
+                        TextAlign::Right => free_space,
+                    }
+                });
+                aligned_x + margin_left
+            };
+
             let mut desired_x = match previous {
                 Some((right, previous_margin_right)) => right + previous_margin_right + margin_left,
-                None => {
-                    let margin_width = margin_left + rect.width + margin_right;
-                    let aligned_x = containing_rect.map_or(rect.x, |containing| {
-                        let free_space = (containing.width - margin_width).max(0.0);
-                        // Child coordinates are already relative to this content origin.
-                        match text_align {
-                            TextAlign::Left => 0.0,
-                            TextAlign::Center => free_space / 2.0,
-                            TextAlign::Right => free_space,
-                        }
-                    });
-                    aligned_x + margin_left
-                }
+                None => line_origin_x(),
             };
-            // ui_layout positions atomic inline boxes at the line origin but
-            // does not include their vertical margins in that position. The
-            // margin box, rather than the border box, is what participates in
-            // inline formatting (notably a full-width inline-block <main>
-            // placed below a fixed header).
-            let mut desired_y = rect.y + margin_top;
-            if previous.is_none()
-                && let Some((block_bottom, block_margin_bottom)) = preceding_block_bottom
-            {
-                desired_y = desired_y.max(block_bottom + block_margin_bottom + margin_top);
-            }
+            // Vertical placement is left to ui_layout: it starts the line below
+            // the preceding block's bottom margin and applies an atomic
+            // inline's own `margin-top`.
+            let mut desired_y = rect.y;
             let exceeds_line = previous.is_some()
                 && wraps_inline_content
                 && containing_width
                     .is_some_and(|width| desired_x + rect.width + margin_right > width + 0.5);
             if exceeds_line {
-                desired_x = line_start_x + margin_left;
+                // An atomic inline that does not fit moves to the next line and
+                // starts at the line origin (CSS 2.1 §9.4.5), not after the
+                // previous box. It stays on the same ui_layout line for the
+                // grouping above, so following siblings keep following it.
+                desired_x = line_origin_x();
                 desired_y = line_bottom + line_margin_bottom + margin_top;
-                line_y = Some(desired_y);
                 line_bottom = desired_y + rect.height;
                 line_margin_bottom = margin_bottom;
             }
@@ -334,14 +332,6 @@ fn correct_atomic_inline_spacing_impl(node: &mut LayoutNode, info: Option<&InfoN
         } else if matches!(child.layout_box, ui_layout::LayoutBox::BlockBox(_)) {
             previous = None;
             line_y = None;
-            if !child.style.position.kind.is_out_of_flow()
-                && let Some(model) = child.layout_box.iter().next()
-            {
-                preceding_block_bottom = Some((
-                    model.border_box.bottom(),
-                    fixed_nonnegative_px(&child.style.spacing.margin_bottom),
-                ));
-            }
         }
     }
 
