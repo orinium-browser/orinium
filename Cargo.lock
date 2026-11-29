@@ -3142,7 +3142,7 @@ dependencies = [
 [[package]]
 name = "pixi_byte"
 version = "0.1.0"
-source = "git+https://github.com/orinium-browser/pixi_byte?rev=ca966e397280e264cfb668ab1d09256ec451c035#ca966e397280e264cfb668ab1d09256ec451c035"
+source = "git+https://github.com/orinium-browser/pixi_byte?rev=13b61158f8a95c39f510b507e98e4b1e00b021ab#13b61158f8a95c39f510b507e98e4b1e00b021ab"
 dependencies = [
  "fancy-regex",
  "num-bigint 0.5.1",
@@ -4546,9 +4546,9 @@ dependencies = [
 
 [[package]]
 name = "ui_layout"
-version = "0.13.2"
+version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1be8f6ad352cbc703f24f8ad94a92b6f4735c93b3dbab5f9943815ceb6334550"
+checksum = "ee9faf8951ce577eb7e2437aa20fd226068b6e0d7e16d40a5f7673167de739f4"
 
 [[package]]
 name = "unicode-bidi"

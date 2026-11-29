@@ -37,7 +37,7 @@ image = "0.25.10"
 ipc-channel = "0.23.0"
 log = "0.4.32"
 lru = "0.19"
-pixi_byte = { git = "https://github.com/orinium-browser/pixi_byte", rev = "ca966e397280e264cfb668ab1d09256ec451c035" }
+pixi_byte = { git = "https://github.com/orinium-browser/pixi_byte", rev = "13b61158f8a95c39f510b507e98e4b1e00b021ab" }
 pollster = "1.0"
 rustls = { version = "0.23.40", default-features = false, features = ["tls12"] }
 rustls-native-certs = "0.8.4"
@@ -49,7 +49,7 @@ symphonia = { version = "0.6.0", features = ["aac", "flac", "mp3", "vorbis", "wa
 tokio = { version = "1.52", features = ["fs", "io-std", "net", "rt", "time"] }
 tokio-rustls = "0.26.4"
 ttf-parser = "0.25.1"
-ui_layout = "0.13.2"
+ui_layout = "0.13.4"
 url = "2.5"
 wgpu = "30.0.2"
 winit = "0.30.13"
