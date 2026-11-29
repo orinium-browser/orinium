@@ -1059,7 +1059,7 @@ pub(crate) fn create_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     let tag_name = tag_name.trim().to_ascii_lowercase();
     if !is_valid_element_name(&tag_name) {
         return Err(throw_dom_exception(
-            "The tag name provided ('{tag_name}') is not a valid name",
+            &format!("The tag name provided ('{tag_name}') is not a valid name"),
             "InvalidCharacterError",
         ));
     }
