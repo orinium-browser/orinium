@@ -151,14 +151,9 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
     // `shadowRoot instanceof ShadowRoot`; the host hook matches the exposed
     // shadow-root wrapper objects (their `__orinium_is_shadow_root` marker).
     {
+        // The `Node`/`DocumentFragment` interfaces are built later in this
+        // function, so the prototype chain is completed once they exist.
         let shadow_prototype = Rc::new(RefCell::new(JSObject::new()));
-        if let Some(node_prototype) =
-            with_host(engine.vm(), |host| host.node_prototype.clone()).flatten()
-        {
-            shadow_prototype
-                .borrow_mut()
-                .set_prototype(Some(node_prototype));
-        }
         let mut shadow_constructor = JSObject::new();
         // `__call__` makes `typeof ShadowRoot` report "function".
         shadow_constructor.set(
@@ -465,6 +460,17 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
     let _ = with_host_mut(engine.vm(), |host| {
         host.fragment_prototype = Some(Rc::clone(&fragment_prototype));
     });
+    // `ShadowRoot` inherits `DocumentFragment`, so its interface prototype now
+    // chains onto the fragment prototype and through it onto `Node.prototype`.
+    // That is what makes `shadowRoot.getRootNode()`, `contains()` and
+    // `shadowRoot instanceof Node` work.
+    if let Some(shadow_prototype) =
+        with_host(engine.vm(), |host| host.shadow_root_prototype.clone()).flatten()
+    {
+        shadow_prototype
+            .borrow_mut()
+            .set_prototype(Some(Rc::clone(&fragment_prototype)));
+    }
 }
 
 /// Defines the `Document` interface on `document`.

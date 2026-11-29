@@ -2861,11 +2861,23 @@ pub(crate) fn get_owner_document(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JS
 
 /// `Node.getRootNode()`: returns the root of the node's tree
 /// (a document, document fragment, or shadow root).
+///
+/// A shadow root keeps its host element as `parent` in this DOM tree, so the
+/// walk stops at the boundary by default; `{composed: true}` continues through
+/// the host and returns the shadow-including root (usually the document).
 pub(crate) fn node_get_root_node(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(mut node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
     };
+    let composed = args
+        .get(1)
+        .and_then(JSValue::as_object)
+        .map(|options| options.borrow().get("composed").to_boolean())
+        .unwrap_or(false);
     loop {
+        if !composed && matches!(node.borrow().value, HtmlNodeType::ShadowRoot { .. }) {
+            break;
+        }
         let parent = { node.borrow().parent() };
         let Some(parent) = parent else { break };
         node = parent;
