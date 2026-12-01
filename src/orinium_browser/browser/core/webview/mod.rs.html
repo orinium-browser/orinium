@@ -2709,7 +2709,7 @@
 <a href=#2709 id=2709 data-nosnippet>2709</a>    viewport_size: (f32, f32),
 <a href=#2710 id=2710 data-nosnippet>2710</a>    metrics: <span class="kw-2">&amp;mut </span>HashMap&lt;u64, JsLayoutMetrics&gt;,
 <a href=#2711 id=2711 data-nosnippet>2711</a>) {
-<a href=#2712 id=2712 data-nosnippet>2712</a>    <span class="kw">let </span>is_fixed = layout.style.position.kind == ui_layout::Position::Fixed;
+<a href=#2712 id=2712 data-nosnippet>2712</a>    <span class="kw">let </span>is_fixed = layout.style().position.kind == ui_layout::Position::Fixed;
 <a href=#2713 id=2713 data-nosnippet>2713</a>    <span class="kw">let </span>effective_scroll = <span class="kw">if </span>is_fixed {
 <a href=#2714 id=2714 data-nosnippet>2714</a>        (<span class="number">0.0</span>, <span class="number">0.0</span>)
 <a href=#2715 id=2715 data-nosnippet>2715</a>    } <span class="kw">else </span>{
@@ -2728,7 +2728,7 @@
 <a href=#2728 id=2728 data-nosnippet>2728</a>    <span class="comment">// Shift sticky boxes so each specified inset stays within the visible area
 <a href=#2729 id=2729 data-nosnippet>2729</a>    // of the nearest scrollport, matching the renderer's paint offset. Fixed
 <a href=#2730 id=2730 data-nosnippet>2730</a>    // boxes are positioned relative to the viewport and never stick.
-<a href=#2731 id=2731 data-nosnippet>2731</a>    </span><span class="kw">let </span>is_sticky = layout.style.position.kind == ui_layout::Position::Sticky;
+<a href=#2731 id=2731 data-nosnippet>2731</a>    </span><span class="kw">let </span>is_sticky = layout.style().position.kind == ui_layout::Position::Sticky;
 <a href=#2732 id=2732 data-nosnippet>2732</a>    <span class="kw">let </span>sticky_push = <span class="kw">if </span>is_sticky &amp;&amp; !is_fixed {
 <a href=#2733 id=2733 data-nosnippet>2733</a>        layout
 <a href=#2734 id=2734 data-nosnippet>2734</a>            .layout_box
@@ -2904,7 +2904,7 @@
 <a href=#2904 id=2904 data-nosnippet>2904</a></span><span class="kw">fn </span>computed_style_declarations(layout: <span class="kw-2">&amp;</span>LayoutNode, info: <span class="kw-2">&amp;</span>InfoNode) -&gt; Vec&lt;(String, String)&gt; {
 <a href=#2905 id=2905 data-nosnippet>2905</a>    <span class="kw">let </span><span class="kw-2">mut </span>declarations: Vec&lt;(String, String)&gt; = Vec::new();
 <a href=#2906 id=2906 data-nosnippet>2906</a>
-<a href=#2907 id=2907 data-nosnippet>2907</a>    <span class="kw">let </span>layout_style = <span class="kw-2">&amp;</span>layout.style;
+<a href=#2907 id=2907 data-nosnippet>2907</a>    <span class="kw">let </span>layout_style = <span class="kw-2">&amp;</span>layout.style();
 <a href=#2908 id=2908 data-nosnippet>2908</a>    declarations.push((<span class="string">"display"</span>.into(), css_display(layout_style.display)));
 <a href=#2909 id=2909 data-nosnippet>2909</a>    declarations.push((<span class="string">"position"</span>.into(), css_position(layout_style.position.kind)));
 <a href=#2910 id=2910 data-nosnippet>2910</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(box_model) = layout.layout_box.iter().next() {
@@ -4751,8 +4751,8 @@
 <a href=#4751 id=4751 data-nosnippet>4751</a>    /// the builder gives an `&lt;iframe&gt;` by default (the border box is larger
 <a href=#4752 id=4752 data-nosnippet>4752</a>    /// because the UA stylesheet adds a 2px border).
 <a href=#4753 id=4753 data-nosnippet>4753</a>    </span><span class="kw">fn </span>has_300x150_box(node: <span class="kw-2">&amp;</span>LayoutNode) -&gt; bool {
-<a href=#4754 id=4754 data-nosnippet>4754</a>        <span class="kw">let </span>sized = <span class="macro">matches!</span>(node.style.size.width, LengthOrAuto::Length(Length::Px(w)) <span class="kw">if </span>(w - <span class="number">300.0</span>).abs() &lt; <span class="number">0.001</span>)
-<a href=#4755 id=4755 data-nosnippet>4755</a>            &amp;&amp; <span class="macro">matches!</span>(node.style.size.height, LengthOrAuto::Length(Length::Px(h)) <span class="kw">if </span>(h - <span class="number">150.0</span>).abs() &lt; <span class="number">0.001</span>);
+<a href=#4754 id=4754 data-nosnippet>4754</a>        <span class="kw">let </span>sized = <span class="macro">matches!</span>(node.style().size.width, LengthOrAuto::Length(Length::Px(w)) <span class="kw">if </span>(w - <span class="number">300.0</span>).abs() &lt; <span class="number">0.001</span>)
+<a href=#4755 id=4755 data-nosnippet>4755</a>            &amp;&amp; <span class="macro">matches!</span>(node.style().size.height, LengthOrAuto::Length(Length::Px(h)) <span class="kw">if </span>(h - <span class="number">150.0</span>).abs() &lt; <span class="number">0.001</span>);
 <a href=#4756 id=4756 data-nosnippet>4756</a>        sized
 <a href=#4757 id=4757 data-nosnippet>4757</a>            || node
 <a href=#4758 id=4758 data-nosnippet>4758</a>                .children

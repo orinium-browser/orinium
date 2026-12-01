@@ -325,7 +325,7 @@
 <a href=#325 id=325 data-nosnippet>325</a>}
 <a href=#326 id=326 data-nosnippet>326</a>
 <a href=#327 id=327 data-nosnippet>327</a><span class="kw">fn </span>serialize_box_model(target: <span class="kw-2">&amp;</span>LayoutTarget&lt;<span class="lifetime">'_</span>&gt;) -&gt; Value {
-<a href=#328 id=328 data-nosnippet>328</a>    <span class="kw">let </span>spacing = <span class="kw-2">&amp;</span>target.layout.style.spacing;
+<a href=#328 id=328 data-nosnippet>328</a>    <span class="kw">let </span>spacing = <span class="kw-2">&amp;</span>target.layout.style().spacing;
 <a href=#329 id=329 data-nosnippet>329</a>    <span class="macro">json!</span>({
 <a href=#330 id=330 data-nosnippet>330</a>        <span class="string">"margin"</span>: [
 <a href=#331 id=331 data-nosnippet>331</a>            length_text(<span class="kw-2">&amp;</span>spacing.margin_top),
@@ -346,7 +346,7 @@
 <a href=#346 id=346 data-nosnippet>346</a><span class="doccomment">/// Curated layout summary for a node: display/position kind, declared size,
 <a href=#347 id=347 data-nosnippet>347</a>/// scroll state and child count.
 <a href=#348 id=348 data-nosnippet>348</a></span><span class="kw">fn </span>serialize_layout_info(info: <span class="kw-2">&amp;</span>InfoNode, target: <span class="kw-2">&amp;</span>LayoutTarget&lt;<span class="lifetime">'_</span>&gt;) -&gt; Value {
-<a href=#349 id=349 data-nosnippet>349</a>    <span class="kw">let </span>style = <span class="kw-2">&amp;</span>target.layout.style;
+<a href=#349 id=349 data-nosnippet>349</a>    <span class="kw">let </span>style = <span class="kw-2">&amp;</span>target.layout.style();
 <a href=#350 id=350 data-nosnippet>350</a>    <span class="kw">let </span>size = <span class="kw-2">&amp;</span>style.size;
 <a href=#351 id=351 data-nosnippet>351</a>    <span class="kw">let </span>scroll = info.kind.scroll_offsets();
 <a href=#352 id=352 data-nosnippet>352</a>    <span class="macro">json!</span>({

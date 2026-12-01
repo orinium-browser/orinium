@@ -73,8 +73,8 @@
 <a href=#73 id=73 data-nosnippet>73</a>
 <a href=#74 id=74 data-nosnippet>74</a><span class="kw">fn </span>establishes_inline_box_space(layout: <span class="kw-2">&amp;</span>LayoutNode) -&gt; bool {
 <a href=#75 id=75 data-nosnippet>75</a>    is_inline(layout)
-<a href=#76 id=76 data-nosnippet>76</a>        &amp;&amp; layout.style.display.outer() == <span class="prelude-val">Some</span>(ui_layout::OuterDisplay::Inline)
-<a href=#77 id=77 data-nosnippet>77</a>        &amp;&amp; layout.style.display.inner() == <span class="prelude-val">Some</span>(ui_layout::InnerDisplay::FlowRoot)
+<a href=#76 id=76 data-nosnippet>76</a>        &amp;&amp; layout.style().display.outer() == <span class="prelude-val">Some</span>(ui_layout::OuterDisplay::Inline)
+<a href=#77 id=77 data-nosnippet>77</a>        &amp;&amp; layout.style().display.inner() == <span class="prelude-val">Some</span>(ui_layout::InnerDisplay::FlowRoot)
 <a href=#78 id=78 data-nosnippet>78</a>}
 <a href=#79 id=79 data-nosnippet>79</a>
 <a href=#80 id=80 data-nosnippet>80</a><span class="kw">fn </span>child_viewport(
@@ -251,8 +251,8 @@
 <a href=#251 id=251 data-nosnippet>251</a>        }
 <a href=#252 id=252 data-nosnippet>252</a>        <span class="kw">let </span>hit = <span class="kw-2">&amp;</span>path[index];
 <a href=#253 id=253 data-nosnippet>253</a>        <span class="kw">let </span>is_root = step == <span class="number">0</span>;
-<a href=#254 id=254 data-nosnippet>254</a>        <span class="kw">let </span>is_fixed = hit.layout.style.position.kind == Position::Fixed;
-<a href=#255 id=255 data-nosnippet>255</a>        <span class="kw">let </span>is_sticky = hit.layout.style.position.kind == Position::Sticky;
+<a href=#254 id=254 data-nosnippet>254</a>        <span class="kw">let </span>is_fixed = hit.layout.style().position.kind == Position::Fixed;
+<a href=#255 id=255 data-nosnippet>255</a>        <span class="kw">let </span>is_sticky = hit.layout.style().position.kind == Position::Sticky;
 <a href=#256 id=256 data-nosnippet>256</a>        <span class="kw">let </span>shares_parent_layout =
 <a href=#257 id=257 data-nosnippet>257</a>            index + <span class="number">1 </span>&lt; path.len() &amp;&amp; std::ptr::eq(hit.layout, path[index + <span class="number">1</span>].layout);
 <a href=#258 id=258 data-nosnippet>258</a>        <span class="kw">let </span>inline_container = is_inline_container(hit.layout, hit.info);
@@ -494,13 +494,13 @@
 <a href=#494 id=494 data-nosnippet>494</a>    <span class="kw">let </span>inline = is_inline(layout);
 <a href=#495 id=495 data-nosnippet>495</a>    <span class="kw">let </span>inline_container = is_inline_container(layout, info);
 <a href=#496 id=496 data-nosnippet>496</a>
-<a href=#497 id=497 data-nosnippet>497</a>    <span class="kw">let </span>is_fixed = layout.style.position.kind == Position::Fixed;
+<a href=#497 id=497 data-nosnippet>497</a>    <span class="kw">let </span>is_fixed = layout.style().position.kind == Position::Fixed;
 <a href=#498 id=498 data-nosnippet>498</a>    <span class="kw">let </span><span class="kw-2">mut </span>p = point;
 <a href=#499 id=499 data-nosnippet>499</a>    <span class="kw">if </span>is_fixed {
 <a href=#500 id=500 data-nosnippet>500</a>        p.<span class="number">0 </span>-= accumulated_scroll.<span class="number">0</span>;
 <a href=#501 id=501 data-nosnippet>501</a>        p.<span class="number">1 </span>-= accumulated_scroll.<span class="number">1</span>;
 <a href=#502 id=502 data-nosnippet>502</a>    }
-<a href=#503 id=503 data-nosnippet>503</a>    <span class="kw">let </span>is_sticky = layout.style.position.kind == Position::Sticky;
+<a href=#503 id=503 data-nosnippet>503</a>    <span class="kw">let </span>is_sticky = layout.style().position.kind == Position::Sticky;
 <a href=#504 id=504 data-nosnippet>504</a>    <span class="kw">let </span><span class="kw-2">mut </span>sticky_shift = (<span class="number">0.0</span>, <span class="number">0.0</span>);
 <a href=#505 id=505 data-nosnippet>505</a>    <span class="kw">if </span>is_sticky
 <a href=#506 id=506 data-nosnippet>506</a>        &amp;&amp; !is_fixed
@@ -639,13 +639,13 @@
 <a href=#639 id=639 data-nosnippet>639</a>
 <a href=#640 id=640 data-nosnippet>640</a>    <span class="kw">let </span>inline_container = is_inline_container(layout, info);
 <a href=#641 id=641 data-nosnippet>641</a>
-<a href=#642 id=642 data-nosnippet>642</a>    <span class="kw">let </span>is_fixed = layout.style.position.kind == Position::Fixed;
+<a href=#642 id=642 data-nosnippet>642</a>    <span class="kw">let </span>is_fixed = layout.style().position.kind == Position::Fixed;
 <a href=#643 id=643 data-nosnippet>643</a>    <span class="kw">let </span><span class="kw-2">mut </span>p = point;
 <a href=#644 id=644 data-nosnippet>644</a>    <span class="kw">if </span>is_fixed {
 <a href=#645 id=645 data-nosnippet>645</a>        p.<span class="number">0 </span>-= accumulated_scroll.<span class="number">0</span>;
 <a href=#646 id=646 data-nosnippet>646</a>        p.<span class="number">1 </span>-= accumulated_scroll.<span class="number">1</span>;
 <a href=#647 id=647 data-nosnippet>647</a>    }
-<a href=#648 id=648 data-nosnippet>648</a>    <span class="kw">let </span>is_sticky = layout.style.position.kind == Position::Sticky;
+<a href=#648 id=648 data-nosnippet>648</a>    <span class="kw">let </span>is_sticky = layout.style().position.kind == Position::Sticky;
 <a href=#649 id=649 data-nosnippet>649</a>    <span class="kw">if </span>is_sticky
 <a href=#650 id=650 data-nosnippet>650</a>        &amp;&amp; !is_fixed
 <a href=#651 id=651 data-nosnippet>651</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(bm) = layout.layout_box.iter().next()
@@ -785,13 +785,13 @@
 <a href=#785 id=785 data-nosnippet>785</a>    <span class="kw">let </span>inline = is_inline(layout);
 <a href=#786 id=786 data-nosnippet>786</a>    <span class="kw">let </span>inline_container = is_inline_container(layout, info);
 <a href=#787 id=787 data-nosnippet>787</a>
-<a href=#788 id=788 data-nosnippet>788</a>    <span class="kw">let </span>is_fixed = layout.style.position.kind == Position::Fixed;
+<a href=#788 id=788 data-nosnippet>788</a>    <span class="kw">let </span>is_fixed = layout.style().position.kind == Position::Fixed;
 <a href=#789 id=789 data-nosnippet>789</a>    <span class="kw">let </span><span class="kw-2">mut </span>p = point;
 <a href=#790 id=790 data-nosnippet>790</a>    <span class="kw">if </span>is_fixed {
 <a href=#791 id=791 data-nosnippet>791</a>        p.<span class="number">0 </span>-= accumulated_scroll.<span class="number">0</span>;
 <a href=#792 id=792 data-nosnippet>792</a>        p.<span class="number">1 </span>-= accumulated_scroll.<span class="number">1</span>;
 <a href=#793 id=793 data-nosnippet>793</a>    }
-<a href=#794 id=794 data-nosnippet>794</a>    <span class="kw">let </span>is_sticky = layout.style.position.kind == Position::Sticky;
+<a href=#794 id=794 data-nosnippet>794</a>    <span class="kw">let </span>is_sticky = layout.style().position.kind == Position::Sticky;
 <a href=#795 id=795 data-nosnippet>795</a>    <span class="kw">if </span>is_sticky
 <a href=#796 id=796 data-nosnippet>796</a>        &amp;&amp; !is_fixed
 <a href=#797 id=797 data-nosnippet>797</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(bm) = layout.layout_box.iter().next()

@@ -417,7 +417,7 @@
 <a href=#417 id=417 data-nosnippet>417</a>            ctx: <span class="kw-2">&amp;mut </span>AnchorContext,
 <a href=#418 id=418 data-nosnippet>418</a>        ) {
 <a href=#419 id=419 data-nosnippet>419</a>            <span class="kw">let </span>id = info <span class="kw">as </span><span class="kw-2">*const </span>InfoNode <span class="kw">as </span>usize;
-<a href=#420 id=420 data-nosnippet>420</a>            <span class="kw">let </span>kind = layout.style.position.kind;
+<a href=#420 id=420 data-nosnippet>420</a>            <span class="kw">let </span>kind = layout.style().position.kind;
 <a href=#421 id=421 data-nosnippet>421</a>            <span class="kw">let </span>containing_block = <span class="kw">if </span>kind.is_out_of_flow() {
 <a href=#422 id=422 data-nosnippet>422</a>                positioned.last().copied()
 <a href=#423 id=423 data-nosnippet>423</a>            } <span class="kw">else </span>{
@@ -558,10 +558,10 @@
 <a href=#558 id=558 data-nosnippet>558</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(cs) = <span class="kw-2">&amp;</span>container_style {
 <a href=#559 id=559 data-nosnippet>559</a>        <span class="comment">// The inset positions the margin box, so a border edge target is
 <a href=#560 id=560 data-nosnippet>560</a>        // offset by the corresponding margin (`auto` margins stay `0`).
-<a href=#561 id=561 data-nosnippet>561</a>        </span><span class="kw">let </span>margin_top = margin_px(<span class="kw-2">&amp;</span>layout.style.spacing.margin_top);
-<a href=#562 id=562 data-nosnippet>562</a>        <span class="kw">let </span>margin_bottom = margin_px(<span class="kw-2">&amp;</span>layout.style.spacing.margin_bottom);
-<a href=#563 id=563 data-nosnippet>563</a>        <span class="kw">let </span>margin_left = margin_px(<span class="kw-2">&amp;</span>layout.style.spacing.margin_left);
-<a href=#564 id=564 data-nosnippet>564</a>        <span class="kw">let </span>margin_right = margin_px(<span class="kw-2">&amp;</span>layout.style.spacing.margin_right);
+<a href=#561 id=561 data-nosnippet>561</a>        </span><span class="kw">let </span>margin_top = margin_px(<span class="kw-2">&amp;</span>layout.style().spacing.margin_top);
+<a href=#562 id=562 data-nosnippet>562</a>        <span class="kw">let </span>margin_bottom = margin_px(<span class="kw-2">&amp;</span>layout.style().spacing.margin_bottom);
+<a href=#563 id=563 data-nosnippet>563</a>        <span class="kw">let </span>margin_left = margin_px(<span class="kw-2">&amp;</span>layout.style().spacing.margin_left);
+<a href=#564 id=564 data-nosnippet>564</a>        <span class="kw">let </span>margin_right = margin_px(<span class="kw-2">&amp;</span>layout.style().spacing.margin_right);
 <a href=#565 id=565 data-nosnippet>565</a>
 <a href=#566 id=566 data-nosnippet>566</a>        <span class="kw">let </span><span class="kw-2">mut </span>apply = |spec: <span class="kw-2">&amp;</span>AnchorSpec, axis: Axis, edge: Edge| {
 <a href=#567 id=567 data-nosnippet>567</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(entry) =
@@ -1016,7 +1016,7 @@
 <a href=#1016 id=1016 data-nosnippet>1016</a>
 <a href=#1017 id=1017 data-nosnippet>1017</a>        <span class="kw">let </span>anchor_node = block(<span class="macro">vec!</span>[], model(<span class="number">10.0</span>, <span class="number">20.0</span>, <span class="number">100.0</span>, <span class="number">40.0</span>));
 <a href=#1018 id=1018 data-nosnippet>1018</a>        <span class="kw">let </span><span class="kw-2">mut </span>target_node = block(<span class="macro">vec!</span>[], model(<span class="number">10.0</span>, <span class="number">200.0</span>, <span class="number">50.0</span>, <span class="number">30.0</span>));
-<a href=#1019 id=1019 data-nosnippet>1019</a>        target_node.style.spacing.margin_top =
+<a href=#1019 id=1019 data-nosnippet>1019</a>        target_node.style().spacing.margin_top =
 <a href=#1020 id=1020 data-nosnippet>1020</a>            ui_layout::LengthOrAuto::Length(ui_layout::Length::Px(<span class="number">5.0</span>));
 <a href=#1021 id=1021 data-nosnippet>1021</a>        <span class="kw">let </span><span class="kw-2">mut </span>root = block(
 <a href=#1022 id=1022 data-nosnippet>1022</a>            <span class="macro">vec!</span>[
