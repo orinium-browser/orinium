@@ -325,7 +325,7 @@ fn ring_between(outer: &Rect, inner: &Rect) -> [f32; 4] {
 }
 
 fn serialize_box_model(target: &LayoutTarget<'_>) -> Value {
-    let spacing = &target.layout.style.spacing;
+    let spacing = &target.layout.style().spacing;
     json!({
         "margin": [
             length_text(&spacing.margin_top),
@@ -346,7 +346,7 @@ fn serialize_box_model(target: &LayoutTarget<'_>) -> Value {
 /// Curated layout summary for a node: display/position kind, declared size,
 /// scroll state and child count.
 fn serialize_layout_info(info: &InfoNode, target: &LayoutTarget<'_>) -> Value {
-    let style = &target.layout.style;
+    let style = &target.layout.style();
     let size = &style.size;
     let scroll = info.kind.scroll_offsets();
     json!({

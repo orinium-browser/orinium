@@ -1222,8 +1222,8 @@ fn generate_draw_commands_inner(
 
     let mut box_states: Vec<BoxPushState> = Vec::new();
 
-    let is_fixed = layout.style.position.kind == Position::Fixed;
-    let is_sticky = layout.style.position.kind == Position::Sticky;
+    let is_fixed = layout.style().position.kind == Position::Fixed;
+    let is_sticky = layout.style().position.kind == Position::Sticky;
     let is_inline = matches!(layout.layout_box, ui_layout::LayoutBox::InlineBox(_));
 
     // Inline containers that establish their own inline formatting context
@@ -1235,8 +1235,8 @@ fn generate_draw_commands_inner(
     // box's X offset only; Y is already carried by the styled coordinates and
     // must not be offset again. Plain inline boxes never translate.
     let establishes_inline_box_space = is_inline
-        && layout.style.display.outer() == Some(OuterDisplay::Inline)
-        && layout.style.display.inner() == Some(InnerDisplay::FlowRoot);
+        && layout.style().display.outer() == Some(OuterDisplay::Inline)
+        && layout.style().display.inner() == Some(InnerDisplay::FlowRoot);
 
     let flow_root_inline_dx = if establishes_inline_box_space {
         origin.0 - transform_origin.0

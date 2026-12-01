@@ -2709,7 +2709,7 @@ fn collect_js_layout_metrics_inner(
     viewport_size: (f32, f32),
     metrics: &mut HashMap<u64, JsLayoutMetrics>,
 ) {
-    let is_fixed = layout.style.position.kind == ui_layout::Position::Fixed;
+    let is_fixed = layout.style().position.kind == ui_layout::Position::Fixed;
     let effective_scroll = if is_fixed {
         (0.0, 0.0)
     } else {
@@ -2728,7 +2728,7 @@ fn collect_js_layout_metrics_inner(
     // Shift sticky boxes so each specified inset stays within the visible area
     // of the nearest scrollport, matching the renderer's paint offset. Fixed
     // boxes are positioned relative to the viewport and never stick.
-    let is_sticky = layout.style.position.kind == ui_layout::Position::Sticky;
+    let is_sticky = layout.style().position.kind == ui_layout::Position::Sticky;
     let sticky_push = if is_sticky && !is_fixed {
         layout
             .layout_box
@@ -2904,7 +2904,7 @@ fn collect_js_computed_styles_inner(
 fn computed_style_declarations(layout: &LayoutNode, info: &InfoNode) -> Vec<(String, String)> {
     let mut declarations: Vec<(String, String)> = Vec::new();
 
-    let layout_style = &layout.style;
+    let layout_style = &layout.style();
     declarations.push(("display".into(), css_display(layout_style.display)));
     declarations.push(("position".into(), css_position(layout_style.position.kind)));
     if let Some(box_model) = layout.layout_box.iter().next() {
@@ -4751,8 +4751,8 @@ mod tests {
     /// the builder gives an `<iframe>` by default (the border box is larger
     /// because the UA stylesheet adds a 2px border).
     fn has_300x150_box(node: &LayoutNode) -> bool {
-        let sized = matches!(node.style.size.width, LengthOrAuto::Length(Length::Px(w)) if (w - 300.0).abs() < 0.001)
-            && matches!(node.style.size.height, LengthOrAuto::Length(Length::Px(h)) if (h - 150.0).abs() < 0.001);
+        let sized = matches!(node.style().size.width, LengthOrAuto::Length(Length::Px(w)) if (w - 300.0).abs() < 0.001)
+            && matches!(node.style().size.height, LengthOrAuto::Length(Length::Px(h)) if (h - 150.0).abs() < 0.001);
         sized
             || node
                 .children

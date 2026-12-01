@@ -417,7 +417,7 @@ impl AnchorContext {
             ctx: &mut AnchorContext,
         ) {
             let id = info as *const InfoNode as usize;
-            let kind = layout.style.position.kind;
+            let kind = layout.style().position.kind;
             let containing_block = if kind.is_out_of_flow() {
                 positioned.last().copied()
             } else {
@@ -558,10 +558,10 @@ fn resolve_node(
     if let Some(cs) = &container_style {
         // The inset positions the margin box, so a border edge target is
         // offset by the corresponding margin (`auto` margins stay `0`).
-        let margin_top = margin_px(&layout.style.spacing.margin_top);
-        let margin_bottom = margin_px(&layout.style.spacing.margin_bottom);
-        let margin_left = margin_px(&layout.style.spacing.margin_left);
-        let margin_right = margin_px(&layout.style.spacing.margin_right);
+        let margin_top = margin_px(&layout.style().spacing.margin_top);
+        let margin_bottom = margin_px(&layout.style().spacing.margin_bottom);
+        let margin_left = margin_px(&layout.style().spacing.margin_left);
+        let margin_right = margin_px(&layout.style().spacing.margin_right);
 
         let mut apply = |spec: &AnchorSpec, axis: Axis, edge: Edge| {
             let Some(entry) =
@@ -1016,7 +1016,7 @@ mod tests {
 
         let anchor_node = block(vec![], model(10.0, 20.0, 100.0, 40.0));
         let mut target_node = block(vec![], model(10.0, 200.0, 50.0, 30.0));
-        target_node.style.spacing.margin_top =
+        target_node.style().spacing.margin_top =
             ui_layout::LengthOrAuto::Length(ui_layout::Length::Px(5.0));
         let mut root = block(
             vec![

@@ -2899,10 +2899,10 @@ mod tests {
         runtime.run_script(
             r#"
             const target = document.getElementById("target");
-            target.style.backgroundColor = "red";
-            target.style.setProperty("--accent", "blue");
-            target.style.marginTop = "4px";
-            target.style.removeProperty("background-color");
+            target.style().backgroundColor = "red";
+            target.style().setProperty("--accent", "blue");
+            target.style().marginTop = "4px";
+            target.style().removeProperty("background-color");
             "#,
             None,
         );

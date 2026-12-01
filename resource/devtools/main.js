@@ -118,7 +118,7 @@
 
   function setEmpty(view, empty) {
     if (emptyNotes[view]) {
-      emptyNotes[view].style.display = empty ? "" : "none";
+      emptyNotes[view].style().display = empty ? "" : "none";
     }
   }
 
@@ -578,8 +578,10 @@
     var tabs = detailTabsEl.getElementsByClassName("detail-tab");
     for (var i = 0; i < tabs.length; i += 1) {
       var tabName = tabs[i].getAttribute("data-tab");
-      if ((tabName === "trace" || tabName === "sources") &&
-          tabs[i].getAttribute("class").indexOf("active") !== -1) {
+      if (
+        (tabName === "trace" || tabName === "sources") &&
+        tabs[i].getAttribute("class").indexOf("active") !== -1
+      ) {
         return tabs[i].getAttribute("class").indexOf("active") !== -1;
       }
     }
@@ -589,8 +591,10 @@
   function isConsoleActive() {
     var tabs = detailTabsEl.getElementsByClassName("detail-tab");
     for (var i = 0; i < tabs.length; i += 1) {
-      if (tabs[i].getAttribute("data-tab") === "console" &&
-          tabs[i].getAttribute("class").indexOf("active") !== -1) {
+      if (
+        tabs[i].getAttribute("data-tab") === "console" &&
+        tabs[i].getAttribute("class").indexOf("active") !== -1
+      ) {
         return true;
       }
     }
@@ -604,8 +608,10 @@
       consoleLastTraceSeq = entry.seq;
       if (entry.kind !== "console") continue;
       var level = (entry.label || "console.log").replace("console.", "");
-      appendConsoleEntry(level === "error" || level === "warn" ? "error" : "result",
-        (entry.label || "console.log") + ": " + (entry.detail || ""));
+      appendConsoleEntry(
+        level === "error" || level === "warn" ? "error" : "result",
+        (entry.label || "console.log") + ": " + (entry.detail || ""),
+      );
     }
   }
 
@@ -636,8 +642,13 @@
       var title = document.createElement("div");
       title.setAttribute("class", "trace-active-title");
       title.textContent =
-        "[" + item.kind + "] " + item.label +
-        "  " + (item.elapsedMs || 0).toFixed(1) + "ms";
+        "[" +
+        item.kind +
+        "] " +
+        item.label +
+        "  " +
+        (item.elapsedMs || 0).toFixed(1) +
+        "ms";
       box.appendChild(title);
 
       if (item.detail) {
@@ -668,7 +679,9 @@
   function renderTrace(data) {
     traceEnabled = !!data.enabled;
     traceToggleEl.textContent = traceEnabled ? "Pause" : "Record";
-    var status = data.total + " events" +
+    var status =
+      data.total +
+      " events" +
       (data.dropped ? " · " + data.dropped + " dropped" : "");
     if (data.active && data.active.length) {
       status += " · " + data.active.length + " running";
@@ -676,7 +689,11 @@
       status += " · " + data.pendingTasks + " queued";
     }
     traceStatusEl.textContent = status;
-    renderActive(data.active || [], data.pendingTasks || 0, !!data.timerInFlight);
+    renderActive(
+      data.active || [],
+      data.pendingTasks || 0,
+      !!data.timerInFlight,
+    );
     var events = data.events || [];
     renderSources(events);
     var precedingSource = null;
@@ -699,26 +716,52 @@
           return;
         }
         var row = document.createElement("button");
-        row.setAttribute("class", "trace-row" + (entry.error ? " trace-error" : ""));
-        row.textContent = "#" + entry.seq + "  " + entry.atMs.toFixed(1) + "ms  [" +
-          entry.kind + "] " + (entry.error ? "ERROR: " + entry.error + "  |  " : "") +
-          entry.label + "  " + (entry.detail || "") +
+        row.setAttribute(
+          "class",
+          "trace-row" + (entry.error ? " trace-error" : ""),
+        );
+        row.textContent =
+          "#" +
+          entry.seq +
+          "  " +
+          entry.atMs.toFixed(1) +
+          "ms  [" +
+          entry.kind +
+          "] " +
+          (entry.error ? "ERROR: " + entry.error + "  |  " : "") +
+          entry.label +
+          "  " +
+          (entry.detail || "") +
           (entry.error ? " — " + entry.error : "") +
           (entry.durationUs ? "  " + entry.durationUs + "µs" : "");
         row.onclick = function () {
-          traceDetailEl.textContent = [
-            entry.error ? "Error: " + entry.error : "",
-            typeof entry.programCounter === "number"
-              ? "Bytecode position: " + entry.programCounter : "",
-            entry.stack && entry.stack.length ? "Stack:\n" + entry.stack.join("\n") : "",
-            entry.variables && entry.variables.length
-              ? "Variables:\n" + entry.variables.map(function (pair) {
-                  return pair[0] + " = " + pair[1];
-                }).join("\n") : "",
-            entry.source ? (entry.sourceIsFallback
-              ? "Source (last evaluated script; callback source unavailable):\n"
-              : "Source:\n") + entry.source : "",
-          ].filter(Boolean).join("\n\n") || entry.detail || entry.label;
+          traceDetailEl.textContent =
+            [
+              entry.error ? "Error: " + entry.error : "",
+              typeof entry.programCounter === "number"
+                ? "Bytecode position: " + entry.programCounter
+                : "",
+              entry.stack && entry.stack.length
+                ? "Stack:\n" + entry.stack.join("\n")
+                : "",
+              entry.variables && entry.variables.length
+                ? "Variables:\n" +
+                  entry.variables
+                    .map(function (pair) {
+                      return pair[0] + " = " + pair[1];
+                    })
+                    .join("\n")
+                : "",
+              entry.source
+                ? (entry.sourceIsFallback
+                    ? "Source (last evaluated script; callback source unavailable):\n"
+                    : "Source:\n") + entry.source
+                : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n") ||
+            entry.detail ||
+            entry.label;
         };
         traceEventsEl.appendChild(row);
         if (entry.label === "caught async exception") {
@@ -743,11 +786,11 @@
       var button = document.createElement("button");
       button.setAttribute("class", "source-row");
       button.textContent = entry.label + " — " + entry.detail;
-      button.onclick = function (source, label) {
+      button.onclick = (function (source, label) {
         return function () {
           sourceDetailEl.textContent = "// " + label + "\n" + source;
         };
-      }(entry.source, entry.label);
+      })(entry.source, entry.label);
       sourceListEl.appendChild(button);
     }
   }
@@ -763,7 +806,8 @@
       sourceEntries = {};
       sourceListEl.textContent = "";
       sourceDetailEl.textContent = "No JavaScript source recorded yet.";
-      traceDetailEl.textContent = "Select an event to inspect its stack and source.";
+      traceDetailEl.textContent =
+        "Select an event to inspect its stack and source.";
       renderTrace({ enabled: data.enabled, total: 0, dropped: 0, events: [] });
     });
   };
@@ -778,18 +822,28 @@
 
   function pollConsoleResult(id, source, attempts) {
     attempts = attempts || 0;
-    call("getConsoleResult", { id: id }).then(function (data) {
-      if (data.done) {
-        var value = String(data.value);
-        appendConsoleEntry(value.indexOf("Uncaught ") === 0 ? "error" : "result", value);
-      } else if (attempts >= 100) {
-        appendConsoleEntry("error", "Console evaluation timed out: " + source);
-      } else {
-        setTimeout(function () { pollConsoleResult(id, source, attempts + 1); }, 50);
-      }
-    }).catch(function (error) {
-      appendConsoleEntry("error", error.message);
-    });
+    call("getConsoleResult", { id: id })
+      .then(function (data) {
+        if (data.done) {
+          var value = String(data.value);
+          appendConsoleEntry(
+            value.indexOf("Uncaught ") === 0 ? "error" : "result",
+            value,
+          );
+        } else if (attempts >= 100) {
+          appendConsoleEntry(
+            "error",
+            "Console evaluation timed out: " + source,
+          );
+        } else {
+          setTimeout(function () {
+            pollConsoleResult(id, source, attempts + 1);
+          }, 50);
+        }
+      })
+      .catch(function (error) {
+        appendConsoleEntry("error", error.message);
+      });
   }
 
   document.getElementById("console-form").onsubmit = function (event) {
@@ -799,11 +853,13 @@
     consoleInputEl.value = "";
     appendConsoleEntry("prompt", "> " + source);
     var id = ++consoleRequestId;
-    call("evaluate", { id: id, source: source }).then(function () {
-      pollConsoleResult(id, source);
-    }).catch(function (error) {
-      appendConsoleEntry("error", error.message);
-    });
+    call("evaluate", { id: id, source: source })
+      .then(function () {
+        pollConsoleResult(id, source);
+      })
+      .catch(function (error) {
+        appendConsoleEntry("error", error.message);
+      });
     return false;
   };
 
@@ -822,9 +878,11 @@
     if (tabName) {
       activateTab(tabName);
       if (tabName === "console") {
-        call("getTrace").then(function (data) {
-          renderConsoleTrace(data.events || []);
-        }).catch(function () {});
+        call("getTrace")
+          .then(function (data) {
+            renderConsoleTrace(data.events || []);
+          })
+          .catch(function () {});
       }
     }
   };

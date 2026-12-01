@@ -73,8 +73,8 @@ fn node_style(info: &InfoNode) -> ContainerStyle {
 
 fn establishes_inline_box_space(layout: &LayoutNode) -> bool {
     is_inline(layout)
-        && layout.style.display.outer() == Some(ui_layout::OuterDisplay::Inline)
-        && layout.style.display.inner() == Some(ui_layout::InnerDisplay::FlowRoot)
+        && layout.style().display.outer() == Some(ui_layout::OuterDisplay::Inline)
+        && layout.style().display.inner() == Some(ui_layout::InnerDisplay::FlowRoot)
 }
 
 fn child_viewport(
@@ -251,8 +251,8 @@ fn local_pointer_coords(path: &HitPath<'_>, target: usize, x: f32, y: f32) -> (f
         }
         let hit = &path[index];
         let is_root = step == 0;
-        let is_fixed = hit.layout.style.position.kind == Position::Fixed;
-        let is_sticky = hit.layout.style.position.kind == Position::Sticky;
+        let is_fixed = hit.layout.style().position.kind == Position::Fixed;
+        let is_sticky = hit.layout.style().position.kind == Position::Sticky;
         let shares_parent_layout =
             index + 1 < path.len() && std::ptr::eq(hit.layout, path[index + 1].layout);
         let inline_container = is_inline_container(hit.layout, hit.info);
@@ -494,13 +494,13 @@ fn hit_test_inner<'a>(
     let inline = is_inline(layout);
     let inline_container = is_inline_container(layout, info);
 
-    let is_fixed = layout.style.position.kind == Position::Fixed;
+    let is_fixed = layout.style().position.kind == Position::Fixed;
     let mut p = point;
     if is_fixed {
         p.0 -= accumulated_scroll.0;
         p.1 -= accumulated_scroll.1;
     }
-    let is_sticky = layout.style.position.kind == Position::Sticky;
+    let is_sticky = layout.style().position.kind == Position::Sticky;
     let mut sticky_shift = (0.0, 0.0);
     if is_sticky
         && !is_fixed
@@ -639,13 +639,13 @@ fn hit_test_popup_inner<'a>(
 
     let inline_container = is_inline_container(layout, info);
 
-    let is_fixed = layout.style.position.kind == Position::Fixed;
+    let is_fixed = layout.style().position.kind == Position::Fixed;
     let mut p = point;
     if is_fixed {
         p.0 -= accumulated_scroll.0;
         p.1 -= accumulated_scroll.1;
     }
-    let is_sticky = layout.style.position.kind == Position::Sticky;
+    let is_sticky = layout.style().position.kind == Position::Sticky;
     if is_sticky
         && !is_fixed
         && let Some(bm) = layout.layout_box.iter().next()
@@ -785,13 +785,13 @@ fn scroll_at_inner(
     let inline = is_inline(layout);
     let inline_container = is_inline_container(layout, info);
 
-    let is_fixed = layout.style.position.kind == Position::Fixed;
+    let is_fixed = layout.style().position.kind == Position::Fixed;
     let mut p = point;
     if is_fixed {
         p.0 -= accumulated_scroll.0;
         p.1 -= accumulated_scroll.1;
     }
-    let is_sticky = layout.style.position.kind == Position::Sticky;
+    let is_sticky = layout.style().position.kind == Position::Sticky;
     if is_sticky
         && !is_fixed
         && let Some(bm) = layout.layout_box.iter().next()

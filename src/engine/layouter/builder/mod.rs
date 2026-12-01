@@ -1789,18 +1789,18 @@ pub fn build_layout_and_info_from_snapshot(
                                 resolve_named_grid_placement(child, info, named_lines);
                             }
                             resolve_named_grid_area(child, &style.grid_template_areas);
-                            resolve_grid_end_line(&mut child.style.grid_column, columns);
-                            resolve_grid_end_line(&mut child.style.grid_row, rows);
+                            resolve_grid_end_line(&mut child.style_mut().grid_column, columns);
+                            resolve_grid_end_line(&mut child.style_mut().grid_row, rows);
                         }
                     }
                 }
                 for child in &mut all_layout {
                     if let LayoutChild::Node(child) = child
-                        && child.style.display.outer() == Some(OuterDisplay::Inline)
-                        && !child.style.position.kind.is_out_of_flow()
-                        && let Display::OutsideInner { inner, .. } = child.style.display
+                        && child.style().display.outer() == Some(OuterDisplay::Inline)
+                        && !child.style().position.kind.is_out_of_flow()
+                        && let Display::OutsideInner { inner, .. } = child.style().display
                     {
-                        child.style.display = Display::OutsideInner {
+                        child.style_mut().display = Display::OutsideInner {
                             outer: OuterDisplay::Block,
                             inner,
                         };
@@ -2220,7 +2220,7 @@ fn neighbour(
                 if matches!(
                     child,
                     LayoutChild::Node(node)
-                        if node.style.display == Display::None
+                        if node.style().display == Display::None
                 ) {
                     continue;
                 }
@@ -2228,7 +2228,7 @@ fn neighbour(
                 return if matches!(
                     child,
                     LayoutChild::Node(node)
-                        if node.style.display.outer() == Some(OuterDisplay::Block)
+                        if node.style().display.outer() == Some(OuterDisplay::Block)
                 ) {
                     Neighbour::Block
                 } else {
@@ -2304,13 +2304,13 @@ fn resolve_named_grid_placement(
         && let Some((_, positions)) = line_names.iter().find(|(line, _)| line == name)
         && let Some(position) = positions.first()
     {
-        node.style.grid_column.start = Some(*position);
+        node.style_mut().grid_column.start = Some(*position);
     }
     if let Some(name) = &style.grid_column_end_name
         && let Some((_, positions)) = line_names.iter().find(|(line, _)| line == name)
         && let Some(position) = positions.last()
     {
-        node.style.grid_column.end = GridPlacementEnd::Line(*position);
+        node.style_mut().grid_column.end = GridPlacementEnd::Line(*position);
     }
 }
 
@@ -2323,7 +2323,7 @@ fn resolve_grid_end_line(placement: &mut GridPlacement, track_count: usize) {
 }
 
 fn resolve_named_grid_area(node: &mut LayoutNode, areas: &[Vec<String>]) {
-    let Some(name) = node.style.grid_area.as_deref() else {
+    let Some(name) = node.style().grid_area.as_deref() else {
         return;
     };
     let mut min_column = usize::MAX;
@@ -2343,15 +2343,15 @@ fn resolve_named_grid_area(node: &mut LayoutNode, areas: &[Vec<String>]) {
     if min_column == usize::MAX {
         return;
     }
-    node.style.grid_column = GridPlacement {
+    node.style_mut().grid_column = GridPlacement {
         start: Some(min_column + 1),
         end: GridPlacementEnd::Line(max_column + 2),
     };
-    node.style.grid_row = GridPlacement {
+    node.style_mut().grid_row = GridPlacement {
         start: Some(min_row + 1),
         end: GridPlacementEnd::Line(max_row + 2),
     };
-    node.style.grid_area = None;
+    node.style_mut().grid_area = None;
 }
 
 // ── Text normalization ──────────────────────────────────────────────────────

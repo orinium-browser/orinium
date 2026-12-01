@@ -4547,8 +4547,7 @@ dependencies = [
 [[package]]
 name = "ui_layout"
 version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee9faf8951ce577eb7e2437aa20fd226068b6e0d7e16d40a5f7673167de739f4"
+source = "git+https://github.com/098orin/ui_layout-rs?rev=79488f8ca6f21cb458cad8dbdf91b6c3e96fccf5#79488f8ca6f21cb458cad8dbdf91b6c3e96fccf5"
 
 [[package]]
 name = "unicode-bidi"

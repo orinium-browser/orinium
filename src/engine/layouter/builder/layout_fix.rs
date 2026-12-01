@@ -29,9 +29,9 @@ pub fn is_collapsible_whitespace_info(info: &InfoNode, white_space: WhiteSpace) 
 /// flex/grid wrapper).
 pub fn is_block_layout_child(child: &LayoutChild) -> bool {
     child.node().is_some_and(|node| {
-        node.style.display.outer() == Some(OuterDisplay::Block)
-            || (node.style.display.inner() == Some(InnerDisplay::FlowRoot)
-                && node.style.size.auto_behavior == AutoSizeBehavior::ShrinkToFit)
+        node.style().display.outer() == Some(OuterDisplay::Block)
+            || (node.style().display.inner() == Some(InnerDisplay::FlowRoot)
+                && node.style().size.auto_behavior == AutoSizeBehavior::ShrinkToFit)
     })
 }
 
@@ -58,30 +58,29 @@ pub fn constrain_auto_grid_track_items(node: &mut LayoutNode) -> bool {
     changed |= stretch_fraction_rows_to_min_height(node);
     changed |= include_constrained_grid_item_height(node);
 
-    if node.style.display.inner() != Some(InnerDisplay::Grid)
-        || node.style.grid_template_columns.is_empty()
+    if node.style().display.inner() != Some(InnerDisplay::Grid)
+        || node.style().grid_template_columns.is_empty()
     {
         return changed;
     }
 
     let mut item_index = 0usize;
+    let grid_template_columns = node.style().grid_template_columns.clone();
     for child in &mut node.children {
         let LayoutChild::Node(child) = child else {
             continue;
         };
-        if child.style.display == Display::None || child.style.position.kind.is_out_of_flow() {
+        if child.style().display == Display::None || child.style().position.kind.is_out_of_flow() {
             continue;
         }
 
-        let auto_track = node
-            .style
-            .grid_template_columns
+        let auto_track = grid_template_columns
             .get(item_index)
             .is_some_and(|track| matches!(track, GridTrack::Breadth(LengthOrAuto::Auto)));
         item_index += 1;
-        let self_aligned = child.style.spacing.margin_left == LengthOrAuto::Auto
-            || child.style.spacing.margin_right == LengthOrAuto::Auto;
-        if (!auto_track && !self_aligned) || child.style.size.width != LengthOrAuto::Auto {
+        let self_aligned = child.style().spacing.margin_left == LengthOrAuto::Auto
+            || child.style().spacing.margin_right == LengthOrAuto::Auto;
+        if (!auto_track && !self_aligned) || child.style().size.width != LengthOrAuto::Auto {
             continue;
         }
 
@@ -90,7 +89,7 @@ pub fn constrain_auto_grid_track_items(node: &mut LayoutNode) -> bool {
         };
         let intrinsic_width = model.children_box.width.max(0.0);
         if intrinsic_width > 0.0 && intrinsic_width + 0.5 < model.content_box.width {
-            child.style.size.width = LengthOrAuto::Length(Length::Px(intrinsic_width));
+            child.style_mut().size.width = LengthOrAuto::Length(Length::Px(intrinsic_width));
             changed = true;
         }
     }
@@ -105,8 +104,8 @@ pub fn constrain_auto_grid_track_items(node: &mut LayoutNode) -> bool {
 /// the laid-out item extent to grow the auto-sized grid, then let the normal
 /// second layout pass recompute downstream positions.
 fn include_constrained_grid_item_height(node: &mut LayoutNode) -> bool {
-    if node.style.display.inner() != Some(InnerDisplay::Grid)
-        || node.style.size.height != LengthOrAuto::Auto
+    if node.style().display.inner() != Some(InnerDisplay::Grid)
+        || node.style().size.height != LengthOrAuto::Auto
     {
         return false;
     }
@@ -124,11 +123,11 @@ fn include_constrained_grid_item_height(node: &mut LayoutNode) -> bool {
         .iter()
         .filter_map(LayoutChild::node)
         .filter(|child| {
-            child.style.display != Display::None
-                && !child.style.position.kind.is_out_of_flow()
-                && (child.style.size.height != LengthOrAuto::Auto
-                    || child.style.size.min_height != LengthOrAuto::Auto
-                    || child.style.size.max_height != LengthOrAuto::Auto)
+            child.style().display != Display::None
+                && !child.style().position.kind.is_out_of_flow()
+                && (child.style().size.height != LengthOrAuto::Auto
+                    || child.style().size.min_height != LengthOrAuto::Auto
+                    || child.style().size.max_height != LengthOrAuto::Auto)
         })
         .filter_map(|child| {
             child
@@ -140,7 +139,7 @@ fn include_constrained_grid_item_height(node: &mut LayoutNode) -> bool {
         .fold(current_height, f32::max);
 
     if required_height > current_height + 0.5 {
-        node.style.size.height = LengthOrAuto::Length(Length::Px(required_height));
+        node.style_mut().size.height = LengthOrAuto::Length(Length::Px(required_height));
         true
     } else {
         false
@@ -154,10 +153,10 @@ fn include_constrained_grid_item_height(node: &mut LayoutNode) -> bool {
 /// the same height constraint when the current grid tracks leave unused
 /// space. Keeping the original length preserves viewport-relative sizing.
 fn stretch_fraction_rows_to_min_height(node: &mut LayoutNode) -> bool {
-    if node.style.display.inner() != Some(InnerDisplay::Grid)
-        || node.style.size.height != LengthOrAuto::Auto
+    if node.style().display.inner() != Some(InnerDisplay::Grid)
+        || node.style().size.height != LengthOrAuto::Auto
         || !node
-            .style
+            .style()
             .grid_template_rows
             .iter()
             .any(|track| matches!(track, GridTrack::Flex(factor) if *factor > 0.0))
@@ -165,7 +164,7 @@ fn stretch_fraction_rows_to_min_height(node: &mut LayoutNode) -> bool {
         return false;
     }
 
-    let LengthOrAuto::Length(min_height) = &node.style.size.min_height else {
+    let LengthOrAuto::Length(min_height) = &node.style().size.min_height else {
         return false;
     };
     let Some(model) = node.layout_box.iter().next() else {
@@ -175,7 +174,7 @@ fn stretch_fraction_rows_to_min_height(node: &mut LayoutNode) -> bool {
         return false;
     }
 
-    node.style.size.height = LengthOrAuto::Length(min_height.clone());
+    node.style_mut().size.height = LengthOrAuto::Length(min_height.clone());
     true
 }
 
@@ -194,22 +193,22 @@ pub fn stretch_single_implicit_grid_column(node: &mut LayoutNode) {
         }
     }
 
-    if node.style.display.inner() != Some(InnerDisplay::Grid)
-        || !node.style.grid_template_columns.is_empty()
-        || !node.style.grid_template_areas.is_empty()
+    if node.style().display.inner() != Some(InnerDisplay::Grid)
+        || !node.style().grid_template_columns.is_empty()
+        || !node.style().grid_template_areas.is_empty()
     {
         return;
     }
 
     let auto_placed_items_only = node.children.iter().all(|child| {
         child.node().is_none_or(|child| {
-            child.style.display == Display::None
-                || child.style.position.kind.is_out_of_flow()
-                || child.style.grid_column == GridPlacement::default()
+            child.style().display == Display::None
+                || child.style().position.kind.is_out_of_flow()
+                || child.style().grid_column == GridPlacement::default()
         })
     });
     if auto_placed_items_only {
-        node.style.grid_template_columns = vec![GridTrack::MinMax(
+        node.style_mut().grid_template_columns = vec![GridTrack::MinMax(
             Box::new(GridTrack::Breadth(LengthOrAuto::Auto)),
             Box::new(GridTrack::Flex(1.0)),
         )];
@@ -244,7 +243,7 @@ fn correct_atomic_inline_spacing_impl(node: &mut LayoutNode, info: Option<&InfoN
         })
         .unwrap_or_default();
     let wraps_inline_content = matches!(
-        node.style.display.inner(),
+        node.style().display.inner(),
         Some(InnerDisplay::Flow | InnerDisplay::FlowRoot)
     );
     let mut previous: Option<(f32, f32)> = None;
@@ -260,15 +259,15 @@ fn correct_atomic_inline_spacing_impl(node: &mut LayoutNode, info: Option<&InfoN
         let child_info = info.and_then(|info| info.children.get(child_index));
         correct_atomic_inline_spacing_impl(child, child_info);
 
-        let is_atomic_inline = child.style.display.outer() == Some(OuterDisplay::Inline)
-            && child.style.display.inner() != Some(InnerDisplay::Flow);
+        let is_atomic_inline = child.style().display.outer() == Some(OuterDisplay::Inline)
+            && child.style().display.inner() != Some(InnerDisplay::Flow);
 
         if is_atomic_inline && let Some(model) = child.layout_box.iter().next() {
             let rect = model.border_box;
-            let margin_left = fixed_nonnegative_px(&child.style.spacing.margin_left);
-            let margin_right = fixed_nonnegative_px(&child.style.spacing.margin_right);
-            let margin_top = fixed_nonnegative_px(&child.style.spacing.margin_top);
-            let margin_bottom = fixed_nonnegative_px(&child.style.spacing.margin_bottom);
+            let margin_left = fixed_nonnegative_px(&child.style().spacing.margin_left);
+            let margin_right = fixed_nonnegative_px(&child.style().spacing.margin_right);
+            let margin_top = fixed_nonnegative_px(&child.style().spacing.margin_top);
+            let margin_bottom = fixed_nonnegative_px(&child.style().spacing.margin_bottom);
 
             if line_y.is_none_or(|y| (y - rect.y).abs() >= 0.5) {
                 previous = None;
@@ -345,8 +344,8 @@ fn correct_atomic_inline_spacing_impl(node: &mut LayoutNode, info: Option<&InfoN
 /// block children. Grow the inline container's width to accommodate the
 /// widest child's margin box.
 fn expand_auto_inline_width_to_children(node: &mut LayoutNode) {
-    if node.style.display.outer() != Some(OuterDisplay::Inline)
-        || node.style.size.width != LengthOrAuto::Auto
+    if node.style().display.outer() != Some(OuterDisplay::Inline)
+        || node.style().size.width != LengthOrAuto::Auto
     {
         return;
     }
@@ -357,7 +356,7 @@ fn expand_auto_inline_width_to_children(node: &mut LayoutNode) {
         .filter_map(LayoutChild::node)
         .filter_map(|child| {
             child.layout_box.iter().next().map(|model| {
-                model.border_box.right() + fixed_nonnegative_px(&child.style.spacing.margin_right)
+                model.border_box.right() + fixed_nonnegative_px(&child.style().spacing.margin_right)
             })
         })
         .fold(0.0, f32::max);
@@ -451,36 +450,36 @@ pub fn refresh_missing_text_layout_results(
 /// margins against that column so items are horizontally centered or
 /// right-aligned.
 fn correct_single_row_grid_inline_alignment(node: &mut LayoutNode) {
-    if node.style.display.inner() != Some(InnerDisplay::Grid) {
+    if node.style().display.inner() != Some(InnerDisplay::Grid) {
         return;
     }
     let Some(content_box) = node.layout_box.iter().next().map(|model| model.content_box) else {
         return;
     };
-    let column_gap = fixed_nonnegative_px(&node.style.column_gap);
+    let column_gap = fixed_nonnegative_px(&node.style().column_gap);
     let item_indices: Vec<usize> = node
         .children
         .iter()
         .enumerate()
         .filter_map(|(index, child)| {
             child.node().and_then(|child| {
-                (child.style.display != Display::None
-                    && !child.style.position.kind.is_out_of_flow())
+                (child.style().display != Display::None
+                    && !child.style().position.kind.is_out_of_flow())
                 .then_some(index)
             })
         })
         .collect();
-    let one_column = node.style.grid_template_columns.len() == 1
+    let one_column = node.style().grid_template_columns.len() == 1
         && item_indices.iter().all(|index| {
             node.children[*index]
                 .node()
-                .is_some_and(|child| child.style.grid_column == GridPlacement::default())
+                .is_some_and(|child| child.style().grid_column == GridPlacement::default())
         });
     if one_column {
         for index in item_indices {
             let child = node.children[index].node_mut().expect("grid item");
-            let left_auto = child.style.spacing.margin_left == LengthOrAuto::Auto;
-            let right_auto = child.style.spacing.margin_right == LengthOrAuto::Auto;
+            let left_auto = child.style().spacing.margin_left == LengthOrAuto::Auto;
+            let right_auto = child.style().spacing.margin_right == LengthOrAuto::Auto;
             if !left_auto && !right_auto {
                 continue;
             }
@@ -498,7 +497,7 @@ fn correct_single_row_grid_inline_alignment(node: &mut LayoutNode) {
         return;
     }
 
-    if item_indices.len() > node.style.grid_template_columns.len() {
+    if item_indices.len() > node.style().grid_template_columns.len() {
         return;
     }
 
@@ -510,8 +509,8 @@ fn correct_single_row_grid_inline_alignment(node: &mut LayoutNode) {
             .map(|model| model.border_box.x - column_gap)
             .unwrap_or(content_box.width);
         let child = node.children[index].node_mut().expect("grid item");
-        let left_auto = child.style.spacing.margin_left == LengthOrAuto::Auto;
-        let right_auto = child.style.spacing.margin_right == LengthOrAuto::Auto;
+        let left_auto = child.style().spacing.margin_left == LengthOrAuto::Auto;
+        let right_auto = child.style().spacing.margin_right == LengthOrAuto::Auto;
         if !left_auto && !right_auto {
             continue;
         }

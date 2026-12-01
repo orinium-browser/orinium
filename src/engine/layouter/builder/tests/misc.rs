@@ -346,7 +346,7 @@ fn em_margin_uses_the_elements_own_font_size() {
         .find_map(|child| child.node())
         .expect("block child");
     assert_eq!(
-        child.style.spacing.margin_left,
+        child.style().spacing.margin_left,
         LengthOrAuto::Length(Length::Px(5.0)),
         "0.5em of the element's own 10px font, not the parent's 16px"
     );

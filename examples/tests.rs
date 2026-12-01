@@ -771,13 +771,13 @@ fn dump_dom_layout_node(
     let indent = "|   ".repeat(depth);
     let connector = if depth == 0 { "" } else { "|-- " };
     println!("{indent}{connector}{}", dom_node_label(info, dom_labels));
-    println!("{indent}|   display={:?}", layout.style.display);
+    println!("{indent}|   display={:?}", layout.style().display);
     println!(
         "{indent}|   margin: left={:?}, top={:?}, right={:?}, bottom={:?}",
-        layout.style.spacing.margin_left,
-        layout.style.spacing.margin_top,
-        layout.style.spacing.margin_right,
-        layout.style.spacing.margin_bottom
+        layout.style().spacing.margin_left,
+        layout.style().spacing.margin_top,
+        layout.style().spacing.margin_right,
+        layout.style().spacing.margin_bottom
     );
     dump_layout_box_geometry(&layout.layout_box, &indent);
     let child_parent_content_origin = layout.layout_box.iter().next().map_or(
