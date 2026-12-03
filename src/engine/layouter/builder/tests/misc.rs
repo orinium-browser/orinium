@@ -490,7 +490,7 @@ fn em_lengths_after_a_font_shorthand_use_its_font_size() {
     let div = body_layout_children(&layout)
         .iter()
         .filter_map(|child| child.node())
-        .last()
+        .next_back()
         .expect("div");
     assert_eq!(
         div.layout_box.height_box(),

@@ -1016,7 +1016,7 @@ mod tests {
 
         let anchor_node = block(vec![], model(10.0, 20.0, 100.0, 40.0));
         let mut target_node = block(vec![], model(10.0, 200.0, 50.0, 30.0));
-        target_node.style().spacing.margin_top =
+        target_node.style_mut().spacing.margin_top =
             ui_layout::LengthOrAuto::Length(ui_layout::Length::Px(5.0));
         let mut root = block(
             vec![

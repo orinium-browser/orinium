@@ -1509,14 +1509,13 @@ pub(crate) fn replace_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
     }
     // Dispatch slotchange on the new child's assigned slot (if different).
     let new_slot = find_node_assigned_slot(&new_child);
-    if let Some(slot) = &new_slot {
-        if old_slot
+    if let Some(slot) = &new_slot
+        && old_slot
             .as_ref()
             .map(|s| !Rc::ptr_eq(s, slot))
             .unwrap_or(true)
-        {
-            let _ = dispatch_slotchange(vm, slot);
-        }
+    {
+        let _ = dispatch_slotchange(vm, slot);
     }
     if let Some(dom_id) = node_dom_id(&old_child_value) {
         fire_disconnected_callback(vm, dom_id);
@@ -2146,13 +2145,13 @@ fn dispatch_at_phase(
         .set("eventPhase".to_string(), JSValue::from_number(phase as f64));
 
     // Retarget `target` when crossing a shadow boundary for non-composed events.
-    if phase != 2 {
-        if let Some(retarget) = retarget_target {
-            event.borrow_mut().set(
-                "target".to_string(),
-                JSValue::from_object(Rc::clone(retarget)),
-            );
-        }
+    if phase != 2
+        && let Some(retarget) = retarget_target
+    {
+        event.borrow_mut().set(
+            "target".to_string(),
+            JSValue::from_object(Rc::clone(retarget)),
+        );
     }
 
     let dom_id = node_dom_id(&current_js).unwrap_or(0);
@@ -2310,10 +2309,10 @@ pub(crate) fn collect_slots(
     output: &mut Vec<crate::engine::tree::NodeRef<crate::engine::html::HtmlNodeType>>,
 ) {
     let b = node.borrow();
-    if let crate::engine::html::HtmlNodeType::Element { tag_name, .. } = &b.value {
-        if tag_name.eq_ignore_ascii_case("slot") {
-            output.push(Rc::clone(node));
-        }
+    if let crate::engine::html::HtmlNodeType::Element { tag_name, .. } = &b.value
+        && tag_name.eq_ignore_ascii_case("slot")
+    {
+        output.push(Rc::clone(node));
     }
     for child in b.children() {
         collect_slots(child, output);
@@ -2351,17 +2350,14 @@ fn set_element_slot(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let old_slot = find_node_assigned_slot(&node);
 
     let mut b = node.borrow_mut();
-    match &mut b.value {
-        crate::engine::html::HtmlNodeType::Element { attributes, .. } => {
-            attributes.retain(|a| a.name != "slot");
-            if !value_str.is_empty() {
-                attributes.push(crate::engine::html::parser::OwnedAttribute {
-                    name: "slot".to_string(),
-                    value: value_str.to_string(),
-                });
-            }
+    if let crate::engine::html::HtmlNodeType::Element { attributes, .. } = &mut b.value {
+        attributes.retain(|a| a.name != "slot");
+        if !value_str.is_empty() {
+            attributes.push(crate::engine::html::parser::OwnedAttribute {
+                name: "slot".to_string(),
+                value: value_str.to_string(),
+            });
         }
-        _ => {}
     }
     drop(b);
 
@@ -2369,17 +2365,17 @@ fn set_element_slot(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let new_slot = find_node_assigned_slot(&node);
 
     // Dispatch `slotchange` on affected slots.
-    let old_ptr = old_slot.as_ref().map(|s| Rc::as_ptr(s) as *const _);
-    let new_ptr = new_slot.as_ref().map(|s| Rc::as_ptr(s) as *const _);
-    if let Some(old) = &old_slot {
-        if old_ptr != new_ptr {
-            let _ = dispatch_slotchange(vm, old);
-        }
+    let old_ptr = old_slot.as_ref().map(|s| Rc::as_ptr(s).cast::<*const ()>());
+    let new_ptr = new_slot.as_ref().map(|s| Rc::as_ptr(s).cast::<*const ()>());
+    if let Some(old) = &old_slot
+        && old_ptr != new_ptr
+    {
+        let _ = dispatch_slotchange(vm, old);
     }
-    if let Some(new) = &new_slot {
-        if new_ptr != old_ptr {
-            let _ = dispatch_slotchange(vm, new);
-        }
+    if let Some(new) = &new_slot
+        && new_ptr != old_ptr
+    {
+        let _ = dispatch_slotchange(vm, new);
     }
 
     Ok(JSValue::undefined())
@@ -2446,9 +2442,7 @@ fn find_node_assigned_slot(
         }
     };
 
-    let Some(shadow_root) = shadow_root else {
-        return None;
-    };
+    let shadow_root = shadow_root?;
 
     find_assigned_slot_internal(&shadow_root, slot_name)
 }
@@ -2465,23 +2459,22 @@ fn find_assigned_slot_internal(
     if let Some(name) = slot_name {
         for slot in &slots {
             let b = slot.borrow();
-            if let crate::engine::html::HtmlNodeType::Element { attributes, .. } = &b.value {
-                if attributes
+            if let crate::engine::html::HtmlNodeType::Element { attributes, .. } = &b.value
+                && attributes
                     .iter()
                     .any(|a| a.name == "name" && a.value == name)
-                {
-                    return Some(Rc::clone(slot));
-                }
+            {
+                return Some(Rc::clone(slot));
             }
         }
         None
     } else {
         for slot in &slots {
             let b = slot.borrow();
-            if let crate::engine::html::HtmlNodeType::Element { attributes, .. } = &b.value {
-                if !attributes.iter().any(|a| a.name == "name") {
-                    return Some(Rc::clone(slot));
-                }
+            if let crate::engine::html::HtmlNodeType::Element { attributes, .. } = &b.value
+                && !attributes.iter().any(|a| a.name == "name")
+            {
+                return Some(Rc::clone(slot));
             }
         }
         None

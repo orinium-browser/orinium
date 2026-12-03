@@ -651,7 +651,7 @@ impl Parser {
     fn parse_at_rule(&mut self) -> ParseResult<CssNode> {
         // 1. consume '@' token
         let at_name = if let Token::AtKeyword(name) = self.consume_token() {
-            name.clone()
+            name
         } else {
             return Err(ParserError {
                 kind: ParserErrorKind::UnexpectedToken {
@@ -845,9 +845,8 @@ impl Parser {
                                 self.consume_token();
                             }
                             Token::Ident(name) => {
-                                selectors.push(KeyframeSelector(CssValue::Keyword(
-                                    name.clone().clone().into(),
-                                )));
+                                selectors
+                                    .push(KeyframeSelector(CssValue::Keyword(name.clone().into())));
                                 self.consume_token();
                             }
                             Token::Number(n) => {
@@ -996,7 +995,7 @@ impl Parser {
         *cursor = start;
 
         let name = match &tokens[*cursor] {
-            Token::Ident(s) => s.clone().clone(),
+            Token::Ident(s) => s.clone(),
             _ => {
                 return Err(ParserError {
                     kind: ParserErrorKind::UnexpectedToken {
@@ -1039,7 +1038,7 @@ impl Parser {
                 if let Some(value) = Self::try_parse_at_query_value(tokens, cursor)? {
                     return Ok(Some(AtQuery::Range {
                         left: None,
-                        name: name.clone(),
+                        name,
                         right: Some((operator, value)),
                     }));
                 }
@@ -1063,7 +1062,7 @@ impl Parser {
         Self::skip_at_query_whitespace(tokens, cursor);
 
         let name = match tokens.get(*cursor) {
-            Some(Token::Ident(name)) => name.clone().clone(),
+            Some(Token::Ident(name)) => name.clone(),
             _ => {
                 *cursor = start;
                 return Ok(None);
@@ -1272,7 +1271,7 @@ impl Parser {
                     });
 
                     if sel.tag.is_none() {
-                        sel.tag = Some(name.clone());
+                        sel.tag = Some(name);
                     }
 
                     self.consume_token();
@@ -1288,7 +1287,7 @@ impl Parser {
                         pseudo_classes: vec![],
                         pseudo_element: None,
                     });
-                    sel.id = Some(id.clone());
+                    sel.id = Some(id);
                     self.consume_token();
                 }
 
@@ -1304,7 +1303,7 @@ impl Parser {
                             pseudo_classes: vec![],
                             pseudo_element: None,
                         });
-                        sel.classes.push(class.clone());
+                        sel.classes.push(class);
                     }
                 }
 
@@ -1316,8 +1315,8 @@ impl Parser {
                         let name_token = self.consume_token();
                         let is_function = matches!(name_token, Token::Function(_));
                         let name = match name_token {
-                            Token::Ident(n) => n.clone(),
-                            Token::Function(n) => n.clone(),
+                            Token::Ident(n) => n,
+                            Token::Function(n) => n,
                             _ => {
                                 // Not a valid pseudo-element name; skip.
                                 continue;
@@ -1459,10 +1458,10 @@ impl Parser {
                                     pseudo_classes: vec![],
                                     pseudo_element: None,
                                 });
-                                sel.pseudo_element = Some(name.clone());
+                                sel.pseudo_element = Some(name);
                                 continue;
                             }
-                            Token::Ident(name) => Some(PseudoClass::Simple(name.clone())),
+                            Token::Ident(name) => Some(PseudoClass::Simple(name)),
                             Token::Function(name) => {
                                 if self.peek_token() == &Token::Delim('(') {
                                     self.consume_token();
@@ -1535,7 +1534,7 @@ impl Parser {
                     }
 
                     let name = match self.consume_token() {
-                        Token::Ident(name) => name.clone(),
+                        Token::Ident(name) => name,
                         _ => continue,
                     };
 
@@ -1583,7 +1582,7 @@ impl Parser {
                         }
 
                         match self.consume_token() {
-                            Token::Ident(value) | Token::String(value) => Some(value.clone()),
+                            Token::Ident(value) | Token::String(value) => Some(value),
                             _ => continue,
                         }
                     };
@@ -1954,7 +1953,7 @@ impl Parser {
             log::debug!(target: "CssParser", "parse_tokens_to_css_value: token={:?}", token);
 
             match token {
-                Token::Ident(s) => values.push(CssValue::Keyword(s.clone().into())),
+                Token::Ident(s) => values.push(CssValue::Keyword(s.into())),
 
                 Token::Delim(',') => {
                     // Preserve comma as a Separator so consumers can split
@@ -2008,11 +2007,11 @@ impl Parser {
 
                 Token::Number(n) => values.push(CssValue::Number(n)),
 
-                Token::String(s) => values.push(CssValue::String(s.clone())),
+                Token::String(s) => values.push(CssValue::String(s)),
 
                 Token::Url(raw) => values.push(CssValue::Function(
                     "url".to_string(),
-                    vec![vec![CssValue::String(raw.clone())]],
+                    vec![vec![CssValue::String(raw)]],
                 )),
 
                 Token::Dimension(value, unit) => {
@@ -2042,7 +2041,7 @@ impl Parser {
                     values.push(CssValue::Length(value, unit));
                 }
 
-                Token::Hash(s) => values.push(CssValue::Color(s.clone())),
+                Token::Hash(s) => values.push(CssValue::Color(s)),
 
                 Token::Function(name) => {
                     // () の中を、外側の括弧を除いて集める
@@ -2071,7 +2070,7 @@ impl Parser {
                     let args = Self::parse_function_arguments(func_tokens)
                         .map_err(|e| e.with_context("parse function args"))?;
 
-                    values.push(CssValue::Function(name.clone(), args));
+                    values.push(CssValue::Function(name, args));
                 }
 
                 _ => continue,

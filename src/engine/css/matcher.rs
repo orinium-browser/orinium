@@ -914,7 +914,7 @@ mod tests {
         // Only the shadow tree that projects the element may style it.
         assert!(selector.matches_in_scope(&chain([projected.clone()]), Some(1)));
         assert!(!selector.matches_in_scope(&chain([projected.clone()]), Some(2)));
-        assert!(!selector.matches_in_scope(&chain([projected.clone()]), None));
+        assert!(!selector.matches_in_scope(&chain([projected]), None));
         assert!(!selector.matches_in_scope(&chain([unprojected]), Some(1)));
         assert!(!selector.matches_in_scope(&chain([wrong_class]), Some(1)));
     }

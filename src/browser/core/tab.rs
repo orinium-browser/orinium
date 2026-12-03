@@ -1183,26 +1183,27 @@ mod tests {
             let (layout, info) = tab.layout_and_info().unwrap();
 
             // Find the select custom node in the layout tree and its box position.
+            type BoxInfo<'a> = (f32, f32, f32, f32, &'a Arc<dyn CustomNode>);
             fn find_custom_box<'a>(
                 layout: &'a ui_layout::LayoutNode,
                 info: &'a InfoNode,
-            ) -> Option<(f32, f32, f32, f32, &'a Arc<dyn CustomNode>)> {
-                if let NodeKind::Custom { node, .. } = &info.kind {
-                    if let Some(bm) = layout.layout_box.iter().next() {
-                        let (x, y, w, h) = (
-                            bm.content_box.x,
-                            bm.content_box.y,
-                            bm.border_box.width,
-                            bm.border_box.height,
-                        );
-                        return Some((x, y, w, h, &node));
-                    }
+            ) -> Option<BoxInfo<'a>> {
+                if let NodeKind::Custom { node, .. } = &info.kind
+                    && let Some(bm) = layout.layout_box.iter().next()
+                {
+                    let (x, y, w, h) = (
+                        bm.content_box.x,
+                        bm.content_box.y,
+                        bm.border_box.width,
+                        bm.border_box.height,
+                    );
+                    return Some((x, y, w, h, node));
                 }
                 for (child_layout, child_info) in layout.children.iter().zip(&info.children) {
-                    if let Some(child_node) = child_layout.node() {
-                        if let Some(result) = find_custom_box(child_node, child_info) {
-                            return Some(result);
-                        }
+                    if let Some(child_node) = child_layout.node()
+                        && let Some(result) = find_custom_box(child_node, child_info)
+                    {
+                        return Some(result);
                     }
                 }
                 None

@@ -66,7 +66,7 @@ fn svg_raster_cache() -> &'static Mutex<LruCache<u64, RasterResult>> {
 #[cfg(test)]
 thread_local! {
     static RASTERIZE_CALLS: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
+        const { std::sync::atomic::AtomicU64::new(0) };
 }
 
 fn hash_svg_bytes(svg: &[u8], target_size: Option<(u32, u32)>) -> u64 {

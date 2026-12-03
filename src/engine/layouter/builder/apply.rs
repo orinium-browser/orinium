@@ -2371,12 +2371,11 @@ pub fn apply_declaration(
                 style.grid_column = GridPlacement::default();
                 container_style.grid_column_start_name = Some(format!("{area}-start"));
                 container_style.grid_column_end_name = Some(format!("{area}-end"));
-            } else if let Some(placement) = parse_grid_placement(value) {
+            } else {
+                let placement = parse_grid_placement(value)?;
                 style.grid_column = placement;
                 container_style.grid_column_start_name = None;
                 container_style.grid_column_end_name = None;
-            } else {
-                return None;
             }
         }
 

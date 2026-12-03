@@ -124,7 +124,7 @@ impl Tokenizer {
     pub fn new(input: &str) -> Self {
         let input: Vec<char> = input.chars().collect();
 
-        let current = input.get(0).copied();
+        let current = input.first().copied();
 
         Self {
             input,

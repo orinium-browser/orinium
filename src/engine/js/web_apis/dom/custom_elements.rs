@@ -377,12 +377,12 @@ pub(crate) fn upgrade_custom_element(
         return;
     };
 
-    if let Some(class_proto) = custom_element_class_prototype(definition) {
-        if let Some(element) = with_host(vm, |host| host.objects.get(&dom_id).cloned()).flatten() {
-            element
-                .borrow_mut()
-                .set_prototype(Some(Rc::clone(&class_proto)));
-        }
+    if let Some(class_proto) = custom_element_class_prototype(definition)
+        && let Some(element) = with_host(vm, |host| host.objects.get(&dom_id).cloned()).flatten()
+    {
+        element
+            .borrow_mut()
+            .set_prototype(Some(Rc::clone(&class_proto)));
     }
 
     let should_construct = element_val
@@ -400,10 +400,10 @@ pub(crate) fn upgrade_custom_element(
         })
         .unwrap_or(false);
 
-    if should_construct {
-        if let Err(err) = vm.call(definition.constructor.clone(), element_val, vec![]) {
-            log::info!("JS error in custom element constructor: {}", err);
-        }
+    if should_construct
+        && let Err(err) = vm.call(definition.constructor.clone(), element_val, vec![])
+    {
+        log::info!("JS error in custom element constructor: {}", err);
     }
 
     fire_lifecycle_callback(vm, dom_id, |d| d.connected_callback.clone());

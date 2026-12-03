@@ -91,7 +91,7 @@ fn css_supports(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
 
     // `CSS.supports("display: flex")` — single condition-text form.
     if text.contains(':') {
-        return Ok(JSValue::from_bool(supports_condition_text(&text)));
+        return Ok(JSValue::from_bool(supports_condition_text(text)));
     }
 
     // `CSS.supports(property, value)` — two-argument form.
@@ -100,7 +100,7 @@ fn css_supports(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         Some(v) => v,
         None => return Ok(JSValue::from_bool(false)),
     };
-    Ok(JSValue::from_bool(supports_property_value(&text, &value)))
+    Ok(JSValue::from_bool(supports_property_value(text, value)))
 }
 
 /// `CSS.supports(conditionText)` — parses "property: value" and checks.
@@ -234,8 +234,7 @@ fn is_css_color(value: &str) -> bool {
         return false;
     }
     // Hex colors: #rgb, #rgba, #rrggbb, #rrggbbaa
-    if v.starts_with('#') {
-        let rest = &v[1..];
+    if let Some(rest) = v.strip_prefix('#') {
         return !rest.is_empty()
             && rest.chars().all(|c| c.is_ascii_hexdigit())
             && matches!(rest.len(), 3 | 4 | 6 | 8);

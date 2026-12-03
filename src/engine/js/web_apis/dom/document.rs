@@ -762,10 +762,7 @@ pub(crate) fn add_document_event_listener(vm: &mut VM, args: Vec<JSValue>) -> JS
         .unwrap_or(false);
     let signal = options.as_ref().map(|object| object.borrow().get("signal"));
 
-    let signal_aborted = signal
-        .as_ref()
-        .map(|signal| signal_is_aborted(signal))
-        .unwrap_or(false);
+    let signal_aborted = signal.as_ref().map(signal_is_aborted).unwrap_or(false);
 
     let _ = with_host_mut(vm, |host| {
         if signal_aborted {
@@ -796,7 +793,7 @@ pub(crate) fn add_document_event_listener(vm: &mut VM, args: Vec<JSValue>) -> JS
         let handler = JSValue::from_bound_function(BoundFunctionData::new(
             JSValue::from_native_function(remove_document_event_listener),
             JSValue::undefined(),
-            vec![JSValue::from_string(event_type.clone()), listener.clone()],
+            vec![JSValue::from_string(event_type), listener],
         ));
         let add_listener = signal_rc.borrow().get("addEventListener");
         if is_callable(&add_listener) {
@@ -2170,13 +2167,12 @@ fn find_element_by_id_within(
 ) -> Option<NodeRef<HtmlNodeType>> {
     let mut stack = vec![Rc::clone(root)];
     while let Some(current) = stack.pop() {
-        if let HtmlNodeType::Element { attributes, .. } = &current.borrow().value {
-            if attributes
+        if let HtmlNodeType::Element { attributes, .. } = &current.borrow().value
+            && attributes
                 .iter()
                 .any(|attr| attr.name == "id" && attr.value == id)
-            {
-                return Some(Rc::clone(&current));
-            }
+        {
+            return Some(Rc::clone(&current));
         }
         for child in current.borrow().children().iter().rev() {
             if !matches!(child.borrow().value, HtmlNodeType::ShadowRoot { .. }) {
@@ -2828,7 +2824,7 @@ fn slot_has_instance(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
                 .as_object()
                 .and_then(|c| c.borrow().get("prototype").as_object());
             if let Some(proto) = proto {
-                let mut current = Some(object.clone());
+                let mut current = Some(Rc::clone(&object));
                 while let Some(obj) = current {
                     if Rc::ptr_eq(&obj, &proto) {
                         return true;
@@ -2841,12 +2837,10 @@ fn slot_has_instance(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
             // `slot_prototype` (e.g. objects exposed before `install_document`).
             if let Some(node) =
                 crate::engine::js::common::dom_node(vm, &JSValue::from_object(object))
-            {
-                if let crate::engine::html::HtmlNodeType::Element { tag_name, .. } =
+                && let crate::engine::html::HtmlNodeType::Element { tag_name, .. } =
                     &node.borrow().value
-                {
-                    return tag_name.eq_ignore_ascii_case("slot");
-                }
+            {
+                return tag_name.eq_ignore_ascii_case("slot");
             }
             false
         })
@@ -2890,15 +2884,12 @@ fn set_slot_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     with_host_mut(vm, |host| {
         if let Some(node) = host.refs.get(&dom_id).and_then(|w| w.upgrade()) {
             let mut b = node.borrow_mut();
-            match &mut b.value {
-                crate::engine::html::HtmlNodeType::Element { attributes, .. } => {
-                    attributes.retain(|a| a.name != "name");
-                    attributes.push(crate::engine::html::parser::OwnedAttribute {
-                        name: "name".to_string(),
-                        value: value_str.to_string(),
-                    });
-                }
-                _ => {}
+            if let crate::engine::html::HtmlNodeType::Element { attributes, .. } = &mut b.value {
+                attributes.retain(|a| a.name != "name");
+                attributes.push(crate::engine::html::parser::OwnedAttribute {
+                    name: "name".to_string(),
+                    value: value_str.to_string(),
+                });
             }
         }
     });
@@ -3041,10 +3032,10 @@ fn range_collapse(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         JSError::TypeError("Range.collapse called on incompatible receiver".to_string())
     })?;
     let to_start = args.get(1).map(|v| v.to_boolean()).unwrap_or(false);
-    let start_container = range.borrow().get("startContainer").clone();
-    let start_offset = range.borrow().get("startOffset").clone();
-    let end_container = range.borrow().get("endContainer").clone();
-    let end_offset = range.borrow().get("endOffset").clone();
+    let start_container = range.borrow().get("startContainer");
+    let start_offset = range.borrow().get("startOffset");
+    let end_container = range.borrow().get("endContainer");
+    let end_offset = range.borrow().get("endOffset");
     if to_start {
         range
             .borrow_mut()

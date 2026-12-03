@@ -868,7 +868,7 @@ fn svg_content_cache() -> &'static Mutex<LruCache<NodeId, (u64, SvgContent)>> {
 #[cfg(test)]
 thread_local! {
     static COLLECT_SVG_MISSES: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
+        const { std::sync::atomic::AtomicU64::new(0) };
 }
 
 /// Hashes everything about the SVG subtree that affects its collected content:

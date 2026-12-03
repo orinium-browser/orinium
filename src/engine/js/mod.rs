@@ -806,7 +806,7 @@ impl JsRuntime {
                 Rc::clone(&document),
             );
             if let Err(err) = self.engine.call(
-                entry.listener.clone(),
+                entry.listener,
                 JSValue::from_object(Rc::clone(&document)),
                 vec![JSValue::from_object(event)],
             ) {
@@ -872,11 +872,9 @@ impl JsRuntime {
         }
 
         for entry in listeners {
-            if let Some(error) = self.call_load_handler(
-                &window_object,
-                entry.listener.clone(),
-                "window load listener",
-            ) {
+            if let Some(error) =
+                self.call_load_handler(&window_object, entry.listener, "window load listener")
+            {
                 first_error.get_or_insert(error);
             }
         }

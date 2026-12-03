@@ -763,7 +763,7 @@ pub fn build_layout_and_info_from_snapshot(
                 *counter_state.entry(name.clone()).or_insert(0) += amount;
             }
             // Persist updated counter state on the frame so children inherit it.
-            stack[top_idx].counter_state = counter_state.clone();
+            stack[top_idx].counter_state.clone_from(&counter_state);
 
             // Apply the element's inline `style` attribute. Inline styles are
             // author-origin declarations with the highest specificity, so they
@@ -783,14 +783,14 @@ pub fn build_layout_and_info_from_snapshot(
                         continue;
                     }
                     let Some(value) = DeclarationResolver::resolve_var(
-                        &value,
+                        value,
                         &custom_properties,
                         &mut HashSet::new(),
                     ) else {
                         continue;
                     };
                     apply_declaration(
-                        &name,
+                        name,
                         &value,
                         &mut style,
                         &mut container_style,
@@ -804,7 +804,7 @@ pub fn build_layout_and_info_from_snapshot(
                         used_color_scheme,
                     );
                     collect_animation_decl(
-                        &name,
+                        name,
                         &value,
                         &mut anim_effective,
                         &mut anim_transition,
@@ -1367,17 +1367,16 @@ pub fn build_layout_and_info_from_snapshot(
                             tag_name,
                             attributes,
                         } = &snapshot.node(sc).kind
+                            && tag_name.eq_ignore_ascii_case("slot")
                         {
-                            if tag_name.eq_ignore_ascii_case("slot") {
-                                let name = attributes
-                                    .iter()
-                                    .find(|a| a.name == "name")
-                                    .map(|a| a.value.clone());
-                                if name.is_none() && default_slot_pos.is_none() {
-                                    default_slot_pos = Some(slot_infos.len());
-                                }
-                                slot_infos.push((name, pos));
+                            let name = attributes
+                                .iter()
+                                .find(|a| a.name == "name")
+                                .map(|a| a.value.clone());
+                            if name.is_none() && default_slot_pos.is_none() {
+                                default_slot_pos = Some(slot_infos.len());
                             }
+                            slot_infos.push((name, pos));
                         }
                     }
 
@@ -1419,31 +1418,28 @@ pub fn build_layout_and_info_from_snapshot(
                     for &sc in &shadow_children {
                         let sc_node = &snapshot.node(sc).kind;
 
-                        if let HtmlNodeType::Element { tag_name, .. } = sc_node {
-                            if tag_name.eq_ignore_ascii_case("slot") {
-                                let assigned = &slot_assigned_children[slot_info_idx];
-                                slot_info_idx += 1;
+                        if let HtmlNodeType::Element { tag_name, .. } = sc_node
+                            && tag_name.eq_ignore_ascii_case("slot")
+                        {
+                            let assigned = &slot_assigned_children[slot_info_idx];
+                            slot_info_idx += 1;
 
-                                if !assigned.is_empty() {
-                                    // Project assigned light DOM children at this slot.
-                                    for &ac in assigned {
+                            if !assigned.is_empty() {
+                                // Project assigned light DOM children at this slot.
+                                for &ac in assigned {
+                                    child_slots.push(ChildSlot::Element(element_kids.len()));
+                                    element_kids.push(ac);
+                                }
+                            } else {
+                                // Fallback: render the slot's own children.
+                                for &fc in snapshot.children(sc) {
+                                    if let HtmlNodeType::Element { .. } = &snapshot.node(fc).kind {
                                         child_slots.push(ChildSlot::Element(element_kids.len()));
-                                        element_kids.push(ac);
-                                    }
-                                } else {
-                                    // Fallback: render the slot's own children.
-                                    for &fc in snapshot.children(sc) {
-                                        if let HtmlNodeType::Element { .. } =
-                                            &snapshot.node(fc).kind
-                                        {
-                                            child_slots
-                                                .push(ChildSlot::Element(element_kids.len()));
-                                            element_kids.push(fc);
-                                        }
+                                        element_kids.push(fc);
                                     }
                                 }
-                                continue;
                             }
+                            continue;
                         }
 
                         // Non-slot shadow content: render as element child.
@@ -2616,8 +2612,8 @@ fn build_pseudo_slot(
                 match item {
                     CssValue::String(s) => joined.push_str(s.as_str()),
                     CssValue::Keyword(k) => match k.to_ascii_lowercase().as_str() {
-                        "open-quote" => joined.push_str("\""),
-                        "close-quote" => joined.push_str("\""),
+                        "open-quote" => joined.push('"'),
+                        "close-quote" => joined.push('"'),
                         "no-open-quote" | "no-close-quote" => {}
                         _ => {}
                     },
