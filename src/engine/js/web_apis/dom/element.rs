@@ -3870,7 +3870,6 @@ fn get_style_css_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         .get_attr("style")
         .unwrap_or("")
         .to_string();
-    eprintln!("DEBUG get_style_css_text: final css_text={css_text:?}");
     Ok(JSValue::from_string(css_text))
 }
 
@@ -4082,10 +4081,8 @@ fn set_style_property(
         return Ok(());
     }
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        eprintln!("DEBUG set_style_property: dom_node returned None for name={name}");
         return Ok(());
     };
-    eprintln!("DEBUG set_style_property: found node, name={name}, value={value:?}");
     let style = node
         .borrow()
         .value
@@ -4104,7 +4101,6 @@ fn set_style_property(
     }
 
     let css_text = serialize_style_declarations(&declarations);
-    eprintln!("DEBUG set_style_property: name={name}, value={value:?}, css_text={css_text:?}");
     if css_text.is_empty() {
         node.borrow_mut().value.remove_attr("style");
     } else {
