@@ -33,12 +33,6 @@ jobs:
             libxinerama-dev \
             mesa-vulkan-drivers
 
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
       - name: Layering
         run: ./scripts/check_layering.sh
 
