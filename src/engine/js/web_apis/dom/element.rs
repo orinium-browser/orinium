@@ -3822,6 +3822,10 @@ fn make_style_declaration(
         "__host_set_property__".to_string(),
         JSValue::from_native_function(style_host_set_property),
     );
+    style.set(
+        "__call__".to_string(),
+        JSValue::from_native_function(style_call),
+    );
     Rc::new(RefCell::new(style))
 }
 
@@ -3866,6 +3870,7 @@ fn get_style_css_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         .get_attr("style")
         .unwrap_or("")
         .to_string();
+    eprintln!("DEBUG get_style_css_text: final css_text={css_text:?}");
     Ok(JSValue::from_string(css_text))
 }
 
@@ -3937,6 +3942,19 @@ fn style_host_set_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
     let value = args.get(2).map(JSValue::to_string).unwrap_or_default();
     set_style_property(vm, &args, &style_property_name(&name), &value, "")?;
     Ok(JSValue::undefined())
+}
+
+/// `style()` callable wrapper: `element.style()` returns the inline style
+/// declaration object. `__call__` receives the host element as `this` and
+/// resolves it back to the cached `CSSStyleDeclaration`.
+fn style_call(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::null());
+    };
+    let style = with_host(vm, |host| host.styles.get(&dom_id).cloned())
+        .ok_or_else(|| JSError::InternalError("JS host is unavailable".to_string()))?
+        .ok_or_else(|| JSError::InternalError("style not found".to_string()))?;
+    Ok(JSValue::from_object(style))
 }
 
 /// CSS property names are `-`-separated identifiers; engine-internal keys such
@@ -4064,8 +4082,10 @@ fn set_style_property(
         return Ok(());
     }
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        eprintln!("DEBUG set_style_property: dom_node returned None for name={name}");
         return Ok(());
     };
+    eprintln!("DEBUG set_style_property: found node, name={name}, value={value:?}");
     let style = node
         .borrow()
         .value
@@ -4084,6 +4104,7 @@ fn set_style_property(
     }
 
     let css_text = serialize_style_declarations(&declarations);
+    eprintln!("DEBUG set_style_property: name={name}, value={value:?}, css_text={css_text:?}");
     if css_text.is_empty() {
         node.borrow_mut().value.remove_attr("style");
     } else {
