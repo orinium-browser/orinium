@@ -377,12 +377,12 @@
 <a href=#377 id=377 data-nosnippet>377</a>        <span class="kw">return</span>;
 <a href=#378 id=378 data-nosnippet>378</a>    };
 <a href=#379 id=379 data-nosnippet>379</a>
-<a href=#380 id=380 data-nosnippet>380</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(class_proto) = custom_element_class_prototype(definition) {
-<a href=#381 id=381 data-nosnippet>381</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(element) = with_host(vm, |host| host.objects.get(<span class="kw-2">&amp;</span>dom_id).cloned()).flatten() {
-<a href=#382 id=382 data-nosnippet>382</a>            element
-<a href=#383 id=383 data-nosnippet>383</a>                .borrow_mut()
-<a href=#384 id=384 data-nosnippet>384</a>                .set_prototype(<span class="prelude-val">Some</span>(Rc::clone(<span class="kw-2">&amp;</span>class_proto)));
-<a href=#385 id=385 data-nosnippet>385</a>        }
+<a href=#380 id=380 data-nosnippet>380</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(class_proto) = custom_element_class_prototype(definition)
+<a href=#381 id=381 data-nosnippet>381</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(element) = with_host(vm, |host| host.objects.get(<span class="kw-2">&amp;</span>dom_id).cloned()).flatten()
+<a href=#382 id=382 data-nosnippet>382</a>    {
+<a href=#383 id=383 data-nosnippet>383</a>        element
+<a href=#384 id=384 data-nosnippet>384</a>            .borrow_mut()
+<a href=#385 id=385 data-nosnippet>385</a>            .set_prototype(<span class="prelude-val">Some</span>(Rc::clone(<span class="kw-2">&amp;</span>class_proto)));
 <a href=#386 id=386 data-nosnippet>386</a>    }
 <a href=#387 id=387 data-nosnippet>387</a>
 <a href=#388 id=388 data-nosnippet>388</a>    <span class="kw">let </span>should_construct = element_val
@@ -400,10 +400,10 @@
 <a href=#400 id=400 data-nosnippet>400</a>        })
 <a href=#401 id=401 data-nosnippet>401</a>        .unwrap_or(<span class="bool-val">false</span>);
 <a href=#402 id=402 data-nosnippet>402</a>
-<a href=#403 id=403 data-nosnippet>403</a>    <span class="kw">if </span>should_construct {
-<a href=#404 id=404 data-nosnippet>404</a>        <span class="kw">if let </span><span class="prelude-val">Err</span>(err) = vm.call(definition.constructor.clone(), element_val, <span class="macro">vec!</span>[]) {
-<a href=#405 id=405 data-nosnippet>405</a>            <span class="macro">log::info!</span>(<span class="string">"JS error in custom element constructor: {}"</span>, err);
-<a href=#406 id=406 data-nosnippet>406</a>        }
+<a href=#403 id=403 data-nosnippet>403</a>    <span class="kw">if </span>should_construct
+<a href=#404 id=404 data-nosnippet>404</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Err</span>(err) = vm.call(definition.constructor.clone(), element_val, <span class="macro">vec!</span>[])
+<a href=#405 id=405 data-nosnippet>405</a>    {
+<a href=#406 id=406 data-nosnippet>406</a>        <span class="macro">log::info!</span>(<span class="string">"JS error in custom element constructor: {}"</span>, err);
 <a href=#407 id=407 data-nosnippet>407</a>    }
 <a href=#408 id=408 data-nosnippet>408</a>
 <a href=#409 id=409 data-nosnippet>409</a>    fire_lifecycle_callback(vm, dom_id, |d| d.connected_callback.clone());

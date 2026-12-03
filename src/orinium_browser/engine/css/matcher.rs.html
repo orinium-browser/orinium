@@ -914,7 +914,7 @@
 <a href=#914 id=914 data-nosnippet>914</a>        <span class="comment">// Only the shadow tree that projects the element may style it.
 <a href=#915 id=915 data-nosnippet>915</a>        </span><span class="macro">assert!</span>(selector.matches_in_scope(<span class="kw-2">&amp;</span>chain([projected.clone()]), <span class="prelude-val">Some</span>(<span class="number">1</span>)));
 <a href=#916 id=916 data-nosnippet>916</a>        <span class="macro">assert!</span>(!selector.matches_in_scope(<span class="kw-2">&amp;</span>chain([projected.clone()]), <span class="prelude-val">Some</span>(<span class="number">2</span>)));
-<a href=#917 id=917 data-nosnippet>917</a>        <span class="macro">assert!</span>(!selector.matches_in_scope(<span class="kw-2">&amp;</span>chain([projected.clone()]), <span class="prelude-val">None</span>));
+<a href=#917 id=917 data-nosnippet>917</a>        <span class="macro">assert!</span>(!selector.matches_in_scope(<span class="kw-2">&amp;</span>chain([projected]), <span class="prelude-val">None</span>));
 <a href=#918 id=918 data-nosnippet>918</a>        <span class="macro">assert!</span>(!selector.matches_in_scope(<span class="kw-2">&amp;</span>chain([unprojected]), <span class="prelude-val">Some</span>(<span class="number">1</span>)));
 <a href=#919 id=919 data-nosnippet>919</a>        <span class="macro">assert!</span>(!selector.matches_in_scope(<span class="kw-2">&amp;</span>chain([wrong_class]), <span class="prelude-val">Some</span>(<span class="number">1</span>)));
 <a href=#920 id=920 data-nosnippet>920</a>    }

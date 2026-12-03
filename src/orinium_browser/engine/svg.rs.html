@@ -868,7 +868,7 @@
 <a href=#868 id=868 data-nosnippet>868</a></span><span class="attr">#[cfg(test)]
 <a href=#869 id=869 data-nosnippet>869</a></span><span class="macro">thread_local!</span> {
 <a href=#870 id=870 data-nosnippet>870</a>    <span class="kw">static </span>COLLECT_SVG_MISSES: std::sync::atomic::AtomicU64 =
-<a href=#871 id=871 data-nosnippet>871</a>        std::sync::atomic::AtomicU64::new(<span class="number">0</span>);
+<a href=#871 id=871 data-nosnippet>871</a>        <span class="kw">const </span>{ std::sync::atomic::AtomicU64::new(<span class="number">0</span>) };
 <a href=#872 id=872 data-nosnippet>872</a>}
 <a href=#873 id=873 data-nosnippet>873</a>
 <a href=#874 id=874 data-nosnippet>874</a><span class="doccomment">/// Hashes everything about the SVG subtree that affects its collected content:
