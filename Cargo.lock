@@ -4572,7 +4572,7 @@ dependencies = [
 [[package]]
 name = "ui_layout"
 version = "0.13.4"
-source = "git+https://github.com/098orin/ui_layout-rs.git?rev=6017360#6017360c41b45449b6b2905fd84ff079ecb939ac"
+source = "git+https://github.com/098orin/ui_layout-rs.git?rev=c9243cc7bdc2353debb05258dbe18d905e32251a#c9243cc7bdc2353debb05258dbe18d905e32251a"
 
 [[package]]
 name = "unicode-bidi"
