@@ -115,6 +115,7 @@ impl GpuRenderer {
                 experimental_features: Default::default(),
                 memory_hints: wgpu::MemoryHints::default(),
                 trace: Default::default(),
+                default_queue: wgpu::QueueDescriptor { label: None },
             })
             .await?;
 
@@ -125,7 +126,7 @@ impl GpuRenderer {
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
+            .find(|f| matches!(f, wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb))
             .unwrap_or(surface_caps.formats[0]);
 
         let config = wgpu::SurfaceConfiguration {

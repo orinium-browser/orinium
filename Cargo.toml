@@ -58,7 +58,7 @@ tokio-rustls = "0.26.4"
 ttf-parser = "0.25.1"
 ui_layout = { git = "https://github.com/098orin/ui_layout-rs.git", rev = "6017360" }
 url = "2.5"
-wgpu = "30.0.2"
+wgpu = "31.0.1"
 winit = "0.30.13"
 
 [dev-dependencies]
