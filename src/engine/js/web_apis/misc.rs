@@ -129,48 +129,76 @@ fn install_reflect(engine: &mut pixi_byte::JSEngine) {
         Some(object) => object,
         None => return,
     };
-    let mut reflect = JSObject::new();
-    for name in [
-        "getPrototypeOf",
-        "setPrototypeOf",
-        "getOwnPropertyDescriptor",
-        "defineProperty",
-        "preventExtensions",
-        "isExtensible",
-        "seal",
-        "freeze",
-    ] {
-        let value = object.borrow().get(name);
-        if !value.is_undefined() {
-            reflect.set(name.to_string(), value);
+    let existing = engine
+        .vm()
+        .global_object
+        .borrow()
+        .get("Reflect")
+        .as_object();
+    let reflect = existing.unwrap_or_else(|| Rc::new(RefCell::new(JSObject::new())));
+    {
+        let mut reflect_mut = reflect.borrow_mut();
+        for name in [
+            "getPrototypeOf",
+            "setPrototypeOf",
+            "getOwnPropertyDescriptor",
+            "defineProperty",
+            "preventExtensions",
+            "isExtensible",
+            "seal",
+            "freeze",
+        ] {
+            if reflect_mut.get(name).is_undefined() {
+                let value = object.borrow().get(name);
+                if !value.is_undefined() {
+                    reflect_mut.set(name.to_string(), value);
+                }
+            }
+        }
+        // `Reflect.get` / `Reflect.has` / `Reflect.ownKeys` / `Reflect.apply`
+        // have no `Object` static counterpart implemented in the engine, so
+        // they are native here while preserving engine-provided `Reflect.construct`.
+        if reflect_mut.get("get").is_undefined() {
+            reflect_mut.set(
+                "get".to_string(),
+                JSValue::from_native_function(reflect_get),
+            );
+        }
+        if reflect_mut.get("has").is_undefined() {
+            reflect_mut.set(
+                "has".to_string(),
+                JSValue::from_native_function(reflect_has),
+            );
+        }
+        if reflect_mut.get("ownKeys").is_undefined() {
+            reflect_mut.set(
+                "ownKeys".to_string(),
+                JSValue::from_native_function(reflect_own_keys),
+            );
+        }
+        if reflect_mut.get("apply").is_undefined() {
+            reflect_mut.set(
+                "apply".to_string(),
+                JSValue::from_native_function(reflect_apply),
+            );
+        }
+        if reflect_mut.get("set").is_undefined() {
+            reflect_mut.set(
+                "set".to_string(),
+                JSValue::from_native_function(reflect_set),
+            );
+        }
+        if reflect_mut.get("deleteProperty").is_undefined() {
+            reflect_mut.set(
+                "deleteProperty".to_string(),
+                JSValue::from_native_function(reflect_delete_property),
+            );
         }
     }
-    // `Reflect.get` / `Reflect.has` / `Reflect.ownKeys` have no `Object`
-    // static counterpart implemented in the engine, so they are native here.
-    reflect.set(
-        "get".to_string(),
-        JSValue::from_native_function(reflect_get),
-    );
-    reflect.set(
-        "has".to_string(),
-        JSValue::from_native_function(reflect_has),
-    );
-    reflect.set(
-        "ownKeys".to_string(),
-        JSValue::from_native_function(reflect_own_keys),
-    );
-    reflect.set(
-        "apply".to_string(),
-        JSValue::from_native_function(reflect_apply),
-    );
-    reflect.set(
-        "construct".to_string(),
-        JSValue::from_native_function(reflect_construct),
-    );
-    engine.global_mut().borrow_mut().set(
-        "Reflect".to_string(),
-        JSValue::from_object(Rc::new(RefCell::new(reflect))),
-    );
+    engine
+        .global_mut()
+        .borrow_mut()
+        .set("Reflect".to_string(), JSValue::from_object(reflect));
 }
 
 fn first_object_arg(args: &[JSValue]) -> Option<Rc<RefCell<JSObject>>> {
@@ -189,6 +217,34 @@ fn reflect_has(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         .ok_or_else(|| JSError::TypeError("Reflect.has: target must be an object".to_string()))?;
     let key = args.get(2).unwrap_or(&JSValue::undefined()).to_string();
     Ok(JSValue::from_bool(object.borrow().has_property(&key)))
+}
+
+/// `Reflect.set(target, key, value[, receiver])`.
+///
+/// Vue's reactive `set` trap ends with `Reflect.set(...)`, so a missing entry
+/// aborts every render (`property 'set' is not callable`). Writes go through the
+/// engine's own [[Set]] on the target: proxies and plain objects in this engine
+/// share the target's storage, so a distinct receiver does not change the slot.
+fn reflect_set(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let target = args.get(1).cloned().unwrap_or_else(JSValue::undefined);
+    if target.as_object().is_none() && !target.is_callable() {
+        return Err(JSError::TypeError(
+            "Reflect.set: target must be an object".to_string(),
+        ));
+    }
+    let key = args.get(2).cloned().unwrap_or_else(JSValue::undefined);
+    let value = args.get(3).cloned().unwrap_or_else(JSValue::undefined);
+    vm.set_property(&target, key, value)?;
+    Ok(JSValue::from_bool(true))
+}
+
+/// `Reflect.deleteProperty(target, key)`.
+fn reflect_delete_property(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let object = first_object_arg(&args).ok_or_else(|| {
+        JSError::TypeError("Reflect.deleteProperty: target must be an object".to_string())
+    })?;
+    let key = args.get(2).unwrap_or(&JSValue::undefined()).to_string();
+    Ok(JSValue::from_bool(object.borrow_mut().delete(&key)))
 }
 
 fn reflect_own_keys(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -232,47 +288,6 @@ fn reflect_apply(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         .unwrap_or_else(|| vm.array_from_values(Vec::new()));
     let call_args = argument_list(&arguments);
     vm.call(function, this_arg, call_args)
-}
-
-fn reflect_construct(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    // Native receiver sits at `args[0]`; spec args:
-    // `Reflect.construct(target, argumentsList[, newTarget])`.
-    let Some(target) = args.get(1).cloned() else {
-        return Err(JSError::TypeError(
-            "Reflect.construct: missing target".to_string(),
-        ));
-    };
-    let arguments = args
-        .get(2)
-        .cloned()
-        .unwrap_or_else(|| vm.array_from_values(Vec::new()));
-    let call_args = argument_list(&arguments);
-    // The engine exposes construction through `__construct__` on constructor
-    // objects and plain callability on function values.
-    let constructor = match target.as_object() {
-        Some(object) => {
-            let construct = object.borrow().get("__construct__");
-            if construct.is_undefined() {
-                target.clone()
-            } else {
-                construct
-            }
-        }
-        None => target.clone(),
-    };
-    let prototype = target
-        .as_object()
-        .and_then(|object| object.borrow().get("prototype").as_object());
-    let this = JSValue::from_object(Rc::new(RefCell::new(match &prototype {
-        Some(prototype) => JSObject::with_prototype(Some(Rc::clone(prototype))),
-        None => JSObject::new(),
-    })));
-    let result = vm.call(constructor, this.clone(), call_args)?;
-    Ok(match result.kind() {
-        pixi_byte::value::jsvalue::JsValueKind::Undefined
-        | pixi_byte::value::jsvalue::JsValueKind::Null => this,
-        _ => result,
-    })
 }
 
 /// Materializes an array-like (`arguments` object or `Array`) into a `Vec`.
