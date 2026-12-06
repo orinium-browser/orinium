@@ -1453,11 +1453,16 @@ pub fn build_layout_and_info_from_snapshot(
                     // Light DOM children not assigned to any slot are NOT rendered.
                 } else {
                     // ── Normal child iteration (no shadow root) ──
-                    for &child in snapshot.children(stack[top_idx].dom) {
+                    let pre_children = snapshot.children(stack[top_idx].dom);
+                    for &child in pre_children {
                         let child_node = &snapshot.node(child).kind;
                         if let HtmlNodeType::Text(t) = child_node {
-                            let t = if parent_tag_name == Some("pre") {
+                            let t = if parent_tag_name == Some("pre")
+                                && Some(child) == pre_children.first().copied()
+                            {
                                 let t = t.strip_prefix('\n').unwrap_or(t);
+                                normalize_whitespace(t, text_flow_style.white_space)
+                            } else if parent_tag_name == Some("pre") {
                                 normalize_whitespace(t, text_flow_style.white_space)
                             } else if t.chars().all(is_css_newline)
                                 && matches!(
@@ -1899,11 +1904,58 @@ pub fn build_layout_and_info_from_snapshot(
         ),
     );
 
-    let (mut layout, info_node) = results
+    let (mut layout, mut info_node) = results
         .remove(&root)
         .expect("root must have been processed");
     layout_fix::stretch_single_implicit_grid_column(&mut layout);
+    flatten_display_contents(&mut layout, &mut info_node);
     (layout, info_node, animation_inputs)
+}
+
+/// Flatten `display: contents` elements out of the built layout/info trees.
+///
+/// A `display: contents` element generates no box; its children are promoted
+/// into the parent formatting context.  Doing this here (instead of relying on
+/// `ui_layout`'s layout-time flattening) keeps the `LayoutNode` and `InfoNode`
+/// trees in lock-step, so rendering, hit-testing and DOM traversal all see the
+/// promoted children directly.
+fn flatten_display_contents(layout: &mut LayoutNode, info: &mut InfoNode) {
+    let old_layout = std::mem::take(&mut layout.children);
+    let old_info = std::mem::take(&mut info.children);
+    let mut new_layout: Vec<LayoutChild> = Vec::with_capacity(old_layout.len());
+    let mut new_info: Vec<InfoNode> = Vec::with_capacity(old_info.len());
+
+    let mut layout_iter = old_layout.into_iter();
+    let mut info_iter = old_info.into_iter();
+
+    loop {
+        match (layout_iter.next(), info_iter.next()) {
+            (Some(LayoutChild::Node(mut child_layout)), Some(mut child_info)) => {
+                flatten_display_contents(&mut child_layout, &mut child_info);
+                if child_layout.style().display == Display::Contents {
+                    new_layout.append(&mut child_layout.children);
+                    new_info.append(&mut child_info.children);
+                } else {
+                    new_layout.push(LayoutChild::Node(child_layout));
+                    new_info.push(child_info);
+                }
+            }
+            (Some(other_layout), Some(other_info)) => {
+                new_layout.push(other_layout);
+                new_info.push(other_info);
+            }
+            (Some(other_layout), None) => {
+                new_layout.push(other_layout);
+            }
+            (None, Some(other_info)) => {
+                new_info.push(other_info);
+            }
+            (None, None) => break,
+        }
+    }
+
+    layout.children = new_layout;
+    info.children = new_info;
 }
 
 fn collect_animation_decl(

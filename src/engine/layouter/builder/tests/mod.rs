@@ -461,5 +461,6 @@ mod match_cache;
 mod misc;
 mod overflow;
 mod position_calc;
+mod pre_newline;
 mod pseudo;
 mod transform;

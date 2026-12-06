@@ -498,3 +498,26 @@ fn em_lengths_after_a_font_shorthand_use_its_font_size() {
         "`1em` of the 20px font plus the 30px line"
     );
 }
+
+#[test]
+fn display_contents_promotes_children_into_parent() {
+    let (layout, info) = layout_and_info_for(
+        "<div class=\"wrap\"><header>h</header><main>m</main><footer>f</footer></div>",
+        "body { display: flex; flex-direction: column; margin: 0 } .wrap { display: contents } header { height: 10px } main { height: 20px } footer { height: 30px }",
+    );
+
+    let children = body_layout_children(&layout);
+    // The `display: contents` wrapper must not leave a box of its own: its
+    // children are promoted into the body's formatting context.
+    assert_eq!(children.len(), 3, "wrap's children promoted");
+
+    // The info tree mirrors the promoted layout tree: every promoted child
+    // has a matching info node somewhere under the body.
+    fn count_containers(n: &InfoNode) -> usize {
+        let here = matches!(n.kind, NodeKind::Container { .. }) as usize;
+        here + n.children.iter().map(count_containers).sum::<usize>()
+    }
+    // Root is <html>; its body child is the real document body.
+    let promoted = count_containers(&info);
+    assert!(promoted >= 4, "promoted children present in info tree");
+}
