@@ -4180,6 +4180,43 @@ mod tests {
     }
 
     #[test]
+    fn async_bootstrap_pump_reflects_timer_mutations() {
+        // Regression: a page that bootstraps its content via setTimeout (as
+        // many SPAs do) must end up with the mutated DOM after the same
+        // pump sequence build_layout_info uses (run_due_timers + drain_microtasks
+        // + dispatch_window_load). Previously the dump path only ran inline
+        // scripts + DCL, so async content never appeared and the page looked
+        // empty.
+        let (mut runtime, dom) = runtime_from_html(r#"<div id="root"></div>"#);
+        runtime.run_script(
+            r##"
+            setTimeout(function () {
+                document.getElementById("root").innerHTML = "<h1>Async content</h1>";
+            }, 0);
+            "##,
+            None,
+        );
+        runtime.dispatch_dom_content_loaded();
+        for _ in 0..50 {
+            let ran = runtime.run_due_timers();
+            runtime.drain_microtasks();
+            if !ran {
+                break;
+            }
+        }
+        runtime.dispatch_window_load();
+        for _ in 0..50 {
+            let ran = runtime.run_due_timers();
+            runtime.drain_microtasks();
+            if !ran {
+                break;
+            }
+        }
+        let root = dom.get_element_by_id("root").unwrap();
+        assert_eq!(DomTree::inner_text(&root), "Async content");
+    }
+
+    #[test]
     fn interval_can_clear_itself() {
         let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
         runtime.run_script(
