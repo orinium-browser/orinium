@@ -148,6 +148,59 @@ fn element_transform(
 /// scroll translate). Returns `None` when the point is outside the box's
 /// interactive padding box in visual space or when a transform is
 /// non-invertible.
+/// Whether the node establishes a clipping region for its descendants.
+///
+/// `overflow: hidden/scroll/auto` (recorded as scroll flags) or a non-`None`
+/// `clip-path` clip; `overflow: visible` with no clip-path does not clip.
+fn node_clips(info: &InfoNode) -> bool {
+    match &info.kind {
+        NodeKind::Container {
+            scroll_x,
+            scroll_y,
+            style,
+            ..
+        } => {
+            // The root <html> element's scroll flags describe viewport
+            // scrolling, not a clipping region for descendants.
+            if style.tag.as_deref() == Some("html") {
+                return style.clip_path != crate::engine::layouter::types::ClipPath::None;
+            }
+            *scroll_x
+                || *scroll_y
+                || style.clip_path != crate::engine::layouter::types::ClipPath::None
+        }
+        _ => false,
+    }
+}
+
+/// Coordinate transform identical to [`map_to_box_local`] but without the
+/// padding-box containment rejection, so callers can still reach descendants
+/// of a non-clipping ancestor whose padding box does not contain the point.
+fn map_to_box_local_coords(
+    point: (f32, f32),
+    box_model: &BoxModel,
+    style: &ContainerStyle,
+    scroll: (f32, f32),
+    is_inline_box: bool,
+) -> Option<(f32, f32)> {
+    let mut p = point;
+    if !is_inline_box {
+        p.0 -= box_model.border_box.x;
+        p.1 -= box_model.border_box.y;
+        if let Some(t) = element_transform(style, &box_model.border_box) {
+            let inv = t.inverse()?;
+            p = inv.apply(p.0, p.1);
+        }
+    }
+    if is_inline_box {
+        Some(p)
+    } else {
+        let dx = box_model.content_box.x - box_model.border_box.x;
+        let dy = box_model.content_box.y - box_model.border_box.y;
+        Some((p.0 - dx + scroll.0, p.1 - dy + scroll.1))
+    }
+}
+
 fn map_to_box_local(
     point: (f32, f32),
     box_model: &BoxModel,
@@ -526,12 +579,27 @@ fn hit_test_inner<'a>(
     let style = node_style(info);
 
     // Walk boxes in reverse (front to back).
+    // The root element (the viewport) must never gate descendants: its
+    // overflow/scroll flags describe viewport scrolling, not a clipping
+    // region for absolutely positioned descendants.
+    let clips = !is_root && node_clips(info);
     let boxes: Vec<_> = layout.layout_box.iter().collect();
     for box_model in boxes.into_iter().rev() {
-        let Some((local_x, local_y)) = map_to_box_local(p, &box_model, &style, own_scroll, inline)
-        else {
+        let mapped = map_to_box_local(p, &box_model, &style, own_scroll, inline);
+        let (local_x, local_y) = if let Some(coords) = mapped {
+            coords
+        } else if !clips {
+            // Non-clipping ancestor: its padding box does not gate descendants,
+            // so keep transforming the point and try the children anyway.
+            match map_to_box_local_coords(p, &box_model, &style, own_scroll, inline) {
+                Some(coords) => coords,
+                None => continue,
+            }
+        } else {
+            // Clipping ancestor: keep the old behaviour and block descendants.
             continue;
         };
+        let contained = mapped.is_some();
 
         // Inline containers push no transform and live in parent's coordinates.
         let mut child_x = if inline_container { p.0 } else { local_x };
@@ -575,9 +643,13 @@ fn hit_test_inner<'a>(
             }
         }
 
-        // 4. No child hit -> this box.
-        let _ = sticky_shift;
-        return vec![HitItem { layout, info }];
+        // 4. No child hit -> this box, but only if the point was actually
+        // inside it. A non-clipping ancestor that merely let descendants
+        // through must not report itself as the hit target.
+        if contained {
+            let _ = sticky_shift;
+            return vec![HitItem { layout, info }];
+        }
     }
 
     Vec::new()
@@ -1209,6 +1281,60 @@ mod tests {
 
         let path = hit_test(&layout, &info, 15.0, 15.0);
         assert_eq!(hit_dom_id(&path), Some(42));
+    }
+
+    #[test]
+    fn hit_test_zero_height_non_clipping_ancestor_does_not_block_absolute_child() {
+        // A non-clipping (overflow: visible) ancestor with zero height must
+        // not prevent an absolutely positioned descendant from being hit.
+        let mut child_style = ui_layout::Style::default();
+        child_style.position.kind = Position::Absolute;
+        let mut child = LayoutNode::new(child_style);
+        child.layout_box =
+            ui_layout::LayoutBox::BlockBox(box_model(40.0, 40.0, 20.0, 20.0, 20.0, 20.0));
+
+        let mut parent_style = ui_layout::Style::default();
+        let mut layout = LayoutNode::with_children(parent_style, [child]);
+        layout.layout_box =
+            ui_layout::LayoutBox::BlockBox(box_model(0.0, 0.0, 200.0, 0.0, 200.0, 0.0));
+
+        let mut info = container_info(false, None); // non-clipping ancestor
+        let child_info = container_info(false, Some(7));
+        info.children.push(child_info);
+
+        let path = hit_test(&layout, &info, 45.0, 45.0);
+        assert_eq!(hit_dom_id(&path), Some(7));
+    }
+
+    #[test]
+    fn hit_test_clipping_ancestor_blocks_outside_point() {
+        // An overflow:hidden (clipping) ancestor must still block points
+        // outside its padding box. The clipping node is nested under a
+        // non-clipping root so it is not treated as the viewport root.
+        let mut child_style = ui_layout::Style::default();
+        child_style.position.kind = Position::Absolute;
+        let mut child = LayoutNode::new(child_style);
+        child.layout_box =
+            ui_layout::LayoutBox::BlockBox(box_model(40.0, 40.0, 20.0, 20.0, 20.0, 20.0));
+
+        let mut clipping_style = ui_layout::Style::default();
+        let mut clipping = LayoutNode::with_children(clipping_style, [child]);
+        clipping.layout_box =
+            ui_layout::LayoutBox::BlockBox(box_model(0.0, 0.0, 200.0, 0.0, 200.0, 0.0));
+
+        let mut root_style = ui_layout::Style::default();
+        let mut layout = LayoutNode::with_children(root_style, [clipping]);
+        layout.layout_box =
+            ui_layout::LayoutBox::BlockBox(box_model(0.0, 0.0, 200.0, 200.0, 200.0, 200.0));
+
+        let mut root_info = container_info(false, None);
+        let mut clipping_info = container_info(true, None); // clipping ancestor
+        let child_info = container_info(false, Some(7));
+        clipping_info.children.push(child_info);
+        root_info.children.push(clipping_info);
+
+        let path = hit_test(&layout, &root_info, 45.0, 45.0);
+        assert_ne!(hit_dom_id(&path), Some(7));
     }
 
     #[test]
