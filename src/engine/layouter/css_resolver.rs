@@ -740,19 +740,47 @@ impl CssResolver {
         let media_queries = Arc::new(media_queries.to_vec());
 
         for decl in declarations {
-            styles.push(ResolvedDeclaration {
-                selector: Arc::clone(&selector),
-                pseudo,
-                name: decl.name.clone(),
-                value: decl.value.clone(),
-                specificity,
-                order: *order,
-                important: decl.important,
-                origin,
-                origin_shadow_root: None,
-                media_queries: Arc::clone(&media_queries),
-            });
-            *order += 1;
+            // Expand box shorthands (`margin`, `padding`) into their
+            // longhands at cascade time so that shorthand vs. longhand
+            // specificity and source order resolve per-longhand, the way
+            // CSS requires. Without this, a lower-specificity shorthand
+            // (e.g. `margin: 0` from a reset) applied later in source order
+            // would clobber a higher-specificity longhand (e.g.
+            // `margin-bottom: 16px`).
+            let expanded: Vec<(String, CssValue)> = match decl.name.as_str() {
+                "margin" => expand_box_shorthand_values(&decl.value)
+                    .into_iter()
+                    .zip(["margin-top", "margin-right", "margin-bottom", "margin-left"])
+                    .map(|(v, n)| (n.to_string(), v))
+                    .collect(),
+                "padding" => expand_box_shorthand_values(&decl.value)
+                    .into_iter()
+                    .zip([
+                        "padding-top",
+                        "padding-right",
+                        "padding-bottom",
+                        "padding-left",
+                    ])
+                    .map(|(v, n)| (n.to_string(), v))
+                    .collect(),
+                _ => vec![(decl.name.clone(), decl.value.clone())],
+            };
+
+            for (name, value) in expanded {
+                styles.push(ResolvedDeclaration {
+                    selector: Arc::clone(&selector),
+                    pseudo,
+                    name,
+                    value,
+                    specificity,
+                    order: *order,
+                    important: decl.important,
+                    origin,
+                    origin_shadow_root: None,
+                    media_queries: Arc::clone(&media_queries),
+                });
+                *order += 1;
+            }
         }
     }
 }
@@ -1318,7 +1346,7 @@ mod tests {
         };
         let candidates1: Vec<_> = rule_set.query_candidates(&el1).flat_map(decls_of).collect();
         // Should match universal (*), id (#header), and class (.btn)
-        assert!(candidates1.iter().any(|d| d.name == "margin"));
+        assert!(candidates1.iter().any(|d| d.name == "margin-top"));
         assert!(candidates1.iter().any(|d| d.name == "color"));
         assert!(candidates1.iter().any(|d| d.name == "display"));
         // Should NOT include span rule
@@ -1333,7 +1361,7 @@ mod tests {
         };
         let candidates2: Vec<_> = rule_set.query_candidates(&el2).flat_map(decls_of).collect();
         // Should match universal (*) and tag (span)
-        assert!(candidates2.iter().any(|d| d.name == "margin"));
+        assert!(candidates2.iter().any(|d| d.name == "margin-top"));
         assert!(candidates2.iter().any(|d| d.name == "font-size"));
         // Should NOT include id (#header) or class (.btn)
         assert!(!candidates2.iter().any(|d| d.name == "color"));
@@ -1362,7 +1390,7 @@ mod tests {
         };
         let groups: Vec<_> = rule_set.query_candidates(&div).collect();
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].decls.len(), 3);
+        assert_eq!(groups[0].decls.len(), 6);
 
         // Plain `p` only matches the `p` group.
         let p = crate::engine::css::matcher::ElementInfo {
@@ -1479,5 +1507,23 @@ mod tests {
         // viewport 300px: min(800, 270) = 270, 300 > 270 => true
         let env4 = MediaEnvironment::new((300.0, 800.0), ColorScheme::Light);
         assert_eq!(filter_media(&styles, &env4).count(), 1);
+    }
+}
+
+/// Split a 1–4 value box shorthand (`margin`/`padding`) into four
+/// per-side values in CSS order: top, right, bottom, left.
+fn expand_box_shorthand_values(value: &CssValue) -> Vec<CssValue> {
+    match value {
+        CssValue::List(vals) => {
+            let resolved: Vec<CssValue> = vals.clone();
+            match resolved.as_slice() {
+                [a] => vec![a.clone(), a.clone(), a.clone(), a.clone()],
+                [v, h] => vec![v.clone(), h.clone(), v.clone(), h.clone()],
+                [t, h, b] => vec![t.clone(), h.clone(), b.clone(), h.clone()],
+                [t, r, b, l] => vec![t.clone(), r.clone(), b.clone(), l.clone()],
+                _ => vec![value.clone(), value.clone(), value.clone(), value.clone()],
+            }
+        }
+        _ => vec![value.clone(), value.clone(), value.clone(), value.clone()],
     }
 }
