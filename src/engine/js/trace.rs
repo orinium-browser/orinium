@@ -289,10 +289,10 @@ impl JsTraceSession {
 
 /// Whether tracing starts enabled for a fresh runtime.
 ///
-/// The event buffer is bounded, so recording starts before document scripts in
-/// every build. Opening DevTools after navigation can then inspect startup.
+/// Kept off by default to avoid per-event overhead on every JS boundary.
+/// The DevTools pane can enable tracing explicitly when the user opens it.
 pub fn default_enabled() -> bool {
-    true
+    false
 }
 
 /// Installs an internal hook used by lowered async `catch` blocks to retain
