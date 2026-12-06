@@ -272,6 +272,17 @@ pub struct WebView {
     /// must never observe them before [`WebView::position_layout_if_needed`]
     /// has run, so this memo gate runs the positioning pass eagerly.
     positioned_layout: Option<(u64, (f32, f32))>,
+    /// Layout generation whose computed styles the JS runtime already holds.
+    ///
+    /// Serializing every node for `getComputedStyle` is proportional to the
+    /// document size, so it must not repeat while the layout is unchanged.
+    js_computed_styles_layout_version: Option<u64>,
+    /// `(layout generation, viewport bits, scroll signature)` of the geometry
+    /// the JS runtime already holds for `getBoundingClientRect` and friends.
+    ///
+    /// Scroll offsets move boxes without rebuilding the layout tree, so they
+    /// are part of the identity of the geometry snapshot.
+    js_layout_metrics_key: Option<(u64, (u32, u32), u64)>,
     /// Live DOM references for the latest snapshot, used to apply write-backs.
     layout_dom_refs: Vec<Weak<RefCell<TreeNode<HtmlNodeType>>>>,
     interaction_state: Arc<InteractionState>,
@@ -316,6 +327,10 @@ pub struct WebView {
     /// not synced while one is pending: a timer callback can mutate the mirror,
     /// and a snapshot produced behind the sync would clobber it.
     in_flight_timer_version: Option<u64>,
+    /// Deadline hint reported by the JS thread for the next timer. `None`
+    /// means no timers are known to be scheduled, so `tick()` can skip poking
+    /// the JS thread with `RunTimers`.
+    next_js_timer_due: Option<Instant>,
     /// Whether the window `load` event has been dispatched for the current page.
     window_load_dispatched: bool,
     /// `fetch()` requests collected from applied JS results.
@@ -542,6 +557,8 @@ impl WebView {
             layout_requested_version: 0,
             layout_applied_version: 0,
             positioned_layout: None,
+            js_computed_styles_layout_version: None,
+            js_layout_metrics_key: None,
             layout_dom_refs: Vec::new(),
             interaction_state: Arc::new(InteractionState::default()),
             interaction_version: 0,
@@ -561,6 +578,7 @@ impl WebView {
             pending_js_tasks: 0,
             js_dom_dirty: false,
             in_flight_timer_version: None,
+            next_js_timer_due: None,
             window_load_dispatched: false,
             pending_js_fetches: Vec::new(),
             pending_devtools_requests: Vec::new(),
@@ -646,6 +664,8 @@ impl WebView {
             });
             self.js_processor = Some(processor);
             self.js_dom_ids = dom_ids;
+            self.js_computed_styles_layout_version = None;
+            self.js_layout_metrics_key = None;
             self.pending_js_tasks = 5;
             self.reset_js_trace_buffer();
             self.sync_initial_js_tracing();
@@ -943,10 +963,14 @@ impl WebView {
         } else {
             None
         };
+        // A fresh runtime starts with empty measurement maps.
+        self.js_computed_styles_layout_version = None;
+        self.js_layout_metrics_key = None;
         self.pending_js_tasks = initial_js_tasks;
         self.js_dom_ids = initial_js_dom_ids;
         self.js_dom_dirty = false;
         self.in_flight_timer_version = None;
+        self.next_js_timer_due = None;
         self.window_load_dispatched = false;
         self.pending_js_fetches.clear();
         self.pending_devtools_requests.clear();
@@ -1622,6 +1646,12 @@ impl WebView {
             // Avoid queuing redundant timer pokes while the JS worker is busy.
             return;
         }
+        let Some(due) = self.next_js_timer_due else {
+            return;
+        };
+        if due > Instant::now() {
+            return;
+        }
         if let Some(processor) = self.js_processor.as_ref() {
             let version = processor.send(JsTask::RunTimers);
             self.in_flight_timer_version = Some(version);
@@ -2103,6 +2133,10 @@ impl WebView {
                 .extend(result.iframe_fetch_requests);
             self.pending_navigations.extend(result.navigation_requests);
 
+            self.next_js_timer_due = result
+                .next_timer_due_in_ms
+                .map(|ms| Instant::now() + std::time::Duration::from_millis(ms));
+
             if let Some(in_flight) = self.in_flight_timer_version
                 && result.version >= in_flight
             {
@@ -2173,6 +2207,7 @@ impl WebView {
     fn drain_write_backs(&mut self) {
         use crate::engine::ui::registry::DomWrite;
         let mut applied = false;
+        let mut submits: Vec<u32> = Vec::new();
         while let Ok((node_id, write)) = self.write_back_rx.try_recv() {
             if let Some(weak) = self.layout_dom_refs.get(node_id as usize)
                 && let Some(node) = weak.upgrade()
@@ -2193,6 +2228,7 @@ impl WebView {
                             node.borrow().set_checkedness(checked);
                         }
                     }
+                    DomWrite::Submit => submits.push(node_id),
                 }
                 applied = true;
             }
@@ -2211,6 +2247,32 @@ impl WebView {
         // the in-flight JS tasks have all been applied.
         if applied {
             self.js_dom_dirty = true;
+        }
+
+        // Dispatch `submit` events on forms whose text input received Enter.
+        // Sync the DOM to the JS mirror first so the onsubmit handler reads
+        // the current input value, then fire the event.
+        if !submits.is_empty() {
+            self.sync_dom_to_worker();
+            let Some(processor) = self.js_processor.as_ref() else {
+                return;
+            };
+            for node_id in submits {
+                let Some(weak) = self.layout_dom_refs.get(node_id as usize) else {
+                    continue;
+                };
+                let Some(node) = weak.upgrade() else {
+                    continue;
+                };
+                let js_dom_id = Rc::as_ptr(&node) as usize;
+                let Some(&js_dom_id) = self.js_dom_ids.get(&js_dom_id) else {
+                    continue;
+                };
+                processor.send(JsTask::DispatchElementEvent {
+                    dom_id: js_dom_id,
+                    event_type: "submit".to_string(),
+                });
+            }
         }
     }
 
@@ -2374,6 +2436,8 @@ impl WebView {
         self.layout_requested_version = 0;
         self.layout_applied_version = 0;
         self.positioned_layout = None;
+        self.js_computed_styles_layout_version = None;
+        self.js_layout_metrics_key = None;
         self.layout_dom_refs.clear();
         self.interaction_state = Arc::new(InteractionState::default());
         self.interaction_version = 0;
@@ -2390,6 +2454,7 @@ impl WebView {
         self.pending_js_tasks = 0;
         self.js_dom_dirty = false;
         self.in_flight_timer_version = None;
+        self.next_js_timer_due = None;
         self.pending_js_fetches.clear();
         self.pending_devtools_requests.clear();
         self.reset_js_trace_buffer();
@@ -2519,21 +2584,50 @@ impl WebView {
             return;
         };
 
-        let layout_metrics = collect_js_layout_metrics(
-            layout,
-            info,
-            &self.layout_dom_refs,
-            &self.js_dom_ids,
-            viewport,
+        // Serializing every laid-out node for `getBoundingClientRect` and
+        // `getComputedStyle` costs time proportional to the document size — on
+        // a heavy page it dominates the frame — and only a scripted page can
+        // observe the result. Skip it when no JS runtime is attached, and send
+        // only the half that actually changed.
+        if self.js_processor.is_none() {
+            return;
+        }
+        let layout_version = self.layout_applied_version;
+        let metrics_key = (
+            layout_version,
+            (viewport.0.to_bits(), viewport.1.to_bits()),
+            layout_scroll_signature(info),
         );
-        let computed_styles =
-            collect_js_computed_styles(layout, info, &self.layout_dom_refs, &self.js_dom_ids);
+        let metrics_stale = self.js_layout_metrics_key != Some(metrics_key);
+        let styles_stale = self.js_computed_styles_layout_version != Some(layout_version);
+        if !metrics_stale && !styles_stale {
+            return;
+        }
+
+        let layout_metrics = metrics_stale.then(|| {
+            collect_js_layout_metrics(
+                layout,
+                info,
+                &self.layout_dom_refs,
+                &self.js_dom_ids,
+                viewport,
+            )
+        });
+        let computed_styles = styles_stale.then(|| {
+            collect_js_computed_styles(layout, info, &self.layout_dom_refs, &self.js_dom_ids)
+        });
         if let Some(processor) = self.js_processor.as_ref() {
             processor.send(JsTask::SetLayoutMetrics {
                 metrics: layout_metrics,
                 computed_styles,
             });
             self.pending_js_tasks += 1;
+        }
+        if metrics_stale {
+            self.js_layout_metrics_key = Some(metrics_key);
+        }
+        if styles_stale {
+            self.js_computed_styles_layout_version = Some(layout_version);
         }
     }
 
@@ -2653,6 +2747,30 @@ impl WebView {
 
         Url::parse(url).or_else(|_| base.join(url))
     }
+}
+
+/// Hashes the scroll offsets of every laid-out node.
+///
+/// Scrolling moves boxes without rebuilding the layout tree, so the offsets are
+/// part of the identity of the geometry snapshot handed to the JS runtime.
+/// The walk allocates nothing and only reads offsets, so it is far cheaper than
+/// the serialization it guards.
+fn layout_scroll_signature(info: &InfoNode) -> u64 {
+    fn mix(hash: &mut u64, value: f32) {
+        *hash = (*hash ^ u64::from(value.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    fn walk(info: &InfoNode, hash: &mut u64) {
+        let (x, y) = info.kind.scroll_offsets();
+        mix(hash, x);
+        mix(hash, y);
+        for child in &info.children {
+            walk(child, hash);
+        }
+    }
+
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    walk(info, &mut hash);
+    hash
 }
 
 /// Builds the geometry snapshot used by DOM measurement APIs from the same
@@ -4805,6 +4923,131 @@ mod tests {
         text.chars().filter(|c| !c.is_whitespace()).collect()
     }
 
+    /// Viewport culling must drop what the scroller hides and keep what it
+    /// reveals: the draw list is regenerated per frame, so a culling mistake
+    /// shows up as text that disappears (or fails to appear) on scroll.
+    #[test]
+    fn draw_commands_cull_text_outside_the_scrollport() {
+        let mut webview = WebView::default();
+        webview.tick();
+        webview.on_html_fetched(
+            r#"<html><head><style>
+                    #scroller { height: 100px; overflow: auto }
+                    #spacer { height: 400px }
+               </style></head>
+               <body><div id="scroller">
+                   <p id="first">first line</p>
+                   <div id="spacer"></div>
+                   <p id="far">far line</p>
+               </div></body></html>"#
+                .to_string(),
+            Url::parse("https://example.test/culling.html").unwrap(),
+        );
+        pump_until(
+            &mut webview,
+            |wv| wv.layout_and_info.is_some() && !wv.layout_pending,
+            "the first settled layout",
+        );
+
+        let before = paint_text(&webview);
+        assert!(before.contains("firstline"), "visible text must paint");
+        assert!(
+            !before.contains("farline"),
+            "text below the scrollport must not emit draw commands"
+        );
+
+        {
+            let (layout, info) = webview.layout_and_info_mut().expect("a layout");
+            let scrolled = crate::engine::input::scroll_at(
+                layout,
+                info,
+                (800.0, 600.0),
+                20.0,
+                60.0,
+                0.0,
+                400.0,
+            );
+            assert!(scrolled.is_some(), "the scroller must scroll");
+        }
+
+        let after = paint_text(&webview);
+        assert!(
+            after.contains("farline"),
+            "text scrolled into the scrollport must paint"
+        );
+        assert!(
+            !after.contains("firstline"),
+            "text scrolled out of the scrollport must not paint"
+        );
+    }
+
+    /// A component-shaped page (a server-rendered shell, components that build
+    /// their own markup in `connectedCallback`, a nested component that only
+    /// exists after that markup is inserted, and a stamped clone) must come out
+    /// of the real load path upgraded, connected and painted — the shape a site
+    /// like YouTube depends on.
+    #[test]
+    fn component_page_upgrades_and_paints_nested_custom_elements() {
+        let viewport = (800.0, 600.0);
+        let mut webview = WebView::default();
+        webview.relayout(viewport);
+        webview.on_html_fetched(
+            include_str!("../../../../resource/test/orinium-components-test.html").to_string(),
+            Url::parse("https://example.test/components.html").unwrap(),
+        );
+
+        let report = settled_probe(&mut webview, viewport, "components");
+        assert_eq!(report.len(), 7, "probe report shape: {report:?}");
+        let cards: usize = report[0].parse().expect("card count");
+        let upgraded: usize = report[1].parse().expect("upgraded count");
+        let rendered: usize = report[2].parse().expect("rendered count");
+        let badges: usize = report[3].parse().expect("badge count");
+        let titled: usize = report[5].parse().expect("titled count");
+        let log = &report[6];
+
+        // Server-rendered + two dynamic cards + the stamped clone.
+        assert_eq!(cards, 4, "card count, log: {log}");
+        assert_eq!(upgraded, cards, "every card must be upgraded, log: {log}");
+        assert_eq!(
+            rendered, cards,
+            "every connected card must build its tree, log: {log}"
+        );
+        assert_eq!(
+            badges, cards,
+            "each card must insert its nested badge, log: {log}"
+        );
+        assert_eq!(report[4], "NEW", "the nested badge must render its text");
+        assert_eq!(titled, cards, "every card must fill in its title");
+
+        // Upgrading an element that already carries an observed attribute
+        // reports it (null old value) before `connectedCallback`.
+        let attribute = log.find("card:attr:data-title:null=>Server rendered card");
+        let connected = log.find("card:connected:0");
+        assert!(
+            matches!((attribute, connected), (Some(attribute), Some(connected)) if attribute < connected),
+            "the attribute change must precede the connection, log: {log}"
+        );
+        assert!(
+            log.contains("feed:connected") && log.contains("list:connected"),
+            "nested and clone-stamping components must upgrade, log: {log}"
+        );
+
+        // The components are laid out and drawn, not merely upgraded.
+        let painted = paint_text(&webview);
+        for expected in [
+            "Serverrenderedcard",
+            "Dynamiccard1",
+            "Dynamiccard2",
+            "Clonedcard",
+            "NEW",
+        ] {
+            assert!(
+                painted.contains(expected),
+                "{expected} must paint, painted: {painted}"
+            );
+        }
+    }
+
     #[test]
     fn iframe_content_documents_are_fetched_grafted_and_laid_out() {
         let mut webview = WebView::default();
@@ -5628,6 +5871,220 @@ mod tests {
             .unwrap();
         assert_eq!(result.borrow().value.get_attr("data-timer"), Some("ran"));
         assert!(webview.needs_redraw());
+    }
+
+    /// Drives the page until a layout is applied **and** the JS thread holds the
+    /// measurement snapshot for that same layout.
+    ///
+    /// The document goes through several layouts while loading (UA-only, then
+    /// after the author CSS, then after each script commit), so waiting for one
+    /// result is not enough: the same layout generation must be observed twice
+    /// with a relayout in between and the JS thread idle.
+    fn settle_page(webview: &mut WebView, viewport: (f32, f32)) {
+        let mut relaid_out = None;
+        pump_until(
+            webview,
+            |wv| {
+                // Author CSS and the page scripts run before `ScriptApplied`;
+                // earlier layouts reflect partial styling.
+                if wv.phase != PagePhase::ScriptApplied {
+                    relaid_out = None;
+                    return false;
+                }
+                if wv.layout_and_info.is_none() || wv.layout_pending {
+                    relaid_out = None;
+                    return false;
+                }
+                if relaid_out != Some(wv.layout_applied_version) {
+                    wv.relayout(viewport);
+                    relaid_out = Some(wv.layout_applied_version);
+                    return false;
+                }
+                wv.pending_js_tasks == 0 && wv.in_flight_timer_version.is_none()
+            },
+            "a settled page (layout plus JS measurement snapshot)",
+        );
+    }
+
+    /// Probes until two consecutive settled frames report identical values.
+    ///
+    /// Every script commit rebuilds the page, and the first committed layout
+    /// can still predate the author CSS, so a single reading is not stable.
+    fn settled_probe(webview: &mut WebView, viewport: (f32, f32), tag: &str) -> Vec<String> {
+        let mut previous: Option<Vec<String>> = None;
+        for round in 0..8 {
+            settle_page(webview, viewport);
+            let attribute = format!("data-{tag}-{round}");
+            run_page_probe(webview, &attribute);
+            let values = probe_values(webview, &attribute);
+            if previous.as_ref() == Some(&values) {
+                return values;
+            }
+            previous = Some(values);
+        }
+        panic!("page measurements did not settle for {tag}");
+    }
+
+    /// Runs the page's `__probe(attribute)` helper and waits for the DOM
+    /// commit that carries its result.
+    fn run_page_probe(webview: &mut WebView, attribute: &str) {
+        webview
+            .js_processor
+            .as_ref()
+            .expect("the page runs scripts")
+            .send(JsTask::RunScript {
+                source: format!("__probe(\"{attribute}\")"),
+                label: Some("probe".to_string()),
+            });
+        webview.pending_js_tasks += 1;
+        pump_until(
+            webview,
+            |wv| {
+                wv.document_info()
+                    .and_then(|info| info.dom.get_element_by_id("result"))
+                    .is_some_and(|node| node.borrow().value.get_attr(attribute).is_some())
+            },
+            attribute,
+        );
+    }
+
+    /// The `|`-separated values a probe recorded on `#result`.
+    fn probe_values(webview: &mut WebView, attribute: &str) -> Vec<String> {
+        let recorded = webview
+            .document_info()
+            .expect("a document")
+            .dom
+            .get_element_by_id("result")
+            .expect("the probe result element")
+            .borrow()
+            .value
+            .get_attr(attribute)
+            .unwrap_or_else(|| panic!("no {attribute} recorded"))
+            .to_string();
+        recorded.split('|').map(str::to_string).collect()
+    }
+
+    /// The relayout memo must not lose what `getBoundingClientRect()` and
+    /// `getComputedStyle()` report: a frame that changed nothing reuses the
+    /// snapshot the JS runtime already holds, and a frame that only scrolled
+    /// refreshes geometry while leaving computed styles in place.
+    #[test]
+    fn memoized_relayout_keeps_js_geometry_and_computed_styles() {
+        let viewport = (800.0, 600.0);
+        let mut webview = WebView::default();
+        webview.relayout(viewport);
+        webview.on_html_fetched(
+            r#"<html><head><style>
+                    #scroller { height: 100px; overflow: auto }
+                    #spacer { height: 400px }
+                    #target { width: 200px; height: 50px; background-color: #010203 }
+               </style></head>
+               <body>
+                 <div id="scroller"><div id="spacer"></div><div id="target"></div></div>
+                 <div id="result"></div>
+                 <script>
+                   window.__probe = function (attribute) {
+                     var target = document.getElementById("target");
+                     var rect = target.getBoundingClientRect();
+                     var style = getComputedStyle(target);
+                     document.getElementById("result").setAttribute(
+                       attribute,
+                       [rect.x, rect.y, rect.width, rect.height,
+                        style.getPropertyValue("background-color"),
+                        style.getPropertyValue("width")].join("|")
+                     );
+                   };
+                 </script>
+               </body></html>"#
+                .to_string(),
+            Url::parse("https://example.test/heavy").unwrap(),
+        );
+        let first = settled_probe(&mut webview, viewport, "first");
+        assert_eq!(first[2], "200", "getBoundingClientRect width");
+        assert_eq!(first[3], "50", "getBoundingClientRect height");
+        assert_eq!(first[4], "#010203", "getComputedStyle background-color");
+        assert_eq!(first[5], "200px", "getComputedStyle width");
+
+        // The probe's own attribute write rebuilds the page, so probe until the
+        // values stop moving and use that as the baseline every later frame
+        // must reproduce.
+        let baseline = settled_probe(&mut webview, viewport, "baseline");
+        assert_eq!(
+            baseline, first,
+            "a layout rebuild that changes no geometry keeps the JS-visible values"
+        );
+
+        // A frame where nothing changed reuses both maps: nothing is re-sent,
+        // and the JS runtime must still answer from the snapshot it holds.
+        settle_page(&mut webview, viewport);
+        let layout_version = webview.layout_applied_version;
+        let metrics_key = webview.js_layout_metrics_key;
+        let styles_version = webview.js_computed_styles_layout_version;
+        assert_eq!(
+            styles_version,
+            Some(layout_version),
+            "the settled page has a computed-style snapshot"
+        );
+        webview.relayout(viewport);
+        assert_eq!(
+            webview.layout_applied_version, layout_version,
+            "the memo test frame must not rebuild the layout"
+        );
+        assert_eq!(
+            webview.pending_js_tasks, 0,
+            "an unchanged frame must not re-serialize the layout for JS"
+        );
+        assert_eq!(webview.js_layout_metrics_key, metrics_key);
+        assert_eq!(webview.js_computed_styles_layout_version, styles_version);
+        webview.relayout(viewport);
+        run_page_probe(&mut webview, "data-memoized");
+        assert_eq!(
+            probe_values(&mut webview, "data-memoized"),
+            baseline,
+            "a memoized relayout must keep every JS-visible value"
+        );
+
+        // Scrolling moves the box without rebuilding the layout: only geometry
+        // is re-sent, so computed styles must survive untouched while the
+        // rectangle follows the new scroll offset.
+        settle_page(&mut webview, viewport);
+        let scrolled = {
+            let (layout, info) = webview.layout_and_info_mut().expect("a layout");
+            crate::engine::input::scroll_at(layout, info, viewport, 20.0, 60.0, 0.0, 60.0)
+        };
+        assert!(scrolled.is_some(), "the test page must scroll");
+        let metrics_key = webview.js_layout_metrics_key;
+        let styles_version = webview.js_computed_styles_layout_version;
+        webview.relayout(viewport);
+        // Scroll offsets move boxes without a new layout: geometry is refreshed
+        // for JS, computed styles are left in place (and stay correct).
+        assert_ne!(
+            webview.js_layout_metrics_key, metrics_key,
+            "a scroll-only frame must hand JS the new geometry"
+        );
+        assert_eq!(
+            webview.js_computed_styles_layout_version, styles_version,
+            "a scroll-only frame must not re-serialize computed styles"
+        );
+        pump_until(
+            &mut webview,
+            |wv| wv.pending_js_tasks == 0 && wv.in_flight_timer_version.is_none(),
+            "the scrolled geometry snapshot",
+        );
+        run_page_probe(&mut webview, "data-scrolled");
+        let after = probe_values(&mut webview, "data-scrolled");
+        assert_eq!(
+            after[4..],
+            first[4..],
+            "computed styles must survive a scroll-only relayout"
+        );
+        assert_eq!(after[0], first[0], "scroll did not move the box on X");
+        assert_eq!(after[2..4], first[2..4], "box size did not change");
+        assert_eq!(
+            after[1].parse::<f64>().unwrap(),
+            first[1].parse::<f64>().unwrap() - 60.0,
+            "getBoundingClientRect must follow the scroll offset"
+        );
     }
 
     #[test]
