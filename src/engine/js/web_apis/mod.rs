@@ -33,6 +33,7 @@
 //! ```
 
 pub(crate) mod abort;
+pub(crate) mod audio;
 pub(crate) mod browser_env;
 pub(crate) mod console;
 pub(crate) mod css;
