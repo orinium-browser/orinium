@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GitHub About pane width reproduction</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; }
+    body { color: #1f2328; font: 14px/1.5 system-ui, sans-serif; }
+
+    /* Layout declarations copied from GitHub Primer's PageLayout rules. */
+    @layer primer-react {
+      .prc-PageLayout-PageLayoutRoot--KH-d {
+        --spacing-none: 0;
+        --spacing-normal: 1rem;
+        --pane-width-large: 100%;
+        --pane-width-size: 0;
+        --spacing: 0;
+        --spacing-row: 0;
+        --spacing-column: 0;
+        padding: var(--spacing);
+        width: 100%;
+        display: flex;
+      }
+      @media screen and (width>=1012px) {
+        .prc-PageLayout-PageLayoutRoot--KH-d {
+          --spacing-normal: 1.5rem;
+          --pane-width-large: 320px;
+        }
+      }
+      .prc-PageLayout-PageLayoutWrapper-2BhU2 {
+        flex-wrap: wrap;
+        width: 100%;
+        display: flex;
+      }
+      .prc-PageLayout-PaneWrapper-pHPop {
+        width: 100%;
+        margin-left: 0;
+        margin-right: 0;
+        display: flex;
+      }
+      @media screen and (width>=768px) {
+        .prc-PageLayout-PaneWrapper-pHPop {
+          width: auto;
+          flex-shrink: 0;
+        }
+      }
+      .prc-PageLayout-Pane-AyzHK {
+        padding: var(--spacing);
+        width: var(--pane-width-size);
+      }
+      .borderGrid__VCnF9i { display: grid; }
+      .sidebarSection__oqw6Y8 { padding: 16px 0; }
+    }
+    h2 { font-size: 16px; font-weight: 600; line-height: 24px; margin: 0 0 8px; }
+    p { line-height: 24px; margin: 0; }
+  </style>
+</head>
+<body>
+  <div class="prc-PageLayout-PageLayoutRoot--KH-d" style="--spacing:var(--spacing-none)">
+    <div class="prc-PageLayout-PageLayoutWrapper-2BhU2">
+    <main style="flex:1 1 auto; min-width:0; padding:32px">
+      <h1>ui_layout-rs</h1>
+      <p>Repository content occupies the flexible page area.</p>
+    </main>
+    <aside class="prc-PageLayout-PaneWrapper-pHPop" style="--offset-header:0px;--spacing-row:var(--spacing-none);--spacing-column:var(--spacing-none)" data-position="end">
+      <div class="prc-PageLayout-Pane-AyzHK" style="--spacing:var(--spacing-normal);--pane-min-width:256px;--pane-max-width:calc(100vw - var(--pane-max-width-diff));--pane-width-size:var(--pane-width-large);--pane-width:320px">
+        <div class="borderGrid__VCnF9i">
+          <section class="sidebarSection__oqw6Y8">
+            <h2>About</h2>
+            <p>A minimal Flexbox-inspired layout engine for Rust GUI development.</p>
+          </section>
+        </div>
+      </div>
+    </aside>
+    </div>
+  </div>
+</body>
+</html>

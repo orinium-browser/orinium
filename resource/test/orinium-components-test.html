@@ -1,0 +1,170 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Orinium custom element components</title>
+<style>
+  body { margin: 0; padding: 8px; font-family: sans-serif; font-size: 14px }
+  ytd-app, yt-feed, yt-list, yt-card, yt-badge { display: block }
+  .card { display: block; margin-bottom: 8px; border: 1px solid #cccccc }
+  .title { display: block; font-size: 16px; font-weight: 600 }
+  .meta { display: block; font-size: 12px; color: #606060 }
+  yt-badge { display: inline-block; font-size: 11px; color: #cc0000 }
+  #status { display: block; margin-top: 8px; font-size: 12px }
+</style>
+</head>
+<body>
+<!--
+  A page shaped like a component site: a server-rendered shell whose custom
+  elements are upgraded by the definitions below, components that build their
+  own markup in `connectedCallback`, a nested component that only exists after
+  that markup is inserted, and a component that stamps a clone.
+-->
+<ytd-app data-theme="dark">
+  <yt-feed data-count="3">
+    <yt-card data-index="0" data-title="Server rendered card"></yt-card>
+  </yt-feed>
+  <yt-list></yt-list>
+</ytd-app>
+<div id="status"></div>
+<div id="result"></div>
+<script>
+window.__ceLog = [];
+function note(entry) {
+  window.__ceLog.push(entry);
+}
+
+class YtBadge extends HTMLElement {
+  connectedCallback() {
+    note("badge:connected");
+    if (!this.textContent) {
+      this.textContent = "NEW";
+    }
+  }
+}
+customElements.define("yt-badge", YtBadge);
+
+class YtCard extends HTMLElement {
+  attributeChangedCallback(name, oldValue, newValue) {
+    note("card:attr:" + name + ":" + oldValue + "=>" + newValue);
+  }
+  connectedCallback() {
+    note("card:connected:" + this.getAttribute("data-index"));
+    if (this.getAttribute("data-rendered") === "yes") {
+      return;
+    }
+    this.setAttribute("data-rendered", "yes");
+    // A component builds its own tree and inserts it as one subtree; the
+    // nested `<yt-badge>` does not exist before this insertion.
+    const box = document.createElement("div");
+    box.setAttribute("class", "card");
+    box.innerHTML =
+      "<span class='title'></span>" +
+      "<span class='meta'>Channel " + this.getAttribute("data-index") + "</span>" +
+      "<yt-badge></yt-badge>";
+    const title = box.querySelector(".title");
+    title.textContent = this.getAttribute("data-title") || "untitled";
+    this.appendChild(box);
+  }
+  disconnectedCallback() {
+    note("card:disconnected:" + this.getAttribute("data-index"));
+  }
+}
+YtCard.observedAttributes = ["data-title"];
+customElements.define("yt-card", YtCard);
+
+class YtFeed extends HTMLElement {
+  connectedCallback() {
+    note("feed:connected");
+    const wanted = Number(this.getAttribute("data-count") || "0");
+    const existing = this.querySelectorAll("yt-card").length;
+    for (let index = existing; index < wanted; index++) {
+      const card = document.createElement("yt-card");
+      card.setAttribute("data-index", String(index));
+      card.setAttribute("data-title", "Dynamic card " + index);
+      this.appendChild(card);
+    }
+    note("feed:cards:" + this.querySelectorAll("yt-card").length);
+  }
+}
+customElements.define("yt-feed", YtFeed);
+
+class YtList extends HTMLElement {
+  connectedCallback() {
+    note("list:connected");
+    if (this.getAttribute("data-stamped") === "yes") {
+      return;
+    }
+    this.setAttribute("data-stamped", "yes");
+    // Cloning a subtree produces elements without a class; they are upgraded
+    // when the clone is inserted.
+    const source = document.createElement("div");
+    source.innerHTML =
+      "<yt-card data-index='9' data-title='Cloned card'></yt-card>";
+    this.appendChild(source.cloneNode(true));
+  }
+}
+customElements.define("yt-list", YtList);
+
+class YtdApp extends HTMLElement {
+  connectedCallback() {
+    note("app:connected");
+  }
+}
+customElements.define("ytd-app", YtdApp);
+
+window.YtCard = YtCard;
+
+const cards = document.querySelectorAll("yt-card");
+let rendered = 0;
+for (let index = 0; index < cards.length; index++) {
+  if (cards[index].getAttribute("data-rendered") === "yes") {
+    rendered++;
+  }
+}
+document.getElementById("status").textContent =
+  "cards=" + cards.length + " rendered=" + rendered;
+
+// Used by the webview test to read the live DOM through the page itself.
+window.__probe = function (attribute) {
+  const cards = document.querySelectorAll("yt-card");
+  let upgraded = 0;
+  let rendered = 0;
+  for (let index = 0; index < cards.length; index++) {
+    if (cards[index] instanceof window.YtCard) {
+      upgraded++;
+    }
+    if (cards[index].getAttribute("data-rendered") === "yes") {
+      rendered++;
+    }
+  }
+  const badges = document.querySelectorAll("yt-badge");
+  let badgeText = "";
+  let titled = 0;
+  const titles = document.querySelectorAll(".title");
+  for (let index = 0; index < titles.length; index++) {
+    if (titles[index].textContent) {
+      titled++;
+    }
+  }
+  for (let index = 0; index < badges.length; index++) {
+    if (badges[index].textContent) {
+      badgeText = badges[index].textContent;
+    }
+  }
+  document.getElementById("result").setAttribute(
+    attribute,
+    [
+      cards.length,
+      upgraded,
+      rendered,
+      badges.length,
+      badgeText,
+      titled,
+      window.__ceLog.join(","),
+    ].join("|")
+  );
+};
+</script>
+</body>
+</html>

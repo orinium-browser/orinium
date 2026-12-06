@@ -1,0 +1,784 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Animation Runtime Test Suite</title>
+        <style>
+            :root {
+                color-scheme: dark;
+                font-family: ui-sans-serif, system-ui, sans-serif;
+                background: #10131a;
+                color: #e8edf5;
+                --panel: #191f2b;
+                --line: #30394a;
+                --muted: #9ba8ba;
+                --accent: #8ab4ff;
+                --green: #70d6a4;
+                --orange: #ffc078;
+            }
+            * {
+                box-sizing: border-box;
+            }
+            body {
+                margin: 0;
+                padding: 28px;
+            }
+            main {
+                max-width: 1120px;
+                margin: auto;
+            }
+            h1 {
+                margin: 0 0 8px;
+                font-size: clamp(1.7rem, 4vw, 2.5rem);
+            }
+            h2 {
+                margin: 0 0 14px;
+                font-size: 1.1rem;
+            }
+            p {
+                color: var(--muted);
+                line-height: 1.55;
+            }
+            code {
+                color: #c7d8ff;
+                font-family: ui-monospace, monospace;
+            }
+            .intro {
+                margin: 0 0 22px;
+            }
+            .toolbar {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 9px;
+                margin: 18px 0 24px;
+            }
+            button {
+                border: 1px solid #46536a;
+                border-radius: 8px;
+                padding: 9px 13px;
+                color: #eef4ff;
+                background: #263247;
+                font: inherit;
+                cursor: pointer;
+            }
+            button:hover {
+                background: #34445f;
+            }
+            button:focus-visible {
+                outline: 2px solid var(--accent);
+                outline-offset: 2px;
+            }
+            .section {
+                margin: 22px 0;
+                padding: 20px;
+                border: 1px solid var(--line);
+                border-radius: 14px;
+                background: var(--panel);
+            }
+            .section-head {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: baseline;
+                justify-content: space-between;
+                gap: 8px;
+            }
+            .section-head p {
+                margin: 0;
+                font-size: 0.88rem;
+            }
+            .grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+                gap: 12px;
+            }
+            .case {
+                min-width: 0;
+                padding: 14px;
+                border: 1px solid var(--line);
+                border-radius: 10px;
+                background: #141a24;
+            }
+            .case h3 {
+                margin: 0 0 5px;
+                font-size: 0.98rem;
+            }
+            .case p {
+                min-height: 40px;
+                margin: 0 0 12px;
+                font-size: 0.82rem;
+            }
+            .stage {
+                min-height: 100px;
+                display: grid;
+                place-items: center;
+                overflow: hidden;
+                border: 1px dashed #3b4659;
+                border-radius: 8px;
+                background:
+                    linear-gradient(
+                        45deg,
+                        #1b2330 25%,
+                        transparent 25%,
+                        transparent 75%,
+                        #1b2330 75%
+                    ),
+                    linear-gradient(
+                        45deg,
+                        #1b2330 25%,
+                        transparent 25%,
+                        transparent 75%,
+                        #1b2330 75%
+                    );
+                background-position:
+                    0 0,
+                    8px 8px;
+                background-size: 16px 16px;
+            }
+            .shape {
+                width: 42px;
+                height: 42px;
+                border-radius: 9px;
+                background: #78aaff;
+                box-shadow: 0 4px 18px #0006;
+            }
+            .wide {
+                width: 72px;
+            }
+            .controls {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 7px;
+                margin-top: 10px;
+            }
+            .controls button {
+                padding: 6px 9px;
+                font-size: 0.8rem;
+            }
+            .status {
+                margin-top: 9px;
+                color: var(--muted);
+                font:
+                    0.76rem ui-monospace,
+                    monospace;
+            }
+            .status.pass {
+                color: var(--green);
+            }
+            .status.fail {
+                color: #ff9292;
+            }
+            .status.running {
+                color: var(--orange);
+            }
+            .transition-basic .shape {
+                transition:
+                    transform 500ms ease,
+                    background-color 500ms ease;
+            }
+            .transition-basic.active .shape {
+                transform: translateX(55px) rotate(45deg);
+                background: #ff9e75;
+            }
+            .transition-delay .shape {
+                transition: transform 450ms ease 350ms;
+            }
+            .transition-delay.active .shape {
+                transform: translateX(55px);
+            }
+            .transition-timing .shape {
+                transition: transform 900ms cubic-bezier(0.2, 0.8, 0.2, 1);
+            }
+            .transition-timing.active .shape {
+                transform: translateX(55px);
+            }
+            .transition-interrupt .shape {
+                transition: transform 900ms ease;
+            }
+            .transition-interrupt.active .shape {
+                transform: translateX(65px);
+            }
+            .keyframes-basic .shape {
+                animation: travel 1.2s ease-in-out 0s 1 normal both;
+            }
+            @keyframes travel {
+                0% {
+                    transform: translateX(-55px);
+                    background: #78aaff;
+                }
+                50% {
+                    transform: translateX(0) scale(1.35);
+                    background: #c69bff;
+                }
+                100% {
+                    transform: translateX(55px);
+                    background: #ff9e75;
+                }
+            }
+            .fill-none .shape {
+                animation: lift 700ms ease 0ms 1 normal none;
+            }
+            .fill-forwards .shape {
+                animation: lift 700ms ease 0ms 1 normal forwards;
+            }
+            .fill-backwards .shape {
+                animation: lift 700ms ease 350ms 1 normal backwards;
+            }
+            .fill-both .shape {
+                animation: lift 700ms ease 350ms 1 normal both;
+            }
+            @keyframes lift {
+                from {
+                    transform: translateY(25px);
+                    opacity: 0.35;
+                }
+                to {
+                    transform: translateY(-25px);
+                    opacity: 1;
+                }
+            }
+            .direction-alternate .shape {
+                animation: slide 450ms ease-in-out 0s 4 alternate both;
+            }
+            @keyframes slide {
+                from {
+                    transform: translateX(-45px);
+                }
+                to {
+                    transform: translateX(45px);
+                }
+            }
+            .iteration .shape {
+                animation: pulse 400ms ease-in-out 0s 3 normal both;
+            }
+            @keyframes pulse {
+                50% {
+                    transform: scale(1.5);
+                    background: #ffc078;
+                }
+            }
+            .steps .shape {
+                animation: step-move 1.2s steps(4, end) 0s 1 both;
+            }
+            @keyframes step-move {
+                from {
+                    transform: translateX(-60px);
+                }
+                to {
+                    transform: translateX(60px);
+                }
+            }
+            .multi .shape {
+                animation:
+                    slide 900ms ease-in-out 0s 2 alternate both,
+                    pulse 450ms linear 0s 4 normal both;
+            }
+            .pause .shape {
+                animation: slide 1.8s linear 0s infinite alternate;
+            }
+            .pause.paused .shape {
+                animation-play-state: paused;
+            }
+            .negative-delay .shape {
+                animation: slide 2s linear -1s 1 normal both;
+            }
+            .log {
+                max-height: 210px;
+                overflow: auto;
+                padding: 12px;
+                border-radius: 9px;
+                background: #0d1118;
+                border: 1px solid var(--line);
+                font:
+                    0.78rem/1.6 ui-monospace,
+                    monospace;
+            }
+            .log div {
+                border-bottom: 1px solid #202938;
+                padding: 2px 0;
+            }
+            .muted {
+                color: var(--muted);
+            }
+            .tag {
+                display: inline-block;
+                padding: 2px 7px;
+                border-radius: 99px;
+                color: #c8d9f7;
+                background: #29364b;
+                font-size: 0.72rem;
+            }
+            @media (prefers-reduced-motion: reduce) {
+                *,
+                *::before,
+                *::after {
+                    scroll-behavior: auto !important;
+                }
+            }
+            @media (max-width: 600px) {
+                body {
+                    padding: 16px;
+                }
+                .section {
+                    padding: 14px;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <main>
+            <h1>Animation Runtime Test Suite</h1>
+            <p class="intro">
+                A self-contained visual test page for CSS transitions and CSS
+                animations. Run individual cases or use
+                <strong>Run all</strong>. Compare the observed result with each
+                expected behavior; the event log records transition and
+                animation lifecycle events.
+            </p>
+
+            <div class="toolbar">
+                <button id="run-all">Run all</button>
+                <button id="reset-all">Reset all</button>
+                <button id="clear-log">Clear event log</button>
+            </div>
+
+            <section class="section">
+                <div class="section-head">
+                    <h2>CSS Transitions</h2>
+                    <span class="tag">transition-*</span>
+                </div>
+                <div class="grid">
+                    <article class="case">
+                        <h3>TR-01 · Basic transition</h3>
+                        <p>
+                            Toggle a class. Transform and background color
+                            should interpolate over 500 ms.
+                        </p>
+                        <div
+                            class="stage transition-basic"
+                            data-case="tr-basic"
+                        >
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-toggle="tr-basic">Toggle</button
+                            ><button data-reset="tr-basic">Reset</button>
+                        </div>
+                        <div class="status" id="status-tr-basic">Ready</div>
+                    </article>
+                    <article class="case">
+                        <h3>TR-02 · Transition delay</h3>
+                        <p>
+                            The transform should wait about 350 ms before the
+                            450 ms transition begins.
+                        </p>
+                        <div
+                            class="stage transition-delay"
+                            data-case="tr-delay"
+                        >
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-toggle="tr-delay">Toggle</button
+                            ><button data-reset="tr-delay">Reset</button>
+                        </div>
+                        <div class="status" id="status-tr-delay">Ready</div>
+                    </article>
+                    <article class="case">
+                        <h3>TR-03 · Timing function</h3>
+                        <p>
+                            Movement should follow the custom cubic-bezier
+                            curve, not a linear speed profile.
+                        </p>
+                        <div
+                            class="stage transition-timing"
+                            data-case="tr-timing"
+                        >
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-toggle="tr-timing">Toggle</button
+                            ><button data-reset="tr-timing">Reset</button>
+                        </div>
+                        <div class="status" id="status-tr-timing">Ready</div>
+                    </article>
+                    <article class="case">
+                        <h3>TR-04 · Interrupted transition</h3>
+                        <p>
+                            Toggle twice quickly. The transition should reverse
+                            smoothly from its current value.
+                        </p>
+                        <div
+                            class="stage transition-interrupt"
+                            data-case="tr-interrupt"
+                        >
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-toggle="tr-interrupt">Toggle</button
+                            ><button data-reset="tr-interrupt">Reset</button>
+                        </div>
+                        <div class="status" id="status-tr-interrupt">Ready</div>
+                    </article>
+                </div>
+            </section>
+
+            <section class="section">
+                <div class="section-head">
+                    <h2>CSS Animations</h2>
+                    <span class="tag">@keyframes · animation-*</span>
+                </div>
+                <div class="grid">
+                    <article class="case">
+                        <h3>AN-01 · Keyframe interpolation</h3>
+                        <p>
+                            Three keyframe stops animate position, scale, and
+                            background color.
+                        </p>
+                        <div class="stage keyframes-basic" data-case="an-basic">
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-play="an-basic">Replay</button>
+                        </div>
+                        <div class="status" id="status-an-basic">Ready</div>
+                    </article>
+                    <article class="case">
+                        <h3>AN-02 · Fill mode: none</h3>
+                        <p>
+                            After completion, the element should return to its
+                            underlying style.
+                        </p>
+                        <div class="stage fill-none" data-case="an-fill-none">
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-play="an-fill-none">Replay</button>
+                        </div>
+                        <div class="status" id="status-an-fill-none">Ready</div>
+                    </article>
+                    <article class="case">
+                        <h3>AN-03 · Fill mode: forwards</h3>
+                        <p>
+                            After completion, the final keyframe should remain
+                            applied.
+                        </p>
+                        <div
+                            class="stage fill-forwards"
+                            data-case="an-fill-forwards"
+                        >
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-play="an-fill-forwards">Replay</button>
+                        </div>
+                        <div class="status" id="status-an-fill-forwards">
+                            Ready
+                        </div>
+                    </article>
+                    <article class="case">
+                        <h3>AN-04 · Fill mode: backwards / both</h3>
+                        <p>
+                            During the delay, backwards and both should apply
+                            the first keyframe.
+                        </p>
+                        <div
+                            class="stage fill-backwards"
+                            data-case="an-fill-backwards"
+                        >
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-play="an-fill-backwards">
+                                Replay
+                            </button>
+                        </div>
+                        <div class="status" id="status-an-fill-backwards">
+                            Ready
+                        </div>
+                    </article>
+                    <article class="case">
+                        <h3>AN-05 · Direction: alternate</h3>
+                        <p>
+                            Four iterations alternate forward and reverse; the
+                            final direction is reverse.
+                        </p>
+                        <div
+                            class="stage direction-alternate"
+                            data-case="an-direction"
+                        >
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-play="an-direction">Replay</button>
+                        </div>
+                        <div class="status" id="status-an-direction">Ready</div>
+                    </article>
+                    <article class="case">
+                        <h3>AN-06 · Iteration count</h3>
+                        <p>
+                            The pulse should run exactly three times, then
+                            retain its final state.
+                        </p>
+                        <div class="stage iteration" data-case="an-iteration">
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-play="an-iteration">Replay</button>
+                        </div>
+                        <div class="status" id="status-an-iteration">Ready</div>
+                    </article>
+                    <article class="case">
+                        <h3>AN-07 · Steps timing</h3>
+                        <p>
+                            Movement should advance in four discrete steps
+                            rather than interpolate smoothly.
+                        </p>
+                        <div class="stage steps" data-case="an-steps">
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-play="an-steps">Replay</button>
+                        </div>
+                        <div class="status" id="status-an-steps">Ready</div>
+                    </article>
+                    <article class="case">
+                        <h3>AN-08 · Multiple animations</h3>
+                        <p>
+                            Two animations run concurrently on the same element.
+                        </p>
+                        <div class="stage multi" data-case="an-multi">
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-play="an-multi">Replay</button>
+                        </div>
+                        <div class="status" id="status-an-multi">Ready</div>
+                    </article>
+                    <article class="case">
+                        <h3>AN-09 · Play state</h3>
+                        <p>
+                            Pause and resume an infinite alternate animation
+                            without resetting its progress.
+                        </p>
+                        <div class="stage pause" data-case="an-pause">
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button id="pause-toggle">Pause</button
+                            ><button data-reset="an-pause">Reset</button>
+                        </div>
+                        <div class="status" id="status-an-pause">Running</div>
+                    </article>
+                    <article class="case">
+                        <h3>AN-10 · Negative delay</h3>
+                        <p>
+                            A -1 s delay should start the 2 s animation at
+                            approximately its halfway point.
+                        </p>
+                        <div
+                            class="stage negative-delay"
+                            data-case="an-negative-delay"
+                        >
+                            <div class="shape"></div>
+                        </div>
+                        <div class="controls">
+                            <button data-reset="an-negative-delay">
+                                Reload case
+                            </button>
+                        </div>
+                        <div class="status" id="status-an-negative-delay">
+                            Ready
+                        </div>
+                    </article>
+                </div>
+            </section>
+
+            <section class="section">
+                <div class="section-head">
+                    <h2>Lifecycle event log</h2>
+                    <p>
+                        transitionrun · transitionstart · transitionend ·
+                        animationstart · animationiteration · animationend
+                    </p>
+                </div>
+                <div class="log" id="event-log" aria-live="polite">
+                    <div class="muted">Waiting for events…</div>
+                </div>
+            </section>
+            <p class="muted">
+                Note: this page is a visual/manual conformance aid, not a
+                complete WPT replacement. Browser support and reduced-motion
+                preferences may affect observations.
+            </p>
+        </main>
+        <script>
+            (() => {
+                const log = document.querySelector("#event-log");
+                const stages = [...document.querySelectorAll("[data-case]")];
+                const watchedEvents = [
+                    "transitionrun",
+                    "transitionstart",
+                    "transitionend",
+                    "transitioncancel",
+                    "animationstart",
+                    "animationiteration",
+                    "animationend",
+                    "animationcancel",
+                ];
+
+                function writeLog(message) {
+                    const row = document.createElement("div");
+                    row.textContent = `${(performance.now() / 1000).toFixed(2)}s  ${message}`;
+                    if (log.firstElementChild?.classList.contains("muted"))
+                        log.replaceChildren();
+                    log.prepend(row);
+                    while (log.children.length > 80)
+                        log.lastElementChild.remove();
+                }
+
+                stages.forEach((stage) =>
+                    watchedEvents.forEach((type) => {
+                        stage.addEventListener(type, (event) => {
+                            const detail =
+                                event.propertyName || event.animationName || "";
+                            writeLog(
+                                `${stage.dataset.case}: ${type}${detail ? ` (${detail})` : ""}`,
+                            );
+                        });
+                    }),
+                );
+
+                function setStatus(id, text, kind = "") {
+                    const node = document.querySelector(`#status-${id}`);
+                    if (!node) return;
+                    node.textContent = text;
+                    node.className = `status ${kind}`;
+                }
+
+                function resetCase(id) {
+                    const stage = document.querySelector(`[data-case="${id}"]`);
+                    if (!stage) return;
+                    stage.classList.remove("active", "paused");
+                    stage.querySelector(".shape").style().animation = "none";
+                    void stage.offsetWidth;
+                    stage.querySelector(".shape").style().animation = "";
+                    void stage.offsetWidth;
+                    setStatus(id, "Reset");
+                    if (id === "an-pause") {
+                        stage.classList.remove("paused");
+                        document.querySelector("#pause-toggle").textContent =
+                            "Pause";
+                        setStatus(id, "Running");
+                    }
+                }
+
+                function replay(id) {
+                    const stage = document.querySelector(`[data-case="${id}"]`);
+                    if (!stage) return;
+                    const shape = stage.querySelector(".shape");
+                    shape.style().animation = "none";
+                    void shape.offsetWidth;
+                    shape.style().animation = "";
+                    setStatus(id, "Animation replayed", "running");
+                    const duration =
+                        id === "an-direction"
+                            ? 1900
+                            : id === "an-iteration"
+                              ? 1300
+                              : id === "an-steps"
+                                ? 1300
+                                : id === "an-multi"
+                                  ? 1900
+                                  : id === "an-fill-backwards"
+                                    ? 1400
+                                    : 1500;
+                    window.setTimeout(
+                        () => setStatus(id, "Check final visual state"),
+                        duration,
+                    );
+                }
+
+                document.querySelectorAll("[data-toggle]").forEach((button) => {
+                    button.addEventListener("click", () => {
+                        const id = button.dataset.toggle;
+                        const stage = document.querySelector(
+                            `[data-case="${id}"]`,
+                        );
+                        stage.classList.toggle("active");
+                        setStatus(
+                            id,
+                            stage.classList.contains("active")
+                                ? "Transition active"
+                                : "Transition reversed",
+                            "running",
+                        );
+                    });
+                });
+                document
+                    .querySelectorAll("[data-reset]")
+                    .forEach((button) =>
+                        button.addEventListener("click", () =>
+                            resetCase(button.dataset.reset),
+                        ),
+                    );
+                document
+                    .querySelectorAll("[data-play]")
+                    .forEach((button) =>
+                        button.addEventListener("click", () =>
+                            replay(button.dataset.play),
+                        ),
+                    );
+
+                document
+                    .querySelector("#pause-toggle")
+                    .addEventListener("click", (event) => {
+                        const stage = document.querySelector(
+                            '[data-case="an-pause"]',
+                        );
+                        const paused = stage.classList.toggle("paused");
+                        event.currentTarget.textContent = paused
+                            ? "Resume"
+                            : "Pause";
+                        setStatus(
+                            "an-pause",
+                            paused ? "Paused" : "Running",
+                            "running",
+                        );
+                    });
+
+                document
+                    .querySelector("#reset-all")
+                    .addEventListener("click", () => {
+                        stages.forEach((stage) =>
+                            resetCase(stage.dataset.case),
+                        );
+                        writeLog("All cases reset");
+                    });
+                document
+                    .querySelector("#run-all")
+                    .addEventListener("click", () => {
+                        stages.forEach((stage) => {
+                            const id = stage.dataset.case;
+                            if (id.startsWith("tr-")) {
+                                stage.classList.add("active");
+                                setStatus(id, "Transition started", "running");
+                            } else if (id === "an-pause") {
+                                stage.classList.remove("paused");
+                                setStatus(id, "Running", "running");
+                            } else {
+                                replay(id);
+                            }
+                        });
+                        writeLog("Run all requested");
+                    });
+                document
+                    .querySelector("#clear-log")
+                    .addEventListener("click", () => {
+                        log.innerHTML =
+                            '<div class="muted">Waiting for events…</div>';
+                    });
+            })();
+        </script>
+    </body>
+</html>

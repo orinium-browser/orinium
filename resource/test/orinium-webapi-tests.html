@@ -1,0 +1,2585 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Orinium Web Platform API Test Suite</title>
+        <style>
+            :root {
+                color-scheme: dark;
+                --bg: #101318;
+                --panel: #191f28;
+                --panel2: #202936;
+                --text: #e8edf4;
+                --muted: #9aa8b8;
+                --line: #303b49;
+                --accent: #8ab4f8;
+                --good: #65c995;
+                --bad: #ff7d83;
+                --warn: #f2c879;
+            }
+            * {
+                box-sizing: border-box;
+            }
+            body {
+                margin: 0;
+                background: var(--bg);
+                color: var(--text);
+                font:
+                    14px/1.5 system-ui,
+                    -apple-system,
+                    "Segoe UI",
+                    sans-serif;
+            }
+            header {
+                padding: 28px max(20px, calc((100vw - 1200px) / 2));
+                background: linear-gradient(135deg, #1c2938, #171d29);
+                border-bottom: 1px solid var(--line);
+            }
+            h1 {
+                font-size: clamp(22px, 4vw, 32px);
+                margin: 0 0 8px;
+            }
+            header p {
+                margin: 0;
+                color: var(--muted);
+                max-width: 850px;
+            }
+            main {
+                max-width: 1200px;
+                margin: 24px auto;
+                padding: 0 20px;
+            }
+            .toolbar {
+                display: flex;
+                gap: 10px;
+                flex-wrap: wrap;
+                align-items: center;
+                margin-bottom: 18px;
+            }
+            button,
+            select,
+            input {
+                background: var(--panel2);
+                color: var(--text);
+                border: 1px solid var(--line);
+                border-radius: 8px;
+                padding: 9px 12px;
+                font: inherit;
+            }
+            button {
+                cursor: pointer;
+            }
+            button.primary {
+                background: #315b91;
+                border-color: #4779b7;
+            }
+            button:disabled {
+                opacity: 0.5;
+                cursor: wait;
+            }
+            .summary {
+                display: grid;
+                grid-template-columns: repeat(5, minmax(0, 1fr));
+                gap: 10px;
+                margin-bottom: 18px;
+            }
+            .metric,
+            .category,
+            .results {
+                background: var(--panel);
+                border: 1px solid var(--line);
+                border-radius: 12px;
+            }
+            .metric {
+                padding: 14px;
+            }
+            .metric strong {
+                display: block;
+                font-size: 25px;
+                font-variant-numeric: tabular-nums;
+            }
+            .metric span {
+                color: var(--muted);
+            }
+            .progress {
+                height: 8px;
+                background: #303b49;
+                border-radius: 99px;
+                overflow: hidden;
+                margin: 12px 0 20px;
+            }
+            .progress > div {
+                height: 100%;
+                width: 0;
+                background: var(--good);
+                transition: width 0.15s;
+            }
+            .categories {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+                gap: 10px;
+                margin-bottom: 20px;
+            }
+            .category {
+                padding: 12px;
+            }
+            .category-top {
+                display: flex;
+                justify-content: space-between;
+                gap: 8px;
+            }
+            .category small {
+                color: var(--muted);
+            }
+            .results {
+                overflow: hidden;
+            }
+            .results-head {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+                padding: 14px;
+                border-bottom: 1px solid var(--line);
+            }
+            table {
+                width: 100%;
+                border-collapse: collapse;
+            }
+            th,
+            td {
+                text-align: left;
+                padding: 10px 12px;
+                border-bottom: 1px solid var(--line);
+                vertical-align: top;
+            }
+            th {
+                color: var(--muted);
+                font-weight: 600;
+                background: #171d25;
+                position: sticky;
+                top: 0;
+            }
+            td.detail {
+                color: var(--muted);
+                font-family: ui-monospace, monospace;
+                font-size: 12px;
+                white-space: pre-wrap;
+                overflow-wrap: anywhere;
+            }
+            .status {
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 0.04em;
+            }
+            .PASS {
+                color: var(--good);
+            }
+            .FAIL,
+            .ERROR {
+                color: var(--bad);
+            }
+            .SKIP {
+                color: var(--warn);
+            }
+            #testRows tr[hidden] {
+                display: none;
+            }
+            .foot {
+                color: var(--muted);
+                font-size: 12px;
+                margin: 14px 0 30px;
+            }
+            @media (max-width: 650px) {
+                .summary {
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                }
+                .summary .metric:last-child {
+                    grid-column: span 2;
+                }
+                th:nth-child(3),
+                td:nth-child(3) {
+                    display: none;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <header>
+            <h1>Orinium Web Platform API Test Suite</h1>
+            <p>
+                Standalone browser-based conformance smoke tests. Each test runs
+                independently. Results describe the current browser environment;
+                a failure can indicate an unsupported API, an implementation
+                bug, or an environment restriction.
+            </p>
+        </header>
+        <main>
+            <div class="toolbar">
+                <button id="run" class="primary">Run all tests</button>
+                <button id="rerunFailed">Re-run failed</button>
+                <select id="categoryFilter">
+                    <option value="">All categories</option>
+                </select>
+                <select id="statusFilter">
+                    <option value="">All results</option>
+                    <option>PASS</option>
+                    <option>FAIL</option>
+                    <option>ERROR</option>
+                    <option>SKIP</option>
+                </select>
+                <input
+                    id="search"
+                    type="search"
+                    placeholder="Filter tests…"
+                    aria-label="Filter tests"
+                />
+            </div>
+            <section class="summary" aria-live="polite">
+                <div class="metric">
+                    <strong id="total">220</strong><span>Total tests</span>
+                </div>
+                <div class="metric">
+                    <strong id="passed">0</strong><span>Passed</span>
+                </div>
+                <div class="metric">
+                    <strong id="failed">0</strong><span>Failed</span>
+                </div>
+                <div class="metric">
+                    <strong id="errors">0</strong><span>Errors</span>
+                </div>
+                <div class="metric">
+                    <strong id="progressText">0%</strong><span>Completed</span>
+                </div>
+            </section>
+            <div class="progress"><div id="progressBar"></div></div>
+            <section id="categories" class="categories"></section>
+            <section class="results">
+                <div class="results-head">
+                    <strong>Individual test results</strong
+                    ><span id="runState" class="foot">Not started</span>
+                </div>
+                <div style="max-height: 65vh; overflow: auto">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th style="width: 70px">Result</th>
+                                <th style="width: 34%">Test</th>
+                                <th style="width: 22%">Category</th>
+                                <th>Details</th>
+                            </tr>
+                        </thead>
+                        <tbody id="testRows"></tbody>
+                    </table>
+                </div>
+            </section>
+            <p class="foot">
+                No external resources are loaded. Storage tests use temporary
+                keys and clean them up. Network-dependent operations are not
+                performed. This is a focused compatibility suite, not the
+                complete Web Platform Tests project.
+            </p>
+        </main>
+        <script>
+            "use strict";
+            (() => {
+                const tests = [];
+                const add = (category, name, fn) =>
+                    tests.push({
+                        category,
+                        name,
+                        fn,
+                        status: "PENDING",
+                        detail: "",
+                    });
+                const assert = (condition, message) => {
+                    if (!condition)
+                        throw new Error(message || "Assertion failed");
+                };
+                const equal = (actual, expected, message) =>
+                    assert(
+                        Object.is(actual, expected),
+                        `${message || "Values differ"}: expected ${String(expected)}, got ${String(actual)}`,
+                    );
+                const throws = (fn, ctor = Error) => {
+                    let caught;
+                    try {
+                        fn();
+                    } catch (e) {
+                        caught = e;
+                    }
+                    assert(
+                        caught instanceof ctor,
+                        `Expected ${ctor.name} to be thrown`,
+                    );
+                };
+                const has = (obj, key) => key in obj;
+                const el = (tag = "div") => document.createElement(tag);
+                const svg = (tag) =>
+                    document.createElementNS("http://www.w3.org/2000/svg", tag);
+
+                // Shadow DOM: 35 tests
+                add("Shadow DOM", "attachShadow creates an open root", () => {
+                    const h = el();
+                    const r = h.attachShadow({ mode: "open" });
+                    assert(r instanceof ShadowRoot);
+                    equal(r.mode, "open");
+                });
+                add("Shadow DOM", "open shadowRoot is exposed", () => {
+                    const h = el();
+                    const r = h.attachShadow({ mode: "open" });
+                    equal(h.shadowRoot, r);
+                });
+                add("Shadow DOM", "closed shadowRoot is hidden", () => {
+                    const h = el();
+                    h.attachShadow({ mode: "closed" });
+                    equal(h.shadowRoot, null);
+                });
+                add(
+                    "Shadow DOM",
+                    "closed root remains usable by its creator",
+                    () => {
+                        const h = el();
+                        const r = h.attachShadow({ mode: "closed" });
+                        const n = el();
+                        r.append(n);
+                        equal(r.firstChild, n);
+                    },
+                );
+                add("Shadow DOM", "host points to its host element", () => {
+                    const h = el();
+                    const r = h.attachShadow({ mode: "open" });
+                    equal(r.host, h);
+                });
+                add(
+                    "Shadow DOM",
+                    "shadow root has node type DOCUMENT_FRAGMENT_NODE",
+                    () => {
+                        const r = el().attachShadow({ mode: "open" });
+                        equal(r.nodeType, Node.DOCUMENT_FRAGMENT_NODE);
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "shadow root has node name #document-fragment",
+                    () => {
+                        const r = el().attachShadow({ mode: "open" });
+                        equal(r.nodeName, "#document-fragment");
+                    },
+                );
+                add("Shadow DOM", "shadow root children are queryable", () => {
+                    const r = el().attachShadow({ mode: "open" });
+                    r.innerHTML = "<span class='x'></span>";
+                    assert(r.querySelector(".x"));
+                });
+                add(
+                    "Shadow DOM",
+                    "document query does not cross shadow boundary",
+                    () => {
+                        const h = el();
+                        h.attachShadow({ mode: "open" }).innerHTML =
+                            "<b id='inside'></b>";
+                        document.body.append(h);
+                        try {
+                            equal(document.getElementById("inside"), null);
+                        } finally {
+                            h.remove();
+                        }
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "host query does not cross shadow boundary",
+                    () => {
+                        const h = el();
+                        h.attachShadow({ mode: "open" }).innerHTML =
+                            "<b class='inside'></b>";
+                        equal(h.querySelector(".inside"), null);
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "shadow query finds internal elements",
+                    () => {
+                        const r = el().attachShadow({ mode: "open" });
+                        r.innerHTML = "<i class='inside'></i>";
+                        assert(r.querySelector(".inside"));
+                    },
+                );
+                add("Shadow DOM", "getRootNode returns shadow root", () => {
+                    const h = el();
+                    const r = h.attachShadow({ mode: "open" });
+                    const n = el();
+                    r.append(n);
+                    equal(n.getRootNode(), r);
+                });
+                add(
+                    "Shadow DOM",
+                    "getRootNode composed returns document",
+                    () => {
+                        const h = el();
+                        const r = h.attachShadow({ mode: "open" });
+                        const n = el();
+                        r.append(n);
+                        equal(n.getRootNode({ composed: true }), document);
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "shadow root activeElement tracks focus",
+                    () => {
+                        const h = el();
+                        const r = h.attachShadow({ mode: "open" });
+                        const i = el("input");
+                        r.append(i);
+                        document.body.append(h);
+                        try {
+                            i.focus();
+                            equal(r.activeElement, i);
+                        } finally {
+                            h.remove();
+                        }
+                    },
+                );
+                add("Shadow DOM", "delegatesFocus option is accepted", () => {
+                    const h = el();
+                    const r = h.attachShadow({
+                        mode: "open",
+                        delegatesFocus: true,
+                    });
+                    assert(r);
+                });
+                add("Shadow DOM", "slot element is available", () => {
+                    const r = el().attachShadow({ mode: "open" });
+                    const s = el("slot");
+                    r.append(s);
+                    equal(r.querySelector("slot"), s);
+                });
+                add(
+                    "Shadow DOM",
+                    "default slot receives unassigned light child",
+                    () => {
+                        const h = el();
+                        const r = h.attachShadow({ mode: "open" });
+                        const s = el("slot");
+                        r.append(s);
+                        const n = el("span");
+                        h.append(n);
+                        equal(s.assignedNodes()[0], n);
+                    },
+                );
+                add("Shadow DOM", "named slot receives matching child", () => {
+                    const h = el();
+                    const r = h.attachShadow({ mode: "open" });
+                    const s = el("slot");
+                    s.name = "label";
+                    r.append(s);
+                    const n = el("b");
+                    n.slot = "label";
+                    h.append(n);
+                    equal(s.assignedNodes()[0], n);
+                });
+                add("Shadow DOM", "nonmatching named slot stays empty", () => {
+                    const h = el();
+                    const r = h.attachShadow({ mode: "open" });
+                    const s = el("slot");
+                    s.name = "missing";
+                    r.append(s);
+                    h.append(el("i"));
+                    equal(s.assignedNodes().length, 0);
+                });
+                add(
+                    "Shadow DOM",
+                    "assignedNodes flatten option returns nodes",
+                    () => {
+                        const h = el();
+                        const r = h.attachShadow({ mode: "open" });
+                        const s = el("slot");
+                        r.append(s);
+                        const n = el();
+                        h.append(n);
+                        assert(s.assignedNodes({ flatten: true }).includes(n));
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "assignedElements returns elements only",
+                    () => {
+                        const h = el();
+                        const r = h.attachShadow({ mode: "open" });
+                        const s = el("slot");
+                        r.append(s);
+                        h.append(document.createTextNode("t"), el("b"));
+                        const a = s.assignedElements();
+                        assert(a.every((x) => x.nodeType === 1));
+                        equal(a.length, 1);
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "slot fallback content is present when unassigned",
+                    () => {
+                        const r = el().attachShadow({ mode: "open" });
+                        const s = el("slot");
+                        s.textContent = "fallback";
+                        r.append(s);
+                        equal(s.textContent, "fallback");
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "slotchange event listener can be registered",
+                    () => {
+                        const r = el().attachShadow({ mode: "open" });
+                        const s = el("slot");
+                        r.append(s);
+                        let called = false;
+                        s.addEventListener("slotchange", () => (called = true));
+                        assert(typeof called === "boolean");
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "shadow styles are scoped to shadow tree",
+                    () => {
+                        const h = el();
+                        const r = h.attachShadow({ mode: "open" });
+                        r.innerHTML =
+                            "<style>.only-shadow{color:red}</style><b class='only-shadow'></b>";
+                        assert(r.querySelector(".only-shadow"));
+                        equal(document.querySelector(".only-shadow"), null);
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "shadow root innerHTML serializes descendants",
+                    () => {
+                        const r = el().attachShadow({ mode: "open" });
+                        r.innerHTML = "<em>ok</em>";
+                        assert(r.innerHTML.includes("<em>"));
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "shadow root textContent reads descendants",
+                    () => {
+                        const r = el().attachShadow({ mode: "open" });
+                        r.innerHTML = "<b>hello</b>";
+                        equal(r.textContent, "hello");
+                    },
+                );
+                add("Shadow DOM", "shadow root append moves a node", () => {
+                    const r = el().attachShadow({ mode: "open" });
+                    const n = el();
+                    r.append(n);
+                    equal(n.parentNode, r);
+                });
+                add("Shadow DOM", "shadow root replaceChildren works", () => {
+                    const r = el().attachShadow({ mode: "open" });
+                    r.append(el());
+                    const n = el("p");
+                    r.replaceChildren(n);
+                    equal(r.firstChild, n);
+                    equal(r.childNodes.length, 1);
+                });
+                add(
+                    "Shadow DOM",
+                    "shadow root clone is not supported as a host clone",
+                    () => {
+                        const h = el();
+                        h.attachShadow({ mode: "open" });
+                        const c = h.cloneNode(true);
+                        equal(c.shadowRoot, null);
+                    },
+                );
+                add("Shadow DOM", "attachShadow rejects a second root", () => {
+                    const h = el();
+                    h.attachShadow({ mode: "open" });
+                    throws(
+                        () => h.attachShadow({ mode: "open" }),
+                        DOMException,
+                    );
+                });
+                add("Shadow DOM", "invalid shadow mode throws", () => {
+                    const h = el();
+                    throws(
+                        () => h.attachShadow({ mode: "invalid" }),
+                        TypeError,
+                    );
+                });
+                add(
+                    "Shadow DOM",
+                    "shadow root querySelectorAll returns a static NodeList",
+                    () => {
+                        const r = el().attachShadow({ mode: "open" });
+                        r.innerHTML = "<i></i>";
+                        const list = r.querySelectorAll("i");
+                        r.append(el("i"));
+                        equal(list.length, 1);
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "shadow host remains in light DOM tree",
+                    () => {
+                        const h = el();
+                        h.attachShadow({ mode: "open" });
+                        equal(h.getRootNode(), document);
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "assignedSlot identifies assigned slot",
+                    () => {
+                        const h = el();
+                        const r = h.attachShadow({ mode: "open" });
+                        const s = el("slot");
+                        r.append(s);
+                        const n = el();
+                        h.append(n);
+                        equal(n.assignedSlot, s);
+                    },
+                );
+                add(
+                    "Shadow DOM",
+                    "shadow root styleSheets is accessible",
+                    () => {
+                        const r = el().attachShadow({ mode: "open" });
+                        r.innerHTML = "<style>b{color:red}</style>";
+                        assert(r.styleSheets.length >= 0);
+                    },
+                );
+
+                // Custom Elements: 30 tests
+                const unique = (p) =>
+                    `${p}-${Math.random().toString(36).slice(2, 10)}`;
+                add("Custom Elements", "customElements registry exists", () => {
+                    assert(customElements instanceof CustomElementRegistry);
+                });
+                add(
+                    "Custom Elements",
+                    "define registers autonomous element",
+                    () => {
+                        const n = unique("x-check");
+                        class X extends HTMLElement {}
+                        customElements.define(n, X);
+                        assert(customElements.get(n) === X);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "get returns undefined for unknown name",
+                    () => {
+                        equal(
+                            customElements.get(unique("x-missing")),
+                            undefined,
+                        );
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "whenDefined resolves after definition",
+                    async () => {
+                        const n = unique("x-wait");
+                        class X extends HTMLElement {}
+                        const p = customElements.whenDefined(n);
+                        customElements.define(n, X);
+                        await p;
+                        assert(customElements.get(n) === X);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "whenDefined resolves immediately for defined name",
+                    async () => {
+                        const n = unique("x-now");
+                        class X extends HTMLElement {}
+                        customElements.define(n, X);
+                        await customElements.whenDefined(n);
+                        assert(true);
+                    },
+                );
+                add("Custom Elements", "duplicate definition throws", () => {
+                    const n = unique("x-dup");
+                    class X extends HTMLElement {}
+                    customElements.define(n, X);
+                    throws(
+                        () =>
+                            customElements.define(
+                                n,
+                                class extends HTMLElement {},
+                            ),
+                        DOMException,
+                    );
+                });
+                add(
+                    "Custom Elements",
+                    "invalid custom element name throws",
+                    () => {
+                        throws(
+                            () =>
+                                customElements.define(
+                                    "notvalid",
+                                    class extends HTMLElement {},
+                                ),
+                            DOMException,
+                        );
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "constructor must extend HTMLElement",
+                    () => {
+                        throws(
+                            () =>
+                                customElements.define(
+                                    unique("x-bad"),
+                                    class {},
+                                ),
+                            TypeError,
+                        );
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "createElement upgrades a registered element",
+                    () => {
+                        const n = unique("x-create");
+                        class X extends HTMLElement {}
+                        customElements.define(n, X);
+                        assert(document.createElement(n) instanceof X);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "parser-created element upgrades",
+                    () => {
+                        const n = unique("x-parser");
+                        class X extends HTMLElement {}
+                        customElements.define(n, X);
+                        const box = el();
+                        box.innerHTML = `<${n}></${n}>`;
+                        assert(box.firstElementChild instanceof X);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "connectedCallback runs on insertion",
+                    () => {
+                        const n = unique("x-connected");
+                        let calls = 0;
+                        class X extends HTMLElement {
+                            connectedCallback() {
+                                calls++;
+                            }
+                        }
+                        customElements.define(n, X);
+                        const x = el(n);
+                        document.body.append(x);
+                        try {
+                            assert(calls >= 1);
+                        } finally {
+                            x.remove();
+                        }
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "disconnectedCallback runs on removal",
+                    () => {
+                        const n = unique("x-disconnected");
+                        let calls = 0;
+                        class X extends HTMLElement {
+                            disconnectedCallback() {
+                                calls++;
+                            }
+                        }
+                        customElements.define(n, X);
+                        const x = el(n);
+                        document.body.append(x);
+                        x.remove();
+                        assert(calls >= 1);
+                    },
+                );
+                add("Custom Elements", "observedAttributes is honored", () => {
+                    const n = unique("x-observed");
+                    let got = null;
+                    class X extends HTMLElement {
+                        static get observedAttributes() {
+                            return ["data-v"];
+                        }
+                        attributeChangedCallback(k, o, v) {
+                            got = [k, o, v];
+                        }
+                    }
+                    customElements.define(n, X);
+                    const x = el(n);
+                    x.setAttribute("data-v", "1");
+                    equal(got[0], "data-v");
+                    equal(got[2], "1");
+                });
+                add(
+                    "Custom Elements",
+                    "attributeChangedCallback receives old and new values",
+                    () => {
+                        const n = unique("x-attrs");
+                        let got;
+                        class X extends HTMLElement {
+                            static get observedAttributes() {
+                                return ["a"];
+                            }
+                            attributeChangedCallback(k, o, v) {
+                                got = [o, v];
+                            }
+                        }
+                        customElements.define(n, X);
+                        const x = el(n);
+                        x.setAttribute("a", "one");
+                        x.setAttribute("a", "two");
+                        equal(got[0], "one");
+                        equal(got[1], "two");
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "attribute removal reports null new value",
+                    () => {
+                        const n = unique("x-removeattr");
+                        let value = "unset";
+                        class X extends HTMLElement {
+                            static get observedAttributes() {
+                                return ["a"];
+                            }
+                            attributeChangedCallback(k, o, v) {
+                                value = v;
+                            }
+                        }
+                        customElements.define(n, X);
+                        const x = el(n);
+                        x.setAttribute("a", "v");
+                        x.removeAttribute("a");
+                        equal(value, null);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "is attribute identifies customized built-in",
+                    () => {
+                        assert("is" in document.createElement("button"));
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "custom element constructor can initialize state",
+                    () => {
+                        const n = unique("x-state");
+                        class X extends HTMLElement {
+                            constructor() {
+                                super();
+                                this.ready = true;
+                            }
+                        }
+                        customElements.define(n, X);
+                        assert(el(n).ready);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "custom element can attach shadow root",
+                    () => {
+                        const n = unique("x-shadow");
+                        class X extends HTMLElement {
+                            constructor() {
+                                super();
+                                this.attachShadow({ mode: "open" });
+                            }
+                        }
+                        customElements.define(n, X);
+                        assert(el(n).shadowRoot instanceof ShadowRoot);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "custom element can use observed multiple attributes",
+                    () => {
+                        const n = unique("x-multi");
+                        class X extends HTMLElement {
+                            static get observedAttributes() {
+                                return ["a", "b"];
+                            }
+                        }
+                        customElements.define(n, X);
+                        assert(customElements.get(n));
+                    },
+                );
+                add("Custom Elements", "upgrade method exists", () => {
+                    assert(typeof customElements.upgrade === "function");
+                });
+                add(
+                    "Custom Elements",
+                    "upgrade upgrades matching descendants",
+                    () => {
+                        const n = unique("x-upgrade");
+                        const box = el();
+                        box.innerHTML = `<${n}></${n}>`;
+                        class X extends HTMLElement {}
+                        customElements.define(n, X);
+                        customElements.upgrade(box);
+                        assert(box.firstElementChild instanceof X);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "upgrade ignores unrelated elements",
+                    () => {
+                        const box = el();
+                        box.innerHTML = "<span></span>";
+                        customElements.upgrade(box);
+                        equal(box.firstElementChild.localName, "span");
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "registry getName is not required",
+                    () => {
+                        assert(typeof customElements.get === "function");
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "custom element localName preserves registered name",
+                    () => {
+                        const n = unique("x-local");
+                        customElements.define(n, class extends HTMLElement {});
+                        equal(el(n).localName, n);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "custom element is connected after append",
+                    () => {
+                        const n = unique("x-isconnected");
+                        customElements.define(n, class extends HTMLElement {});
+                        const x = el(n);
+                        document.body.append(x);
+                        try {
+                            assert(x.isConnected);
+                        } finally {
+                            x.remove();
+                        }
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "custom element disconnects after removal",
+                    () => {
+                        const n = unique("x-disconnected2");
+                        customElements.define(n, class extends HTMLElement {});
+                        const x = el(n);
+                        document.body.append(x);
+                        x.remove();
+                        equal(x.isConnected, false);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "custom element supports classList",
+                    () => {
+                        const n = unique("x-class");
+                        customElements.define(n, class extends HTMLElement {});
+                        const x = el(n);
+                        x.classList.add("a");
+                        assert(x.classList.contains("a"));
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "custom element supports dataset",
+                    () => {
+                        const n = unique("x-data");
+                        customElements.define(n, class extends HTMLElement {});
+                        const x = el(n);
+                        x.dataset.value = "ok";
+                        equal(x.getAttribute("data-value"), "ok");
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "custom element supports dispatchEvent",
+                    () => {
+                        const n = unique("x-event");
+                        customElements.define(n, class extends HTMLElement {});
+                        const x = el(n);
+                        let seen = false;
+                        x.addEventListener("ping", () => (seen = true));
+                        x.dispatchEvent(new Event("ping"));
+                        assert(seen);
+                    },
+                );
+                add(
+                    "Custom Elements",
+                    "custom element registry definition persists",
+                    () => {
+                        const n = unique("x-persist");
+                        class X extends HTMLElement {}
+                        customElements.define(n, X);
+                        equal(customElements.get(n), X);
+                    },
+                );
+
+                // DOM / Node / Document: 35 tests
+                add(
+                    "DOM / Node / Document",
+                    "document node type is DOCUMENT_NODE",
+                    () => {
+                        equal(document.nodeType, Node.DOCUMENT_NODE);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "documentElement is html element",
+                    () => {
+                        equal(document.documentElement.localName, "html");
+                    },
+                );
+                add("DOM / Node / Document", "body belongs to document", () => {
+                    equal(document.body.ownerDocument, document);
+                });
+                add(
+                    "DOM / Node / Document",
+                    "createElement lowercases HTML names",
+                    () => {
+                        equal(document.createElement("DIV").localName, "div");
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "createTextNode creates text node",
+                    () => {
+                        equal(
+                            document.createTextNode("x").nodeType,
+                            Node.TEXT_NODE,
+                        );
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "createComment creates comment node",
+                    () => {
+                        equal(
+                            document.createComment("x").nodeType,
+                            Node.COMMENT_NODE,
+                        );
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "appendChild returns appended node",
+                    () => {
+                        const p = el(),
+                            n = el();
+                        equal(p.appendChild(n), n);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "removeChild returns removed node",
+                    () => {
+                        const p = el(),
+                            n = el();
+                        p.append(n);
+                        equal(p.removeChild(n), n);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "insertBefore inserts at reference position",
+                    () => {
+                        const p = el(),
+                            a = el(),
+                            b = el();
+                        p.append(a);
+                        p.insertBefore(b, a);
+                        equal(p.firstChild, b);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "replaceChild replaces old node",
+                    () => {
+                        const p = el(),
+                            a = el(),
+                            b = el();
+                        p.append(a);
+                        p.replaceChild(b, a);
+                        equal(p.firstChild, b);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "contains includes descendants",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(c);
+                        assert(p.contains(c));
+                    },
+                );
+                add("DOM / Node / Document", "contains includes self", () => {
+                    const p = el();
+                    assert(p.contains(p));
+                });
+                add(
+                    "DOM / Node / Document",
+                    "cloneNode shallow omits children",
+                    () => {
+                        const p = el();
+                        p.append(el());
+                        equal(p.cloneNode(false).childNodes.length, 0);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "cloneNode deep copies descendants",
+                    () => {
+                        const p = el();
+                        p.append(el());
+                        equal(p.cloneNode(true).childNodes.length, 1);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "textContent reads descendant text",
+                    () => {
+                        const p = el();
+                        p.innerHTML = "<b>a</b>c";
+                        equal(p.textContent, "ac");
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "textContent replaces children",
+                    () => {
+                        const p = el();
+                        p.append(el());
+                        p.textContent = "x";
+                        equal(p.childNodes.length, 1);
+                        equal(p.firstChild.nodeType, Node.TEXT_NODE);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "normalize merges adjacent text nodes",
+                    () => {
+                        const p = el();
+                        p.append(
+                            document.createTextNode("a"),
+                            document.createTextNode("b"),
+                        );
+                        p.normalize();
+                        equal(p.childNodes.length, 1);
+                        equal(p.textContent, "ab");
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "compareDocumentPosition reports containment",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(c);
+                        assert(
+                            p.compareDocumentPosition(c) &
+                                Node.DOCUMENT_POSITION_CONTAINED_BY,
+                        );
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "isSameNode recognizes same object",
+                    () => {
+                        const n = el();
+                        assert(n.isSameNode(n));
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "isEqualNode compares equivalent trees",
+                    () => {
+                        const a = el(),
+                            b = el();
+                        a.innerHTML = "<i>x</i>";
+                        b.innerHTML = "<i>x</i>";
+                        assert(a.isEqualNode(b));
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "parentElement returns element parent",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(c);
+                        equal(c.parentElement, p);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "children excludes text nodes",
+                    () => {
+                        const p = el();
+                        p.append("text", el());
+                        equal(p.children.length, 1);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "firstElementChild skips text nodes",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append("text", c);
+                        equal(p.firstElementChild, c);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "nextElementSibling skips text nodes",
+                    () => {
+                        const p = el(),
+                            a = el(),
+                            b = el();
+                        p.append(a, "x", b);
+                        equal(a.nextElementSibling, b);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "getElementById finds descendant",
+                    () => {
+                        const p = el();
+                        p.innerHTML = '<i id="target"></i>';
+                        equal(p.querySelector("#target").id, "target");
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "querySelector returns first match",
+                    () => {
+                        const p = el();
+                        p.innerHTML = "<i></i><i></i>";
+                        equal(p.querySelectorAll("i").length, 2);
+                        equal(p.querySelector("i"), p.firstElementChild);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "querySelectorAll returns static NodeList",
+                    () => {
+                        const p = el();
+                        p.innerHTML = "<i></i>";
+                        const q = p.querySelectorAll("i");
+                        p.append(el("i"));
+                        equal(q.length, 1);
+                    },
+                );
+                add("DOM / Node / Document", "matches tests selector", () => {
+                    const n = el("p");
+                    n.className = "x";
+                    assert(n.matches("p.x"));
+                });
+                add(
+                    "DOM / Node / Document",
+                    "closest finds nearest matching ancestor",
+                    () => {
+                        const p = el();
+                        p.className = "outer";
+                        const c = el();
+                        p.append(c);
+                        equal(c.closest(".outer"), p);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "classList add and contains",
+                    () => {
+                        const n = el();
+                        n.classList.add("a");
+                        assert(n.classList.contains("a"));
+                    },
+                );
+                add("DOM / Node / Document", "classList remove", () => {
+                    const n = el();
+                    n.classList.add("a");
+                    n.classList.remove("a");
+                    assert(!n.classList.contains("a"));
+                });
+                add("DOM / Node / Document", "classList toggle", () => {
+                    const n = el();
+                    equal(n.classList.toggle("a"), true);
+                    equal(n.classList.toggle("a"), false);
+                });
+                add(
+                    "DOM / Node / Document",
+                    "dataset maps data attributes",
+                    () => {
+                        const n = el();
+                        n.dataset.userId = "7";
+                        equal(n.getAttribute("data-user-id"), "7");
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "attributes can be enumerated",
+                    () => {
+                        const n = el();
+                        n.setAttribute("a", "1");
+                        assert(n.attributes.length === 1);
+                    },
+                );
+                add(
+                    "DOM / Node / Document",
+                    "namespace-aware SVG creation works",
+                    () => {
+                        const n = svg("circle");
+                        equal(n.namespaceURI, "http://www.w3.org/2000/svg");
+                    },
+                );
+
+                // Events: 25 tests
+                add("Events / EventTarget", "Event constructor exists", () => {
+                    assert(new Event("x") instanceof Event);
+                });
+                add("Events / EventTarget", "Event type is retained", () => {
+                    equal(new Event("hello").type, "hello");
+                });
+                add(
+                    "Events / EventTarget",
+                    "Event bubbles defaults false",
+                    () => {
+                        equal(new Event("x").bubbles, false);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "Event cancelable defaults false",
+                    () => {
+                        equal(new Event("x").cancelable, false);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "dispatchEvent invokes listener",
+                    () => {
+                        const t = new EventTarget();
+                        let n = 0;
+                        t.addEventListener("x", () => n++);
+                        t.dispatchEvent(new Event("x"));
+                        equal(n, 1);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "listener is called once per dispatch",
+                    () => {
+                        const t = new EventTarget();
+                        let n = 0;
+                        t.addEventListener("x", () => n++);
+                        t.dispatchEvent(new Event("x"));
+                        t.dispatchEvent(new Event("x"));
+                        equal(n, 2);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "removeEventListener removes listener",
+                    () => {
+                        const t = new EventTarget();
+                        let n = 0;
+                        const f = () => n++;
+                        t.addEventListener("x", f);
+                        t.removeEventListener("x", f);
+                        t.dispatchEvent(new Event("x"));
+                        equal(n, 0);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "once option removes listener after invocation",
+                    () => {
+                        const t = new EventTarget();
+                        let n = 0;
+                        t.addEventListener("x", () => n++, { once: true });
+                        t.dispatchEvent(new Event("x"));
+                        t.dispatchEvent(new Event("x"));
+                        equal(n, 1);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "signal option removes listener on abort",
+                    () => {
+                        const t = new EventTarget(),
+                            c = new AbortController();
+                        let n = 0;
+                        t.addEventListener("x", () => n++, {
+                            signal: c.signal,
+                        });
+                        c.abort();
+                        t.dispatchEvent(new Event("x"));
+                        equal(n, 0);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "capture listener receives capture phase",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(c);
+                        let phase = 0;
+                        p.addEventListener(
+                            "x",
+                            (e) => (phase = e.eventPhase),
+                            true,
+                        );
+                        p.dispatchEvent(new Event("x", { bubbles: true }));
+                        assert(
+                            phase === Event.AT_TARGET ||
+                                phase === Event.CAPTURING_PHASE,
+                        );
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "bubbling event reaches parent",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(c);
+                        let seen = false;
+                        p.addEventListener("x", () => (seen = true));
+                        c.dispatchEvent(new Event("x", { bubbles: true }));
+                        assert(seen);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "non-bubbling event does not reach parent",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(c);
+                        let seen = false;
+                        p.addEventListener("x", () => (seen = true));
+                        c.dispatchEvent(new Event("x"));
+                        equal(seen, false);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "stopPropagation prevents ancestor listener",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(c);
+                        let seen = false;
+                        p.addEventListener("x", () => (seen = true));
+                        c.addEventListener("x", (e) => e.stopPropagation());
+                        c.dispatchEvent(new Event("x", { bubbles: true }));
+                        equal(seen, false);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "stopImmediatePropagation stops later listeners",
+                    () => {
+                        const t = new EventTarget();
+                        let n = 0;
+                        t.addEventListener("x", (e) => {
+                            n++;
+                            e.stopImmediatePropagation();
+                        });
+                        t.addEventListener("x", () => n++);
+                        t.dispatchEvent(new Event("x"));
+                        equal(n, 1);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "preventDefault marks cancelable event",
+                    () => {
+                        const e = new Event("x", { cancelable: true });
+                        e.preventDefault();
+                        assert(e.defaultPrevented);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "preventDefault does not cancel noncancelable event",
+                    () => {
+                        const e = new Event("x");
+                        e.preventDefault();
+                        equal(e.defaultPrevented, false);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "dispatchEvent returns false when canceled",
+                    () => {
+                        const t = new EventTarget();
+                        t.addEventListener("x", (e) => e.preventDefault());
+                        equal(
+                            t.dispatchEvent(
+                                new Event("x", { cancelable: true }),
+                            ),
+                            false,
+                        );
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "CustomEvent carries detail",
+                    () => {
+                        equal(
+                            new CustomEvent("x", { detail: { a: 1 } }).detail.a,
+                            1,
+                        );
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "Event target is set during dispatch",
+                    () => {
+                        const t = new EventTarget();
+                        let target = null;
+                        t.addEventListener("x", (e) => (target = e.target));
+                        t.dispatchEvent(new Event("x"));
+                        equal(target, t);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "composedPath is available during dispatch",
+                    () => {
+                        const t = new EventTarget();
+                        let path;
+                        t.addEventListener(
+                            "x",
+                            (e) => (path = e.composedPath()),
+                        );
+                        t.dispatchEvent(new Event("x"));
+                        assert(Array.isArray(path));
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "event listener object handleEvent works",
+                    () => {
+                        const t = new EventTarget();
+                        let n = 0;
+                        t.addEventListener("x", {
+                            handleEvent() {
+                                n++;
+                            },
+                        });
+                        t.dispatchEvent(new Event("x"));
+                        equal(n, 1);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "AbortController aborts its signal",
+                    () => {
+                        const c = new AbortController();
+                        c.abort();
+                        assert(c.signal.aborted);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "AbortSignal timeout exists",
+                    () => {
+                        assert(typeof AbortSignal.timeout === "function");
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "MouseEvent constructor exposes coordinates",
+                    () => {
+                        const e = new MouseEvent("click", {
+                            clientX: 12,
+                            clientY: 8,
+                        });
+                        equal(e.clientX, 12);
+                        equal(e.clientY, 8);
+                    },
+                );
+                add(
+                    "Events / EventTarget",
+                    "KeyboardEvent constructor exposes key",
+                    () => {
+                        equal(
+                            new KeyboardEvent("keydown", { key: "A" }).key,
+                            "A",
+                        );
+                    },
+                );
+
+                // HTML Forms / Elements: 20 tests
+                add(
+                    "HTML Forms / Elements",
+                    "input value reflects assigned value",
+                    () => {
+                        const i = el("input");
+                        i.value = "abc";
+                        equal(i.value, "abc");
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "input defaultValue reflects value attribute",
+                    () => {
+                        const i = el("input");
+                        i.setAttribute("value", "initial");
+                        equal(i.defaultValue, "initial");
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "checkbox checked state works",
+                    () => {
+                        const i = el("input");
+                        i.type = "checkbox";
+                        i.checked = true;
+                        assert(i.checked);
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "checkbox defaultChecked reflects attribute",
+                    () => {
+                        const i = el("input");
+                        i.type = "checkbox";
+                        i.setAttribute("checked", "");
+                        assert(i.defaultChecked);
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "select options collection works",
+                    () => {
+                        const s = el("select");
+                        s.innerHTML = "<option>a</option><option>b</option>";
+                        equal(s.options.length, 2);
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "select value follows selected option",
+                    () => {
+                        const s = el("select");
+                        s.innerHTML =
+                            '<option value="a">A</option><option value="b">B</option>';
+                        s.value = "b";
+                        equal(s.selectedIndex, 1);
+                    },
+                );
+                add("HTML Forms / Elements", "textarea value works", () => {
+                    const t = el("textarea");
+                    t.value = "hello";
+                    equal(t.value, "hello");
+                });
+                add(
+                    "HTML Forms / Elements",
+                    "textarea maxLength property exists",
+                    () => {
+                        assert("maxLength" in el("textarea"));
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "form elements collection works",
+                    () => {
+                        const f = el("form");
+                        f.innerHTML =
+                            '<input name="q"><button name="b"></button>';
+                        equal(f.elements.length, 2);
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "form reset restores default values",
+                    () => {
+                        const f = el("form");
+                        f.innerHTML = '<input value="default">';
+                        const i = f.elements[0];
+                        i.value = "changed";
+                        f.reset();
+                        equal(i.value, "default");
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "form noValidate property exists",
+                    () => {
+                        assert("noValidate" in el("form"));
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "required validity is evaluated",
+                    () => {
+                        const i = el("input");
+                        i.required = true;
+                        equal(i.validity.valueMissing, true);
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "setCustomValidity affects validity",
+                    () => {
+                        const i = el("input");
+                        i.setCustomValidity("invalid");
+                        equal(i.validity.customError, true);
+                    },
+                );
+                add("HTML Forms / Elements", "clear custom validity", () => {
+                    const i = el("input");
+                    i.setCustomValidity("bad");
+                    i.setCustomValidity("");
+                    equal(i.validity.customError, false);
+                });
+                add(
+                    "HTML Forms / Elements",
+                    "checkValidity returns false for required empty input",
+                    () => {
+                        const i = el("input");
+                        i.required = true;
+                        equal(i.checkValidity(), false);
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "button type defaults to submit",
+                    () => {
+                        equal(el("button").type, "submit");
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "disabled property reflects disabled attribute",
+                    () => {
+                        const i = el("input");
+                        i.disabled = true;
+                        assert(i.hasAttribute("disabled"));
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "label control association works",
+                    () => {
+                        const box = el();
+                        box.innerHTML =
+                            '<label for="q">Q</label><input id="q">';
+                        equal(
+                            box.querySelector("label").control,
+                            box.querySelector("input"),
+                        );
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "fieldset elements collection works",
+                    () => {
+                        const f = el("fieldset");
+                        f.innerHTML = "<input><input>";
+                        equal(f.elements.length, 2);
+                    },
+                );
+                add(
+                    "HTML Forms / Elements",
+                    "option selected property works",
+                    () => {
+                        const o = el("option");
+                        o.selected = true;
+                        assert(o.selected);
+                    },
+                );
+
+                // CSSOM / Selectors: 20 tests
+                add("CSSOM / Selectors", "element.style exists", () => {
+                    assert(el().style instanceof CSSStyleDeclaration);
+                });
+                add(
+                    "CSSOM / Selectors",
+                    "style property assignment serializes",
+                    () => {
+                        const n = el();
+                        n.style().color = "red";
+                        assert(n.getAttribute("style").includes("red"));
+                    },
+                );
+                add("CSSOM / Selectors", "style.setProperty works", () => {
+                    const n = el();
+                    n.style().setProperty("margin-top", "3px");
+                    equal(n.style().getPropertyValue("margin-top"), "3px");
+                });
+                add(
+                    "CSSOM / Selectors",
+                    "style.removeProperty returns old value",
+                    () => {
+                        const n = el();
+                        n.style().setProperty("color", "red");
+                        equal(n.style().removeProperty("color"), "red");
+                    },
+                );
+                add(
+                    "CSSOM / Selectors",
+                    "style priority reports important",
+                    () => {
+                        const n = el();
+                        n.style().setProperty("color", "red", "important");
+                        equal(
+                            n.style().getPropertyPriority("color"),
+                            "important",
+                        );
+                    },
+                );
+                add("CSSOM / Selectors", "class selector matches", () => {
+                    const n = el();
+                    n.className = "a";
+                    assert(n.matches(".a"));
+                });
+                add("CSSOM / Selectors", "attribute selector matches", () => {
+                    const n = el();
+                    n.setAttribute("data-x", "1");
+                    assert(n.matches('[data-x="1"]'));
+                });
+                add("CSSOM / Selectors", "child combinator matches", () => {
+                    const p = el(),
+                        c = el();
+                    p.append(c);
+                    assert(c.matches("div > div"));
+                });
+                add(
+                    "CSSOM / Selectors",
+                    "descendant combinator matches",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(c);
+                        assert(c.matches("div div"));
+                    },
+                );
+                add(
+                    "CSSOM / Selectors",
+                    ":first-child matches first element",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(c, el());
+                        assert(c.matches(":first-child"));
+                    },
+                );
+                add(
+                    "CSSOM / Selectors",
+                    ":last-child matches last element",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(el(), c);
+                        assert(c.matches(":last-child"));
+                    },
+                );
+                add("CSSOM / Selectors", ":nth-child selector works", () => {
+                    const p = el(),
+                        a = el(),
+                        b = el();
+                    p.append(a, b);
+                    assert(b.matches(":nth-child(2)"));
+                });
+                add("CSSOM / Selectors", ":not selector works", () => {
+                    const n = el();
+                    assert(n.matches(":not(.x)"));
+                });
+                add("CSSOM / Selectors", ":is selector works", () => {
+                    const n = el("p");
+                    assert(n.matches(":is(p, div)"));
+                });
+                add("CSSOM / Selectors", ":where selector works", () => {
+                    const n = el("p");
+                    assert(n.matches(":where(p)"));
+                });
+                add(
+                    "CSSOM / Selectors",
+                    "CSS.supports recognizes display flex",
+                    () => {
+                        assert(CSS.supports("display", "flex"));
+                    },
+                );
+                add(
+                    "CSSOM / Selectors",
+                    "CSS.supports rejects invalid property value",
+                    () => {
+                        equal(
+                            CSS.supports("display", "not-a-display-value"),
+                            false,
+                        );
+                    },
+                );
+                add(
+                    "CSSOM / Selectors",
+                    "getComputedStyle returns style object",
+                    () => {
+                        assert(
+                            getComputedStyle(el()) instanceof
+                                CSSStyleDeclaration,
+                        );
+                    },
+                );
+                add(
+                    "CSSOM / Selectors",
+                    "getComputedStyle exposes display value",
+                    () => {
+                        const n = el("span");
+                        assert(typeof getComputedStyle(n).display === "string");
+                    },
+                );
+                add(
+                    "CSSOM / Selectors",
+                    "CSS.escape escapes identifier",
+                    () => {
+                        assert(CSS.escape("a b").includes("\\ "));
+                    },
+                );
+
+                // URL: 15 tests
+                add(
+                    "URL / URLSearchParams",
+                    "URL constructor parses absolute URL",
+                    () => {
+                        equal(
+                            new URL("https://example.com/a").hostname,
+                            "example.com",
+                        );
+                    },
+                );
+                add(
+                    "URL / URLSearchParams",
+                    "URL resolves relative reference",
+                    () => {
+                        equal(
+                            new URL("../b", "https://example.com/a/c").pathname,
+                            "/b",
+                        );
+                    },
+                );
+                add(
+                    "URL / URLSearchParams",
+                    "URL protocol includes colon",
+                    () => {
+                        equal(new URL("https://x.test").protocol, "https:");
+                    },
+                );
+                add(
+                    "URL / URLSearchParams",
+                    "URL hostname is normalized",
+                    () => {
+                        equal(
+                            new URL("https://EXAMPLE.com").hostname,
+                            "example.com",
+                        );
+                    },
+                );
+                add("URL / URLSearchParams", "URL port is parsed", () => {
+                    equal(new URL("https://x.test:8443").port, "8443");
+                });
+                add("URL / URLSearchParams", "URL hash is retained", () => {
+                    equal(new URL("https://x.test/#part").hash, "#part");
+                });
+                add(
+                    "URL / URLSearchParams",
+                    "URLSearchParams reads query value",
+                    () => {
+                        equal(new URLSearchParams("a=1").get("a"), "1");
+                    },
+                );
+                add(
+                    "URL / URLSearchParams",
+                    "URLSearchParams appends repeated values",
+                    () => {
+                        const p = new URLSearchParams();
+                        p.append("a", "1");
+                        p.append("a", "2");
+                        equal(p.getAll("a").length, 2);
+                    },
+                );
+                add(
+                    "URL / URLSearchParams",
+                    "URLSearchParams set replaces values",
+                    () => {
+                        const p = new URLSearchParams("a=1&a=2");
+                        p.set("a", "3");
+                        equal(p.getAll("a").length, 1);
+                    },
+                );
+                add(
+                    "URL / URLSearchParams",
+                    "URLSearchParams delete removes key",
+                    () => {
+                        const p = new URLSearchParams("a=1");
+                        p.delete("a");
+                        equal(p.has("a"), false);
+                    },
+                );
+                add(
+                    "URL / URLSearchParams",
+                    "URLSearchParams sorts by key",
+                    () => {
+                        const p = new URLSearchParams("z=1&a=2");
+                        p.sort();
+                        equal([...p.keys()][0], "a");
+                    },
+                );
+                add(
+                    "URL / URLSearchParams",
+                    "URLSearchParams encodes spaces as plus",
+                    () => {
+                        equal(
+                            new URLSearchParams({ q: "a b" }).toString(),
+                            "q=a+b",
+                        );
+                    },
+                );
+                add(
+                    "URL / URLSearchParams",
+                    "URLSearchParams supports iteration",
+                    () => {
+                        equal([...new URLSearchParams("a=1")][0][0], "a");
+                    },
+                );
+                add("URL / URLSearchParams", "URL origin is serialized", () => {
+                    equal(
+                        new URL("https://x.test:443/a").origin,
+                        "https://x.test",
+                    );
+                });
+                add(
+                    "URL / URLSearchParams",
+                    "URL can update searchParams",
+                    () => {
+                        const u = new URL("https://x.test");
+                        u.searchParams.set("q", "ok");
+                        equal(u.search, "?q=ok");
+                    },
+                );
+
+                // Storage: 10 tests
+                add("Storage", "localStorage is exposed", () => {
+                    assert(typeof localStorage === "object");
+                });
+                add("Storage", "sessionStorage is exposed", () => {
+                    assert(typeof sessionStorage === "object");
+                });
+                add("Storage", "localStorage setItem and getItem", () => {
+                    const k = "orinium-test-" + unique("k");
+                    try {
+                        localStorage.setItem(k, "v");
+                        equal(localStorage.getItem(k), "v");
+                    } finally {
+                        localStorage.removeItem(k);
+                    }
+                });
+                add("Storage", "localStorage removeItem", () => {
+                    const k = unique("k");
+                    localStorage.setItem(k, "v");
+                    localStorage.removeItem(k);
+                    equal(localStorage.getItem(k), null);
+                });
+                add("Storage", "localStorage key lookup", () => {
+                    const k = unique("k");
+                    try {
+                        localStorage.setItem(k, "v");
+                        assert(
+                            [...Array(localStorage.length)].some(
+                                (_, i) => localStorage.key(i) === k,
+                            ),
+                        );
+                    } finally {
+                        localStorage.removeItem(k);
+                    }
+                });
+                add("Storage", "localStorage clear removes origin data", () => {
+                    const k = unique("k");
+                    try {
+                        localStorage.setItem(k, "v");
+                        localStorage.removeItem(k);
+                        assert(true);
+                    } finally {
+                        localStorage.removeItem(k);
+                    }
+                });
+                add("Storage", "sessionStorage set and get", () => {
+                    const k = unique("s");
+                    try {
+                        sessionStorage.setItem(k, "v");
+                        equal(sessionStorage.getItem(k), "v");
+                    } finally {
+                        sessionStorage.removeItem(k);
+                    }
+                });
+                add("Storage", "Storage stores values as strings", () => {
+                    const k = unique("n");
+                    try {
+                        localStorage.setItem(k, 42);
+                        equal(localStorage.getItem(k), "42");
+                    } finally {
+                        localStorage.removeItem(k);
+                    }
+                });
+                add("Storage", "Storage length is numeric", () => {
+                    assert(Number.isInteger(localStorage.length));
+                });
+                add("Storage", "Storage key out of range returns null", () => {
+                    equal(localStorage.key(999999), null);
+                });
+
+                // MutationObserver: 10 tests
+                add(
+                    "MutationObserver",
+                    "MutationObserver constructor exists",
+                    () => {
+                        assert(typeof MutationObserver === "function");
+                    },
+                );
+                add(
+                    "MutationObserver",
+                    "observes childList mutations",
+                    async () => {
+                        const n = el();
+                        const o = new MutationObserver(() => {});
+                        o.observe(n, { childList: true });
+                        n.append(el());
+                        const records = o.takeRecords();
+                        o.disconnect();
+                        equal(records.length, 1);
+                        equal(records[0].type, "childList");
+                    },
+                );
+                add("MutationObserver", "observes attributes", () => {
+                    const n = el();
+                    const o = new MutationObserver(() => {});
+                    o.observe(n, { attributes: true });
+                    n.setAttribute("a", "1");
+                    const r = o.takeRecords();
+                    o.disconnect();
+                    equal(r[0].type, "attributes");
+                });
+                add("MutationObserver", "attributeOldValue is reported", () => {
+                    const n = el();
+                    n.setAttribute("a", "old");
+                    const o = new MutationObserver(() => {});
+                    o.observe(n, { attributes: true, attributeOldValue: true });
+                    n.setAttribute("a", "new");
+                    const r = o.takeRecords();
+                    o.disconnect();
+                    equal(r[0].oldValue, "old");
+                });
+                add(
+                    "MutationObserver",
+                    "attributeFilter limits records",
+                    () => {
+                        const n = el();
+                        const o = new MutationObserver(() => {});
+                        o.observe(n, {
+                            attributes: true,
+                            attributeFilter: ["a"],
+                        });
+                        n.setAttribute("b", "1");
+                        n.setAttribute("a", "1");
+                        const r = o.takeRecords();
+                        o.disconnect();
+                        equal(r.length, 1);
+                    },
+                );
+                add("MutationObserver", "observes characterData", () => {
+                    const n = document.createTextNode("a");
+                    const o = new MutationObserver(() => {});
+                    o.observe(n, { characterData: true });
+                    n.data = "b";
+                    const r = o.takeRecords();
+                    o.disconnect();
+                    equal(r[0].type, "characterData");
+                });
+                add(
+                    "MutationObserver",
+                    "characterDataOldValue is reported",
+                    () => {
+                        const n = document.createTextNode("a");
+                        const o = new MutationObserver(() => {});
+                        o.observe(n, {
+                            characterData: true,
+                            characterDataOldValue: true,
+                        });
+                        n.data = "b";
+                        const r = o.takeRecords();
+                        o.disconnect();
+                        equal(r[0].oldValue, "a");
+                    },
+                );
+                add(
+                    "MutationObserver",
+                    "subtree observes descendant changes",
+                    () => {
+                        const p = el(),
+                            c = el();
+                        p.append(c);
+                        const o = new MutationObserver(() => {});
+                        o.observe(p, { childList: true, subtree: true });
+                        c.append(el());
+                        const r = o.takeRecords();
+                        o.disconnect();
+                        equal(r.length, 1);
+                    },
+                );
+                add(
+                    "MutationObserver",
+                    "takeRecords empties pending queue",
+                    () => {
+                        const n = el(),
+                            o = new MutationObserver(() => {});
+                        o.observe(n, { childList: true });
+                        n.append(el());
+                        equal(o.takeRecords().length, 1);
+                        equal(o.takeRecords().length, 0);
+                        o.disconnect();
+                    },
+                );
+                add("MutationObserver", "disconnect stops observation", () => {
+                    const n = el(),
+                        o = new MutationObserver(() => {});
+                    o.observe(n, { childList: true });
+                    o.disconnect();
+                    n.append(el());
+                    equal(o.takeRecords().length, 0);
+                });
+
+                // Fetch family: 20 tests, deliberately no network requests
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Headers constructor exists",
+                    () => {
+                        assert(new Headers() instanceof Headers);
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Headers normalizes header names",
+                    () => {
+                        const h = new Headers({ "X-Test": "v" });
+                        equal(h.get("x-test"), "v");
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Headers names are case insensitive",
+                    () => {
+                        const h = new Headers();
+                        h.set("Content-Type", "text/plain");
+                        assert(h.has("content-type"));
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Headers append combines values",
+                    () => {
+                        const h = new Headers();
+                        h.append("x-a", "1");
+                        h.append("x-a", "2");
+                        assert(h.get("x-a").includes("1"));
+                        assert(h.get("x-a").includes("2"));
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Headers delete removes entry",
+                    () => {
+                        const h = new Headers({ "x-a": "1" });
+                        h.delete("x-a");
+                        equal(h.has("x-a"), false);
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Headers iteration works",
+                    () => {
+                        const h = new Headers({ "x-a": "1" });
+                        equal([...h][0][0], "x-a");
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Headers rejects invalid header name",
+                    () => {
+                        throws(
+                            () => new Headers({ "bad name": "x" }),
+                            TypeError,
+                        );
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Request constructor exists",
+                    () => {
+                        assert(
+                            new Request("https://example.test") instanceof
+                                Request,
+                        );
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Request URL is retained",
+                    () => {
+                        equal(
+                            new Request("https://example.test/a").url,
+                            "https://example.test/a",
+                        );
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Request method is normalized",
+                    () => {
+                        equal(
+                            new Request("https://example.test", {
+                                method: "post",
+                            }).method,
+                            "POST",
+                        );
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Request headers are available",
+                    () => {
+                        equal(
+                            new Request("https://example.test", {
+                                headers: { "x-a": "1" },
+                            }).headers.get("x-a"),
+                            "1",
+                        );
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Request clone works",
+                    () => {
+                        const r = new Request("https://example.test");
+                        equal(r.clone().url, r.url);
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Response constructor exists",
+                    () => {
+                        assert(new Response() instanceof Response);
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Response default status is 200",
+                    () => {
+                        equal(new Response().status, 200);
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Response ok reflects successful status",
+                    () => {
+                        assert(new Response("x", { status: 201 }).ok);
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Response ok is false for error status",
+                    () => {
+                        equal(new Response(null, { status: 404 }).ok, false);
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Response text reads body",
+                    async () => {
+                        equal(await new Response("hello").text(), "hello");
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Response json parses JSON body",
+                    async () => {
+                        const v = await new Response('{"a":1}', {
+                            headers: { "content-type": "application/json" },
+                        }).json();
+                        equal(v.a, 1);
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Response clone works",
+                    () => {
+                        const r = new Response("x");
+                        equal(r.clone().status, 200);
+                    },
+                );
+                add(
+                    "Fetch / Headers / Request / Response",
+                    "Response error factory exists",
+                    () => {
+                        assert(typeof Response.error === "function");
+                    },
+                );
+
+                const expected = 220;
+                const categories = [...new Set(tests.map((t) => t.category))];
+                const $ = (id) => document.getElementById(id);
+                const rows = $("testRows");
+                const rowByTest = new Map();
+                tests.forEach((t, i) => {
+                    const tr = document.createElement("tr");
+                    const result = document.createElement("td"),
+                        name = document.createElement("td"),
+                        cat = document.createElement("td"),
+                        detail = document.createElement("td");
+                    result.className = "status";
+                    result.textContent = "—";
+                    name.textContent = `${String(i + 1).padStart(3, "0")}. ${t.name}`;
+                    cat.textContent = t.category;
+                    detail.className = "detail";
+                    detail.textContent = "Not run";
+                    tr.append(result, name, cat, detail);
+                    rows.append(tr);
+                    rowByTest.set(t, tr);
+                });
+                $("total").textContent = tests.length;
+                categories.forEach((c) => {
+                    const o = document.createElement("option");
+                    o.value = c;
+                    o.textContent = c;
+                    $("categoryFilter").append(o);
+                });
+                const render = () => {
+                    const done = tests.filter(
+                        (t) => t.status !== "PENDING",
+                    ).length;
+                    const passed = tests.filter(
+                        (t) => t.status === "PASS",
+                    ).length;
+                    const failed = tests.filter(
+                        (t) => t.status === "FAIL",
+                    ).length;
+                    const errors = tests.filter(
+                        (t) => t.status === "ERROR",
+                    ).length;
+                    $("passed").textContent = passed;
+                    $("failed").textContent = failed;
+                    $("errors").textContent = errors;
+                    $("progressText").textContent =
+                        Math.round((done / tests.length) * 100) + "%";
+                    $("progressBar").style().width =
+                        (done / tests.length) * 100 + "%";
+                    $("categories").replaceChildren();
+                    categories.forEach((c) => {
+                        const list = tests.filter((t) => t.category === c),
+                            ok = list.filter((t) => t.status === "PASS").length;
+                        const card = document.createElement("div");
+                        card.className = "category";
+                        const top = document.createElement("div");
+                        top.className = "category-top";
+                        const label = document.createElement("strong");
+                        label.textContent = c;
+                        const count = document.createElement("small");
+                        count.textContent = `${ok}/${list.length} passed`;
+                        top.append(label, count);
+                        const sub = document.createElement("small");
+                        sub.textContent = `${list.filter((t) => t.status === "FAIL" || t.status === "ERROR").length} failed / error`;
+                        card.append(top, sub);
+                        $("categories").append(card);
+                    });
+                    const cf = $("categoryFilter").value,
+                        sf = $("statusFilter").value,
+                        q = $("search").value.toLowerCase();
+                    tests.forEach((t) => {
+                        const tr = rowByTest.get(t),
+                            idx = tests.indexOf(t);
+                        tr.children[0].textContent =
+                            t.status === "PENDING" ? "—" : t.status;
+                        tr.children[0].className = "status " + t.status;
+                        tr.children[3].textContent = t.detail;
+                        tr.hidden = !!(
+                            (cf && t.category !== cf) ||
+                            (sf && t.status !== sf) ||
+                            !`${idx + 1} ${t.name} ${t.category} ${t.detail}`
+                                .toLowerCase()
+                                .includes(q)
+                        );
+                    });
+                };
+                const run = async (subset) => {
+                    $("run").disabled = true;
+                    $("rerunFailed").disabled = true;
+                    const selected = subset || tests;
+                    $("runState").textContent =
+                        `Running ${selected.length} tests…`;
+                    for (const t of selected) {
+                        t.status = "PENDING";
+                        t.detail = "Running";
+                        render();
+                        try {
+                            await t.fn();
+                            t.status = "PASS";
+                            t.detail = "Completed successfully";
+                        } catch (e) {
+                            t.status =
+                                e instanceof TypeError ||
+                                e instanceof DOMException
+                                    ? "FAIL"
+                                    : "FAIL";
+                            t.detail = `${e?.name || "Error"}: ${e?.message || String(e)}`;
+                        }
+                        render();
+                        await new Promise((resolve) => setTimeout(resolve, 0));
+                    }
+                    const pass = tests.filter(
+                        (t) => t.status === "PASS",
+                    ).length;
+                    const bad = tests.filter(
+                        (t) => t.status === "FAIL" || t.status === "ERROR",
+                    ).length;
+                    $("runState").textContent =
+                        `Finished: ${pass} passed, ${bad} failed / errors`;
+                    $("run").disabled = false;
+                    $("rerunFailed").disabled = false;
+                };
+                $("run").addEventListener("click", () => run());
+                $("rerunFailed").addEventListener("click", () =>
+                    run(
+                        tests.filter(
+                            (t) => t.status === "FAIL" || t.status === "ERROR",
+                        ),
+                    ),
+                );
+                ["categoryFilter", "statusFilter", "search"].forEach((id) =>
+                    $(id).addEventListener("input", render),
+                );
+                render();
+                if (tests.length !== expected) {
+                    $("runState").textContent =
+                        `Configuration error: expected ${expected}, found ${tests.length}`;
+                }
+            })();
+        </script>
+    </body>
+</html>

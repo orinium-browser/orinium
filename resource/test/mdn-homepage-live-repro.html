@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en-US">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MDN homepage grid reproduction</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; }
+    body { color: #1b1b1b; font: 16px/1.5 system-ui, sans-serif; }
+
+    .homepage {
+      display: grid;
+      grid-template-columns:
+        [extended-full-start] minmax(0, 1fr)
+        [full-start] minmax(0, 1fr)
+        [content-start] minmax(0, 48rem)
+        [content-end] minmax(0, 1fr)
+        [full-end] minmax(0, 1fr)
+        [extended-full-end];
+      width: 100%;
+    }
+    .homepage > * { grid-column: content; }
+
+    /* From MDN styles-homepage-header.css */
+    .homepage-header {
+      column-gap: 1rem;
+      display: grid;
+      grid-column-end: extended-full-end;
+      grid-template-areas: "copy mandala" "search mandala";
+    }
+    .homepage-header__copy { grid-area: copy; padding-top: 1rem; }
+    .homepage-header__search { grid-area: search; padding-bottom: 1rem; }
+    .homepage-header__mandala {
+      grid-area: mandala;
+      max-height: 20rem;
+      overflow: hidden;
+      background: #e5e5e5;
+    }
+    .mandala { width: 39rem; height: 35rem; }
+
+    .homepage-hero { font-size: 2.5rem; line-height: 1.5; }
+    .homepage-hero h1 { font-size: inherit; font-weight: 500; line-height: inherit; margin: 0 0 1rem; }
+    .homepage-hero p { font-size: 1.5rem; margin: 1.5rem 0; }
+    .search-box { background: #fff; border: 1px solid #888; border-radius: 0.5rem; height: 3rem; }
+  </style>
+</head>
+<body>
+  <main class="homepage">
+    <header class="homepage-header">
+      <div class="homepage-header__copy">
+        <section class="homepage-hero">
+          <h1>Resources for Developers,<br>by Developers</h1>
+          <p>Documenting CSS, HTML, and JavaScript, since 2005.</p>
+        </section>
+      </div>
+      <div class="homepage-header__search"><div class="search-box"></div></div>
+      <div class="homepage-header__mandala" aria-label="Decorative mandala"><div class="mandala"></div></div>
+    </header>
+  </main>
+</body>
+</html>

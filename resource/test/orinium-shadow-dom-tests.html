@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Orinium — Shadow DOM / Web Components test suite</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font: 15px/1.55 system-ui, sans-serif;
+      --border: color-mix(in srgb, CanvasText 22%, transparent);
+      --muted: color-mix(in srgb, CanvasText 68%, transparent);
+      --pass: #16834a;
+      --fail: #c43d3d;
+      --pending: #a66a00;
+      --surface: color-mix(in srgb, Canvas 94%, CanvasText 6%);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; background: Canvas; color: CanvasText; }
+    main { max-width: 1100px; margin: auto; }
+    h1 { margin: 0 0 6px; font-size: 1.7rem; }
+    h2 { margin: 28px 0 10px; font-size: 1.2rem; }
+    h3 { margin: 0 0 8px; font-size: 1rem; }
+    p, .muted { color: var(--muted); }
+    code, pre { font-family: ui-monospace, monospace; }
+    code { overflow-wrap: anywhere; }
+    pre { padding: 12px; overflow: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+    .summary, .case { border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin: 12px 0; }
+    .summary { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+    .metric { font-weight: 700; }
+    .case header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+    .status { font-weight: 700; }
+    .pass { color: var(--pass); }
+    .fail { color: var(--fail); }
+    .pending { color: var(--pending); }
+    .fixture { padding: 12px; margin-top: 10px; border: 1px dashed var(--border); border-radius: 8px; }
+    .fixture-label { color: var(--muted); font-size: .8rem; margin-bottom: 6px; }
+    button { padding: 8px 12px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: inherit; cursor: pointer; }
+    button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+    .host { display: block; padding: 8px; border: 1px solid #888; }
+    .shadow-shell { display: block; padding: 8px; border: 1px dashed #888; }
+    .slot-marker { display: inline-block; padding: 2px 6px; border: 1px solid #888; border-radius: 4px; }
+    .part-box { padding: 8px; border: 2px solid #888; }
+    .slotted-light { background: rgb(255 225 120); color: #222; }
+    .slotted-dark { background: rgb(65 95 180); color: white; }
+    #event-log { max-height: 220px; overflow: auto; }
+    #event-log li { margin: 3px 0; }
+    .visually-distinct { padding: 6px; margin: 4px 0; background: rgb(220 235 255); color: #17243a; }
+    style-host::part(panel) { outline: 3px solid rgb(20 150 70); }
+    style-host::part(panel) { outline-color: rgb(20 150 70); }
+    style-host::part(panel) { border-color: rgb(20 150 70); }
+    .internal-only { color: rgb(190 30 30); font-weight: 700; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Shadow DOM / Web Components テスト</h1>
+  <p>Orinium の実装確認用。DOM・イベント・投影・CSS の各テストを独立して実行し、未実装項目は <strong>PENDING</strong> として記録します。</p>
+
+  <div class="summary" aria-live="polite">
+    <span class="metric">PASS: <output id="pass-count">0</output></span>
+    <span class="metric">FAIL: <output id="fail-count">0</output></span>
+    <span class="metric">PENDING: <output id="pending-count">0</output></span>
+    <button id="run-all" type="button">全テストを実行</button>
+    <button id="clear-log" type="button">結果をクリア</button>
+  </div>
+
+  <section>
+    <h2>1. Slot API と割り当て</h2>
+    <p class="muted">期待値: name / slot 属性の反映、assignedSlot、HTMLSlotElement、名前付き・デフォルトスロット。</p>
+    <div class="fixture">
+      <div class="fixture-label">Fixture: slot-api-host</div>
+      <slot-api-host id="slot-api-host">
+        <span id="api-default">default light child</span>
+        <span id="api-named" slot="title">named light child</span>
+        <span id="api-unmatched" slot="missing">unmatched light child</span>
+      </slot-api-host>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. スロット投影とフォールバック</h2>
+    <p class="muted">期待値: light DOM ノードが shadow tree 内の slot 位置に描画され、割り当てのない子は表示されない。空 slot は fallback を表示する（後者は未実装なら失敗）。</p>
+    <div class="fixture">
+      <div class="fixture-label">Fixture: projection-host</div>
+      <projection-host id="projection-host">
+        <span id="projected-default">PROJECTED DEFAULT</span>
+        <span id="projected-label" slot="label">PROJECTED LABEL</span>
+        <span id="not-projected" slot="orphan">MUST NOT BE VISIBLE</span>
+      </projection-host>
+    </div>
+  </section>
+
+  <section>
+    <h2>3. Shadow DOM イベント境界</h2>
+    <p class="muted">期待値: composed=false は shadow root 外へ伝播しない。composed=true は外へ伝播し、composedPath() が経路を返す。非合成イベントの外側 target は host に再ターゲティングされる。</p>
+    <div class="fixture">
+      <div class="fixture-label">Fixture: event-host</div>
+      <event-host id="event-host"></event-host>
+      <button id="dispatch-non-composed" type="button">composed=false を dispatch</button>
+      <button id="dispatch-composed" type="button">composed=true を dispatch</button>
+      <ol id="event-log"></ol>
+    </div>
+  </section>
+
+  <section>
+    <h2>4. CSS Shadow Parts / Slotted / Shadow 境界</h2>
+    <p class="muted">期待値: ::part は公開 part に適用。::slotted(selector) は slot に割り当てられた要素のうち selector に一致するものだけに適用。通常の外側 CSS が shadow tree 内部へ漏れない。</p>
+    <div class="fixture">
+      <div class="fixture-label">Fixture: style-host</div>
+      <style-host id="style-host">
+        <span id="slotted-match" class="slotted-target">MATCH: .slotted-target</span>
+        <span id="slotted-no-match" class="not-target">NO MATCH: .not-target</span>
+      </style-host>
+    </div>
+    <div class="fixture">
+      <div class="fixture-label">Outside selector leakage control</div>
+      <span id="outside-control" class="internal-only">Outside element must remain unstyled</span>
+      <span id="outside-scoped" class="inner-scoped">Outer element with a shadow-only class</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. slotchange / 高度な再ターゲティング</h2>
+    <p class="muted">未実装・部分実装の確認項目。テストを実行すると PENDING として一覧に残します。動作を追加したら TODO を通常テストへ昇格してください。</p>
+  </section>
+
+  <section>
+    <h2>テスト結果</h2>
+    <ol id="results" aria-live="polite"></ol>
+  </section>
+
+  <script>
+    "use strict";
+
+    const results = [];
+    const $ = (id) => document.getElementById(id);
+
+    function record(name, status, detail = "") {
+      results.push({ name, status, detail });
+      renderResults();
+    }
+
+    function assert(name, condition, detail = "") {
+      record(name, condition ? "PASS" : "FAIL", condition ? "" : detail);
+    }
+
+    function pending(name, detail) {
+      record(name, "PENDING", detail);
+    }
+
+    function renderResults() {
+      const counts = { PASS: 0, FAIL: 0, PENDING: 0 };
+      const list = $("results");
+      list.replaceChildren();
+      for (const result of results) {
+        counts[result.status]++;
+        const li = document.createElement("li");
+        const strong = document.createElement("strong");
+        strong.className = result.status.toLowerCase();
+        strong.textContent = `[${result.status}] `;
+        li.append(strong, document.createTextNode(result.name));
+        if (result.detail) li.append(document.createTextNode(` — ${result.detail}`));
+        list.append(li);
+      }
+      $("pass-count").textContent = counts.PASS;
+      $("fail-count").textContent = counts.FAIL;
+      $("pending-count").textContent = counts.PENDING;
+    }
+
+    class SlotApiHost extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: "open" });
+        root.innerHTML = `
+          <div class="shadow-shell">
+            <strong>Shadow content</strong>
+            <div><slot name="title"></slot></div>
+            <div><slot></slot></div>
+          </div>`;
+      }
+    }
+    customElements.define("slot-api-host", SlotApiHost);
+
+    class ProjectionHost extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: "open" });
+        root.innerHTML = `
+          <div class="shadow-shell">
+            <div>Label: <slot name="label"><em id="fallback-label">LABEL FALLBACK</em></slot></div>
+            <div id="other-scoped" class="inner-scoped">Other tree, same class</div>
+            <div>Body: <slot><em id="fallback-default">DEFAULT FALLBACK</em></slot></div>
+            <div>Empty named slot: <slot name="empty"><em id="fallback-empty">EMPTY SLOT FALLBACK</em></slot></div>
+          </div>`;
+      }
+    }
+    customElements.define("projection-host", ProjectionHost);
+
+    class EventHost extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: "open" });
+        root.innerHTML = `<button id="inner-event-button" type="button">Inner shadow button</button>`;
+        root.getElementById("inner-event-button").addEventListener("probe", (event) => {
+          logEvent(`inside: composed=${event.composed}, target=${event.target.id || event.target.tagName}, path=${event.composedPath().map((n) => n.id || n.nodeName).join(" > ")}`);
+        });
+      }
+    }
+    customElements.define("event-host", EventHost);
+
+    class StyleHost extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: "open" });
+        root.innerHTML = `
+          <style>
+            ::slotted(.slotted-target) { background-color: rgb(255 225 120); color: #222; }
+            .inner-scoped { color: rgb(10 120 60); }
+          </style>
+          <div class="shadow-shell">
+            <div class="part-box" part="panel">PART PANEL</div>
+            <span id="shadow-internal-control" class="internal-only">Shadow internal control</span>
+            <span id="shadow-scoped" class="inner-scoped">Shadow-scoped style</span>
+            <p>Matched: <slot></slot></p>
+          </div>`;
+      }
+    }
+    customElements.define("style-host", StyleHost);
+
+    function logEvent(message) {
+      const li = document.createElement("li");
+      li.textContent = message;
+      $("event-log").append(li);
+    }
+
+    $("dispatch-non-composed").addEventListener("click", () => {
+      const button = $("event-host").shadowRoot.getElementById("inner-event-button");
+      button.dispatchEvent(new Event("probe", { bubbles: true, composed: false }));
+    });
+
+    $("dispatch-composed").addEventListener("click", () => {
+      const button = $("event-host").shadowRoot.getElementById("inner-event-button");
+      button.dispatchEvent(new Event("probe", { bubbles: true, composed: true }));
+    });
+
+    $("event-host").addEventListener("probe", (event) => {
+      logEvent(`outside: composed=${event.composed}, target=${event.target.id || event.target.tagName}, path=${event.composedPath().map((n) => n.id || n.nodeName).join(" > ")}`);
+    });
+
+    function testSlotApi() {
+      const host = $("slot-api-host");
+      const named = $("api-named");
+      const fallback = $("api-default");
+      const unmatched = $("api-unmatched");
+      const titleSlot = host.shadowRoot.querySelector('slot[name="title"]');
+      const defaultSlot = host.shadowRoot.querySelector("slot:not([name])");
+
+      assert("HTMLSlotElement constructor exists", typeof HTMLSlotElement === "function",
+        "HTMLSlotElement がグローバルに公開されていません");
+      assert("slot element instanceof HTMLSlotElement", titleSlot instanceof HTMLSlotElement,
+        "slot 要素の prototype chain / instanceof が不正です");
+      assert("HTMLSlotElement.name reads name attribute", titleSlot.name === "title",
+        `actual name=${String(titleSlot.name)}`);
+      assert("HTMLSlotElement.name writes name attribute", (() => {
+        titleSlot.name = "renamed";
+        const ok = titleSlot.getAttribute("name") === "renamed";
+        titleSlot.name = "title";
+        return ok;
+      })(), "name setter が name 属性へ反映されません");
+      assert("Element.slot reads slot attribute", named.slot === "title",
+        `actual slot=${String(named.slot)}`);
+      assert("Element.slot writes slot attribute", (() => {
+        named.slot = "temporary";
+        const ok = named.getAttribute("slot") === "temporary";
+        named.slot = "title";
+        return ok;
+      })(), "slot setter が slot 属性へ反映されません");
+      assert("assignedSlot resolves named slot", named.assignedSlot === titleSlot,
+        "named child の assignedSlot が対応 slot を返しません");
+      assert("assignedSlot resolves default slot", fallback.assignedSlot === defaultSlot,
+        "default child の assignedSlot が default slot を返しません");
+      assert("unmatched child has no assignedSlot", unmatched.assignedSlot === null,
+        "対応する slot がない子の assignedSlot は null を期待します");
+    }
+
+    function testProjection() {
+      const host = $("projection-host");
+      const text = host.shadowRoot.textContent;
+      const projectedDefault = $("projected-default");
+      const projectedLabel = $("projected-label");
+      const unmatched = $("not-projected");
+      assert("named light child is assigned to named slot",
+        projectedLabel.assignedSlot === host.shadowRoot.querySelector('slot[name="label"]'),
+        "named child の assignedSlot が label slot を返しません");
+      assert("default light child is assigned to default slot",
+        projectedDefault.assignedSlot === host.shadowRoot.querySelector("slot:not([name])"),
+        "default child の assignedSlot が default slot を返しません");
+      assert("unmatched light child has no assigned slot",
+        unmatched.assignedSlot === null,
+        "未割り当て子ノードの assignedSlot は null を期待します");
+      pending("Fallback content is rendered for empty slots",
+        "EMPTY SLOT FALLBACK が画面に表示されるか、レンダリング結果を目視確認してください（DOM textContent では投影結果を判定できません）");
+      pending("Visual slot projection order",
+        "Label / Body の順序と PROJECTED LABEL / PROJECTED DEFAULT の表示位置を目視確認してください");
+    }
+
+    function testEvents() {
+      $("event-log").replaceChildren();
+      const host = $("event-host");
+      const inner = host.shadowRoot.getElementById("inner-event-button");
+      let outsideNonComposed = 0;
+      let outsideComposed = 0;
+      const onNonComposed = () => outsideNonComposed++;
+      const onComposed = () => outsideComposed++;
+      host.addEventListener("non-composed-check", onNonComposed);
+      host.addEventListener("composed-check", onComposed);
+      inner.dispatchEvent(new Event("non-composed-check", { bubbles: true, composed: false }));
+      inner.dispatchEvent(new Event("composed-check", { bubbles: true, composed: true }));
+      host.removeEventListener("non-composed-check", onNonComposed);
+      host.removeEventListener("composed-check", onComposed);
+
+      assert("non-composed event stops at shadow boundary", outsideNonComposed === 0,
+        `host listener count=${outsideNonComposed}`);
+      assert("composed event crosses shadow boundary", outsideComposed === 1,
+        `host listener count=${outsideComposed}`);
+
+      const event = new Event("path-check", { bubbles: true, composed: true });
+      inner.dispatchEvent(event);
+      const path = event.composedPath();
+      assert("composedPath returns an array", Array.isArray(path),
+        `returned ${Object.prototype.toString.call(path)}`);
+      assert("composedPath includes inner target and host",
+        Array.isArray(path) && path.includes(inner) && path.includes(host),
+        "path に inner target または shadow host が含まれていません");
+
+      let observedTarget = null;
+      host.addEventListener("retarget-check", (e) => { observedTarget = e.target; }, { once: true });
+      inner.dispatchEvent(new Event("retarget-check", { bubbles: true, composed: false }));
+      assert("non-composed event does not reach outside host", observedTarget === null,
+        "非合成イベントが host listener に到達しています");
+      pending("relatedTarget retargeting and spec edge cases",
+        "relatedTarget、同一 shadow tree 内外の比較、closed root の composedPath 制限は未検証です");
+    }
+
+    function testCss() {
+      const host = $("style-host");
+      const part = host.shadowRoot.querySelector('[part="panel"]');
+      const matched = $("slotted-match");
+      const unmatched = $("slotted-no-match");
+      const outside = $("outside-control");
+      const partBorder = getComputedStyle(part).borderTopColor;
+      const matchedBg = getComputedStyle(matched).backgroundColor;
+      const unmatchedBg = getComputedStyle(unmatched).backgroundColor;
+      const outsideColor = getComputedStyle(outside).color;
+
+      assert("::part styling reaches exported part",
+        getComputedStyle(part).outlineColor === "rgb(20, 150, 70)",
+        `outline color=${getComputedStyle(part).outlineColor}`);
+      assert("::slotted(.slotted-target) styles matching assigned element",
+        matchedBg === "rgb(255, 225, 120)",
+        `background=${matchedBg}`);
+      assert("::slotted selector excludes non-matching assigned element",
+        unmatchedBg !== "rgb(255, 225, 120)",
+        `background=${unmatchedBg}`);
+      const shadowInternalColor = getComputedStyle(host.shadowRoot.getElementById("shadow-internal-control")).color;
+      assert("outer stylesheet does not style shadow-internal element",
+        shadowInternalColor !== "rgb(190, 30, 30)",
+        `shadow internal color=${shadowInternalColor}`);
+      assert("outer stylesheet styles ordinary light DOM element",
+        outsideColor === "rgb(190, 30, 30)",
+        `outside color=${outsideColor}`);
+      const scopedColor = getComputedStyle(host.shadowRoot.getElementById("shadow-scoped")).color;
+      assert("shadow root stylesheet styles its own tree",
+        scopedColor === "rgb(10, 120, 60)",
+        `scoped color=${scopedColor}`);
+      const outsideScopedColor = getComputedStyle($("outside-scoped")).color;
+      assert("shadow root stylesheet does not leak to the document",
+        outsideScopedColor !== "rgb(10, 120, 60)",
+        `document color=${outsideScopedColor}`);
+      const otherTreeColor = getComputedStyle(
+        $("projection-host").shadowRoot.getElementById("other-scoped")).color;
+      assert("shadow root stylesheet does not leak to a sibling tree",
+        otherTreeColor !== "rgb(10, 120, 60)",
+        `sibling tree color=${otherTreeColor}`);
+      pending("Full CSS encapsulation, cascade and inheritance",
+        "UA/spec に沿った style scoping・cascade・継承・host context は別途網羅が必要です");
+      pending("::part across nested shadow boundaries",
+        "::part の多段 shadow boundary 解決は未実装です");
+      pending("::shadow legacy/partial selector semantics",
+        "::shadow の対応範囲とマッチング仕様を確定後にテストを追加してください");
+    }
+
+    function runAll() {
+      results.length = 0;
+      $("event-log").replaceChildren();
+      try { testSlotApi(); } catch (error) { record("Slot API test execution", "FAIL", error.message); }
+      try { testProjection(); } catch (error) { record("Projection test execution", "FAIL", error.message); }
+      try { testEvents(); } catch (error) { record("Event test execution", "FAIL", error.message); }
+      try { testCss(); } catch (error) { record("CSS test execution", "FAIL", error.message); }
+
+      pending("slotchange event", "slot/name または assigned node の変更時に slotchange が発火すること。発火タイミング・重複抑制も確認する");
+      pending("Dynamic reassignment", "slot 属性・slot name の変更後に割り当てと投影が更新されること");
+      pending("Fallback-to-assigned transition", "割り当て追加・削除に応じて fallback と assigned content が切り替わること");
+      pending("Event relatedTarget retargeting", "mouseover/mouseout 等で relatedTarget も境界に応じて再ターゲティングされること");
+    }
+
+    $("run-all").addEventListener("click", runAll);
+    $("clear-log").addEventListener("click", () => {
+      results.length = 0;
+      $("event-log").replaceChildren();
+      renderResults();
+    });
+
+    runAll();
+  </script>
+</main>
+</body>
+</html>

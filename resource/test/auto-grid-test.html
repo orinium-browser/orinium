@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Auto width grid test</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; font-family: sans-serif; }
+.grid {
+  display: grid;
+  grid-template-columns: 196px minmax(0px, 1fr);
+  column-gap: 24px;
+  max-width: 1596px;
+  margin: 0 auto;
+  padding: 0 44px;
+}
+</style>
+</head>
+<body>
+<div class="grid">
+  <div class="sidebar">Sidebar (196px)</div>
+  <div class="main">Main content (1fr)</div>
+</div>
+</body>
+</html>
