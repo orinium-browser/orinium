@@ -175,6 +175,15 @@ pub struct JsHost {
         u64,
         std::rc::Weak<std::cell::RefCell<crate::engine::tree::TreeNode<HtmlNodeType>>>,
     >,
+    /// Reverse index from a node's address to its DOM id.
+    ///
+    /// Looking a node up in `refs` alone is linear in the number of registered
+    /// nodes, and every `expose_node` and custom element upgrade does such a
+    /// lookup; on a component-heavy page that is quadratic. `refs` holds weak
+    /// handles, so an address can be reused after a node is dropped: lookups
+    /// re-check that the entry still points at the same node and otherwise
+    /// report "not registered".
+    pub(crate) node_ids: HashMap<usize, u64>,
     /// Element JS objects per DOM id, kept alive so `onclick` handlers
     /// registered on them survive and can be invoked on user clicks.
     pub(crate) objects: HashMap<u64, Rc<RefCell<JSObject>>>,
@@ -306,15 +315,31 @@ pub struct JsHost {
 }
 
 impl JsHost {
+    /// Registers `node` under `dom_id`, keeping the reverse index in sync.
+    pub(crate) fn register_ref(&mut self, dom_id: u64, node: &NodeRef<HtmlNodeType>) {
+        self.refs.insert(dom_id, Rc::downgrade(node));
+        self.node_ids.insert(Rc::as_ptr(node) as usize, dom_id);
+    }
+
+    /// Rebuilds the reverse index from `refs` (after `refs` was replaced).
+    pub(crate) fn rebuild_node_ids(&mut self) {
+        self.node_ids.clear();
+        for (&dom_id, weak) in &self.refs {
+            if let Some(node) = weak.upgrade() {
+                self.node_ids.insert(Rc::as_ptr(&node) as usize, dom_id);
+            }
+        }
+    }
+
     /// Finds the JS-facing DOM id registered for a live DOM node, if any.
     pub(crate) fn dom_id_for_node(&self, node: &NodeRef<HtmlNodeType>) -> Option<u64> {
-        self.refs.iter().find_map(|(&dom_id, weak)| {
-            if std::ptr::eq(weak.as_ptr(), Rc::as_ptr(node)) {
-                Some(dom_id)
-            } else {
-                None
-            }
-        })
+        let pointer = Rc::as_ptr(node) as usize;
+        let dom_id = *self.node_ids.get(&pointer)?;
+        // A recycled address must not resolve to the old node's id.
+        match self.refs.get(&dom_id).and_then(std::rc::Weak::upgrade) {
+            Some(live) if Rc::as_ptr(&live) as usize == pointer => Some(dom_id),
+            _ => None,
+        }
     }
 }
 
@@ -333,6 +358,7 @@ impl JsRuntime {
         let mut host = JsHost {
             dom,
             refs: HashMap::new(),
+            node_ids: HashMap::new(),
             objects: HashMap::new(),
             styles: HashMap::new(),
             canvas_contexts: HashMap::new(),
@@ -417,6 +443,7 @@ impl JsRuntime {
         web_apis::observers::install_mutation_observer(&mut engine);
         web_apis::observers::install_resize_observer(&mut engine);
         web_apis::observers::install_intersection_observer(&mut engine);
+        web_apis::audio::install_audio(&mut engine);
         web_apis::timers::install_timers(&mut engine);
         web_apis::performance::install_performance(&mut engine);
         web_apis::message_channel::install_message_channel(&mut engine);
@@ -628,6 +655,16 @@ impl JsRuntime {
             trace::source_summary(source),
             Some(trace::source_preview(source)),
         );
+        // `import.meta.url` follows the script being evaluated: bundled module
+        // code resolves its assets against it (`new URL(asset, import.meta.url)`).
+        // Inline scripts and probes fall back to the document URL.
+        let import_meta_url = label
+            .filter(|label| label.starts_with("http://") || label.starts_with("https://"))
+            .map(str::to_string)
+            .or_else(|| with_host(self.engine.vm(), |host| host.document_url.clone()));
+        if let Some(url) = import_meta_url {
+            self.engine.vm_mut().set_import_meta_url(&url);
+        }
         let result = self.engine.eval(source);
         let error = result.as_ref().err().map(ToString::to_string);
         match result {
@@ -965,61 +1002,91 @@ impl JsRuntime {
         error
     }
 
+    /// Returns milliseconds until the next timer deadline, or `None` when no
+    /// timers are scheduled. `Some(0)` means at least one timer is already due.
+    pub(crate) fn next_timer_due_in_ms(&self) -> Option<u64> {
+        with_host(self.engine.vm(), |host| {
+            let now = Instant::now();
+            host.timers
+                .iter()
+                .map(|timer| {
+                    timer
+                        .deadline
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64
+                })
+                .min()
+        })
+        .flatten()
+    }
+
     /// Runs timer callbacks whose deadlines have elapsed.
     ///
-    /// Runs at most one callback per call so that a render opportunity is
-    /// interleaved between consecutive timer callbacks. Repeating timers are
-    /// rescheduled before invocation so they can cancel themselves.
+    /// Processes due callbacks within a time budget so timer-heavy pages make
+    /// progress without requiring a JS/UI round trip per callback, while still
+    /// yielding regularly so rendering and other tasks can interleave.
+    /// Repeating timers are rescheduled before invocation so they can cancel
+    /// themselves.
     pub fn run_due_timers(&mut self) -> bool {
-        let invocation = with_host_mut(self.engine.vm(), |host| {
-            let now = Instant::now();
-            let mut index = 0;
-            while index < host.timers.len() {
-                if host.timers[index].deadline > now {
-                    index += 1;
-                    continue;
+        const MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+
+        let start = std::time::Instant::now();
+        let mut ran_any = false;
+
+        while start.elapsed() < MAX_BUDGET {
+            let invocation = with_host_mut(self.engine.vm(), |host| {
+                let now = Instant::now();
+                let mut index = 0;
+                while index < host.timers.len() {
+                    if host.timers[index].deadline > now {
+                        index += 1;
+                        continue;
+                    }
+
+                    let callback = host.timers[index].callback.clone();
+                    let arguments = host.timers[index].arguments.clone();
+                    let is_interval = host.timers[index].interval.is_some();
+                    if let Some(interval) = host.timers[index].interval {
+                        host.timers[index].deadline = now + interval;
+                    } else {
+                        host.timers.remove(index);
+                    }
+                    return Some((callback, arguments, is_interval));
                 }
+                None
+            })
+            .flatten();
 
-                let callback = host.timers[index].callback.clone();
-                let arguments = host.timers[index].arguments.clone();
-                let is_interval = host.timers[index].interval.is_some();
-                if let Some(interval) = host.timers[index].interval {
-                    host.timers[index].deadline = now + interval;
-                } else {
-                    host.timers.remove(index);
+            let Some((callback, arguments, is_interval)) = invocation else {
+                break;
+            };
+
+            ran_any = true;
+            let label = if is_interval {
+                "setInterval"
+            } else {
+                "setTimeout"
+            };
+            let span = self.begin_trace(
+                JsTraceKind::Timer,
+                label.to_string(),
+                format!("{} argument(s)", arguments.len()),
+                None,
+            );
+            let error = match self.engine.call(callback, JSValue::undefined(), arguments) {
+                Ok(_) => None,
+                Err(err) => {
+                    log::info!("JS error in timer callback: {}", err);
+                    Some(err.to_string())
                 }
-                return Some((callback, arguments, is_interval));
-            }
-            None
-        })
-        .flatten();
+            };
+            let stack = self.trace_error_stack(&error);
+            self.end_trace(span, error, stack);
+            self.perform_microtask_checkpoint();
+        }
 
-        let Some((callback, arguments, is_interval)) = invocation else {
-            return false;
-        };
-
-        let label = if is_interval {
-            "setInterval"
-        } else {
-            "setTimeout"
-        };
-        let span = self.begin_trace(
-            JsTraceKind::Timer,
-            label.to_string(),
-            format!("{} argument(s)", arguments.len()),
-            None,
-        );
-        let error = match self.engine.call(callback, JSValue::undefined(), arguments) {
-            Ok(_) => None,
-            Err(err) => {
-                log::info!("JS error in timer callback: {}", err);
-                Some(err.to_string())
-            }
-        };
-        let stack = self.trace_error_stack(&error);
-        self.end_trace(span, error, stack);
-        self.perform_microtask_checkpoint();
-        true
+        ran_any
     }
 
     /// Returns whether a script mutated the DOM and a relayout is needed.
@@ -1372,6 +1439,7 @@ impl JsRuntime {
                 refs.entry(dom_id).or_insert_with(|| Rc::downgrade(node));
             }
             host.refs = refs;
+            host.rebuild_node_ids();
             if let Some(max_id) = dom_ids.values().max() {
                 host.next_id = host.next_id.max(*max_id);
             }
@@ -1679,6 +1747,174 @@ mod tests {
         assert_send::<JsFetchResponse>();
     }
 
+    /// `BigInt.asIntN` / `BigInt.asUintN` are feature-detected by page scripts
+    /// (YouTube's player takes `vc = BigInt.asIntN` and later calls it).
+    #[test]
+    fn bigint_static_methods_are_available() {
+        let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+        runtime.run_script(
+            r##"
+            const results = [
+                "asIntN:" + typeof BigInt.asIntN,
+                "asUintN:" + typeof BigInt.asUintN,
+                "wrap:" + BigInt.asIntN(8, BigInt(255)),
+                "unsigned:" + BigInt.asUintN(8, BigInt(-1)),
+                "wide:" + BigInt.asIntN(64, BigInt(5)),
+            ];
+            document.getElementById("result").setAttribute("data-bigint", results.join(";"));
+            "##,
+            None,
+        );
+        let node = dom.get_element_by_id("result").unwrap();
+        let data = node
+            .borrow()
+            .value
+            .get_attr("data-bigint")
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(
+            data,
+            "asIntN:function;asUintN:function;wrap:-1;unsigned:255;wide:5"
+        );
+    }
+
+    /// ShadyDOM turns a `DocumentFragment` into a fake shadow root
+    /// (`fragment.__proto__ = ShadowRoot.prototype`, then `host`/`mode`) and
+    /// hands it back as `element.shadowRoot`. Polymer then runs
+    /// `element.shadowRoot.appendChild(dom)` where `dom` *is* that fragment, so
+    /// only the polyfill's guard — `this != child || !(child instanceof
+    /// ShadowRoot)` — keeps the node from being appended into itself.
+    #[test]
+    fn shady_dom_fake_shadow_root_does_not_self_append() {
+        let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+        runtime.run_script(
+            r##"
+            var out = [];
+            try {
+                var host = document.createElement("ytmusic-app");
+                var content = document.createDocumentFragment();
+                content.appendChild(document.createElement("span"));
+
+                // What ShadyDOM's `attachShadow`/`Aa` do to the fragment.
+                content.__proto__ = ShadowRoot.prototype;
+                content.host = host;
+                content.mode = "open";
+                out.push("instanceof:" + (content instanceof ShadowRoot));
+                var bare = document.createDocumentFragment();
+                bare.__proto__ = ShadowRoot.prototype;
+                out.push("bareInstanceof:" + (bare instanceof ShadowRoot));
+
+                // `fakeRoot.host.__shady_native_appendChild(fakeRoot)`
+                host.appendChild(content);
+
+                // ShadyDOM's patched `appendChild` guard, then `__shady_insertBefore`.
+                var fakeAppendChild = function (child) {
+                    if (this != child || !(child instanceof ShadowRoot)) {
+                        var target = (this instanceof ShadowRoot) ? this.host : this;
+                        target.appendChild(child);
+                    }
+                    return child;
+                };
+                // Polymer: `element.shadowRoot.appendChild(dom)`.
+                fakeAppendChild.call(content, content);
+                out.push("guarded:ok");
+
+                // The same self-append without the polyfill's guard is a no-op
+                // for fragments instead of a lifecycle-killing exception.
+                content.appendChild(content);
+                out.push("selfAppend:ok");
+
+                // Elements keep raising HIERARCHY_REQUEST_ERR on a self-append.
+                try {
+                    var div = document.createElement("div");
+                    div.appendChild(div);
+                    out.push("elementSelfAppend:no-error");
+                } catch (e) {
+                    out.push("elementSelfAppend:" + (e && e.name));
+                }
+            } catch (e) {
+                out.push("error:" + (e && e.name));
+            }
+            out.push("hostChildren:" + host.childNodes.length);
+            out.push("hostTag:" + (host.firstChild ? host.firstChild.tagName : "none"));
+            document.getElementById("result").setAttribute("data-shady", out.join(";"));
+            "##,
+            None,
+        );
+        let node = dom.get_element_by_id("result").unwrap();
+        let data = node
+            .borrow()
+            .value
+            .get_attr("data-shady")
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(
+            data,
+            "instanceof:true;bareInstanceof:true;guarded:ok;selfAppend:ok;elementSelfAppend:HierarchyRequestError;hostChildren:1;hostTag:SPAN"
+        );
+    }
+
+    #[test]
+    fn proto_assignment_changes_dom_wrapper_prototype() {
+        let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+        runtime.run_script(
+            r##"
+            function Ctor(a) { this.arg = a; }
+            Ctor.prototype.Aa = function () { return "AA"; };
+            const results = [];
+
+            const plain = {};
+            plain.__proto__ = Ctor.prototype;
+            results.push("plain:" + typeof plain.Aa);
+
+            const fragment = document.createDocumentFragment();
+            fragment.__proto__ = Ctor.prototype;
+            results.push("fragment:" + typeof fragment.Aa);
+
+            const element = document.createElement("div");
+            element.__proto__ = Ctor.prototype;
+            results.push("element:" + typeof element.Aa);
+
+            document.getElementById("result").setAttribute("data-proto", results.join(";"));
+            "##,
+            None,
+        );
+
+        runtime.run_script(
+            r##"
+            const probe = document.createElement("div");
+            const values = [
+                "unknown:" + typeof probe.shadyUpgradeFragment,
+                "native:" + typeof probe.__shady_native_appendChild,
+                "attachShadow:" + typeof Element.prototype.attachShadow,
+                "getRootNode:" + typeof Node.prototype.getRootNode,
+            ];
+            document.getElementById("result").setAttribute("data-unknown", values.join(";"));
+            "##,
+            None,
+        );
+        let node = dom.get_element_by_id("result").unwrap();
+        let unknown = node
+            .borrow()
+            .value
+            .get_attr("data-unknown")
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(
+            unknown,
+            "unknown:undefined;native:undefined;attachShadow:function;getRootNode:function"
+        );
+
+        let node = dom.get_element_by_id("result").unwrap();
+        let data = node
+            .borrow()
+            .value
+            .get_attr("data-proto")
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(data, "plain:function;fragment:function;element:function");
+    }
+
     #[test]
     fn misc_globals_behave_like_the_platform() {
         let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
@@ -1700,6 +1936,16 @@ mod tests {
             results.push("reflect.ownKeys:" + Reflect.ownKeys(target).length);
             results.push(
                 "reflect.apply:" + Reflect.apply(function (x) { return x * 2; }, null, [21])
+            );
+            function SubMap() {
+                return Reflect.construct(Map, [], this.constructor);
+            }
+            SubMap.prototype = Object.create(Map.prototype);
+            SubMap.prototype.constructor = SubMap;
+            const subMap = new SubMap();
+            subMap.set("k", "v");
+            results.push(
+                "reflect.construct:" + (typeof Map) + ":" + (subMap instanceof SubMap) + ":" + subMap.get("k")
             );
 
             // crypto.getRandomValues
@@ -1751,17 +1997,18 @@ mod tests {
         assert_eq!(parts[2], "reflect.get:1");
         assert_eq!(parts[3], "reflect.ownKeys:3");
         assert_eq!(parts[4], "reflect.apply:42");
-        assert!(parts[5].starts_with("crypto:true:8:8"), "got {}", parts[5]);
-        assert_eq!(parts[6], "uuid:true");
-        assert_eq!(parts[7], "form.get:hello world");
-        assert_eq!(parts[8], "form.getAll:hello world|second");
-        assert_eq!(parts[9], "form.has:true");
-        assert_eq!(parts[10], "form.afterSet:en");
-        assert_eq!(parts[11], "form.afterDelete:null");
-        assert_eq!(parts[12], "form.toString:q=hello+world&q=second");
-        assert_eq!(parts[13], "parser.body:true");
-        assert_eq!(parts[14], "parser.qs:hi");
-        assert_eq!(parts[15], "parser.tag:1");
+        assert_eq!(parts[5], "reflect.construct:function:true:v");
+        assert!(parts[6].starts_with("crypto:true:8:8"), "got {}", parts[6]);
+        assert_eq!(parts[7], "uuid:true");
+        assert_eq!(parts[8], "form.get:hello world");
+        assert_eq!(parts[9], "form.getAll:hello world|second");
+        assert_eq!(parts[10], "form.has:true");
+        assert_eq!(parts[11], "form.afterSet:en");
+        assert_eq!(parts[12], "form.afterDelete:null");
+        assert_eq!(parts[13], "form.toString:q=hello+world&q=second");
+        assert_eq!(parts[14], "parser.body:true");
+        assert_eq!(parts[15], "parser.qs:hi");
+        assert_eq!(parts[16], "parser.tag:1");
     }
 
     #[test]
@@ -4014,7 +4261,9 @@ mod tests {
             None,
         );
 
-        assert!(runtime.run_due_timers());
+        // `run_due_timers` processes all due timers within its budget, running
+        // any microtask queued by a timer before the next timer callback, so a
+        // single call suffices for both timers here.
         assert!(runtime.run_due_timers());
         let result = dom.get_element_by_id("result").unwrap();
         assert_eq!(
@@ -4893,6 +5142,323 @@ mod tests {
         // Three callbacks fire via microtask: first set, second set, remove.
         // oldValue is null on first set (attr didn't exist before).        assert_eq!(result.value.get_attr("data-log"), Some("data-val:null:first|data-val:first:second|data-val:second:null"));
         assert_eq!(result.value.get_attr("data-wd"), Some("true"));
+    }
+
+    #[test]
+    fn custom_elements_detached_upgrade_no_connected_callback() {
+        let (mut runtime, dom) =
+            runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);
+        runtime.run_script(
+            r#"
+            globalThis.__ceLog = [];
+            class MyEl extends HTMLElement {
+                connectedCallback() {
+                    globalThis.__ceLog.push("connected");
+                }
+                disconnectedCallback() {
+                    globalThis.__ceLog.push("disconnected");
+                }
+            }
+            customElements.define("my-el", MyEl);
+            // createElement on a detached node must not fire connectedCallback.
+            const el = document.createElement("my-el");
+            document.getElementById("result").setAttribute("data-before-append", globalThis.__ceLog.join("|"));
+            document.body.appendChild(el);
+            document.getElementById("result").setAttribute("data-after-append", globalThis.__ceLog.join("|"));
+            el.remove();
+            document.getElementById("result").setAttribute("data-after-remove", globalThis.__ceLog.join("|"));
+            "#, None);
+        runtime.run_script(
+            r#"document.getElementById("result").setAttribute(
+                "data-log", globalThis.__ceLog.join("|")
+            );"#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        let result = result.borrow();
+        // No connectedCallback before append.
+        assert_eq!(result.value.get_attr("data-before-append"), Some(""));
+        // connectedCallback fires exactly once on append.
+        assert_eq!(
+            result.value.get_attr("data-after-append"),
+            Some("connected")
+        );
+        // disconnectedCallback fires on remove.
+        assert_eq!(
+            result.value.get_attr("data-after-remove"),
+            Some("connected|disconnected")
+        );
+    }
+
+    #[test]
+    fn custom_elements_create_element_ns_html_upgrade() {
+        let (mut runtime, dom) =
+            runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);
+        runtime.run_script(
+            r#"
+            class MyEl extends HTMLElement {}
+            customElements.define("my-el", MyEl);
+            const el = document.createElementNS("http://www.w3.org/1999/xhtml", "my-el");
+            document.getElementById("result").setAttribute(
+                "data-upgraded",
+                el instanceof MyEl ? "yes" : "no",
+            );
+            "#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        let result = result.borrow();
+        assert_eq!(result.value.get_attr("data-upgraded"), Some("yes"));
+    }
+
+    #[test]
+    fn custom_elements_get_undefined_no_throw() {
+        let (mut runtime, _dom) = runtime_from_html(r#"<html><body></body></html>"#);
+        runtime.run_script(
+            r#"
+            let thrown = null;
+            try {
+                customElements.get("no-such-element");
+            } catch (e) {
+                thrown = e;
+            }
+            document.body.setAttribute("data-thrown", thrown === null ? "no" : "yes");
+            document.body.setAttribute("data-get", customElements.get("no-such-element") === undefined ? "yes" : "no");
+            "#, None);
+        let body = _dom.get_elements_by_tag_name("body").remove(0);
+        assert_eq!(body.borrow().value.get_attr("data-thrown"), Some("no"));
+        assert_eq!(body.borrow().value.get_attr("data-get"), Some("yes"));
+    }
+
+    #[test]
+    fn custom_elements_lifecycle_covers_the_inserted_subtree() {
+        let (mut runtime, dom) =
+            runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);
+        runtime.run_script(
+            r#"
+            globalThis.__ceLog = [];
+            class OuterEl extends HTMLElement {
+                connectedCallback() { globalThis.__ceLog.push("outer:connected"); }
+                disconnectedCallback() { globalThis.__ceLog.push("outer:disconnected"); }
+            }
+            class InnerEl extends HTMLElement {
+                connectedCallback() { globalThis.__ceLog.push("inner:connected"); }
+                disconnectedCallback() { globalThis.__ceLog.push("inner:disconnected"); }
+            }
+            customElements.define("outer-el", OuterEl);
+            customElements.define("inner-el", InnerEl);
+
+            const root = document.createElement("div");
+            const outer = document.createElement("outer-el");
+            const inner = document.createElement("inner-el");
+            outer.appendChild(inner);
+            root.appendChild(outer);
+            const result = document.getElementById("result");
+            result.setAttribute("data-detached", globalThis.__ceLog.join("|"));
+
+            document.body.appendChild(root);
+            result.setAttribute("data-connected", globalThis.__ceLog.join("|"));
+
+            const fragment = document.createDocumentFragment();
+            fragment.appendChild(document.createElement("inner-el"));
+            document.body.appendChild(fragment);
+            result.setAttribute("data-fragment", globalThis.__ceLog.join("|"));
+
+            root.remove();
+            result.setAttribute("data-removed", globalThis.__ceLog.join("|"));
+            "#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        let result = result.borrow();
+        // A detached insertion connects nothing.
+        assert_eq!(result.value.get_attr("data-detached"), Some(""));
+        // Both nested components connect, in tree order.
+        assert_eq!(
+            result.value.get_attr("data-connected"),
+            Some("outer:connected|inner:connected")
+        );
+        // Fragment children are inserted one by one and connect too.
+        assert_eq!(
+            result.value.get_attr("data-fragment"),
+            Some("outer:connected|inner:connected|inner:connected")
+        );
+        // Removing the host tears down the whole subtree.
+        assert_eq!(
+            result.value.get_attr("data-removed"),
+            Some(
+                "outer:connected|inner:connected|inner:connected|outer:disconnected|inner:disconnected"
+            )
+        );
+    }
+
+    #[test]
+    fn custom_elements_reparenting_fires_disconnected_then_connected() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"<html><body><div id="left"></div><div id="right"></div><div id="result"></div></body></html>"#,
+        );
+        runtime.run_script(
+            r#"
+            globalThis.__ceLog = [];
+            class MoveEl extends HTMLElement {
+                connectedCallback() { globalThis.__ceLog.push("connected"); }
+                disconnectedCallback() { globalThis.__ceLog.push("disconnected"); }
+            }
+            customElements.define("move-el", MoveEl);
+
+            const el = document.createElement("move-el");
+            const left = document.getElementById("left");
+            const right = document.getElementById("right");
+            left.appendChild(el);
+            // `appendChild` on a node that already has a parent moves it, which
+            // is a removal from the old parent followed by an insertion.
+            right.appendChild(el);
+
+            const result = document.getElementById("result");
+            result.setAttribute("data-log", globalThis.__ceLog.join("|"));
+            result.setAttribute("data-parent", el.parentNode.id);
+            "#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        let result = result.borrow();
+        assert_eq!(
+            result.value.get_attr("data-log"),
+            Some("connected|disconnected|connected")
+        );
+        assert_eq!(result.value.get_attr("data-parent"), Some("right"));
+    }
+
+    #[test]
+    fn custom_elements_are_upgraded_when_inserted_from_inner_html_and_clones() {
+        let (mut runtime, dom) =
+            runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);
+        runtime.run_script(
+            r#"
+            globalThis.__ceLog = [];
+            class FancyEl extends HTMLElement {
+                connectedCallback() { globalThis.__ceLog.push("connected"); }
+            }
+            customElements.define("fancy-el", FancyEl);
+            const result = document.getElementById("result");
+
+            const container = document.createElement("div");
+            container.innerHTML = "<fancy-el data-x='1'></fancy-el>";
+            result.setAttribute(
+                "data-detached",
+                (container.firstChild instanceof FancyEl) + ":" + globalThis.__ceLog.join("|")
+            );
+
+            document.body.appendChild(container);
+            result.setAttribute(
+                "data-inserted",
+                (container.firstChild instanceof FancyEl) + ":" + globalThis.__ceLog.join("|")
+            );
+
+            const clone = container.cloneNode(true);
+            result.setAttribute(
+                "data-clone-before",
+                (clone.firstChild instanceof FancyEl) + ":" + globalThis.__ceLog.join("|")
+            );
+            document.body.appendChild(clone);
+            result.setAttribute(
+                "data-clone-after",
+                (clone.firstChild instanceof FancyEl) + ":" + globalThis.__ceLog.join("|")
+            );
+            "#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        let result = result.borrow();
+        // Parsed markup stays inert until it is connected.
+        assert_eq!(result.value.get_attr("data-detached"), Some("false:"));
+        assert_eq!(
+            result.value.get_attr("data-inserted"),
+            Some("true:connected")
+        );
+        // A clone without a class is upgraded when inserted, like a browser.
+        assert_eq!(
+            result.value.get_attr("data-clone-before"),
+            Some("false:connected")
+        );
+        assert_eq!(
+            result.value.get_attr("data-clone-after"),
+            Some("true:connected|connected")
+        );
+    }
+
+    #[test]
+    fn custom_elements_upgrade_reports_existing_observed_attributes_before_connected() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"<html><body><initial-attr-el data-val="one"></initial-attr-el><div id="result"></div></body></html>"#,
+        );
+        runtime.run_script(
+            r#"
+            globalThis.__ceLog = [];
+            class InitialAttrEl extends HTMLElement {
+                attributeChangedCallback(name, oldValue, newValue) {
+                    globalThis.__ceLog.push(
+                        "attr:" + name + ":" +
+                        (oldValue === null ? "null" : oldValue) + ":" + newValue
+                    );
+                }
+                connectedCallback() { globalThis.__ceLog.push("connected"); }
+            }
+            InitialAttrEl.observedAttributes = ["data-val"];
+            customElements.define("initial-attr-el", InitialAttrEl);
+            document.getElementById("result").setAttribute(
+                "data-log", globalThis.__ceLog.join("|")
+            );
+            "#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        let result = result.borrow();
+        // The attribute that was already in the markup is reported with a null
+        // old value, before `connectedCallback` observes it.
+        assert_eq!(
+            result.value.get_attr("data-log"),
+            Some("attr:data-val:null:one|connected")
+        );
+    }
+
+    #[test]
+    fn custom_elements_upgrade_walks_the_given_subtree() {
+        let (mut runtime, dom) =
+            runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);
+        runtime.run_script(
+            r#"
+            globalThis.__ceLog = [];
+            class LateEl extends HTMLElement {
+                connectedCallback() { globalThis.__ceLog.push("connected"); }
+            }
+            const container = document.createElement("div");
+            container.innerHTML = "<late-el></late-el>";
+            customElements.define("late-el", LateEl);
+            const result = document.getElementById("result");
+            // The parsed child lives in a detached subtree that `define()` never
+            // visits, so it is still an unknown element here.
+            result.setAttribute(
+                "data-before",
+                (container.firstChild instanceof LateEl) + ":" + globalThis.__ceLog.join("|")
+            );
+            customElements.upgrade(container);
+            result.setAttribute(
+                "data-after",
+                (container.firstChild instanceof LateEl) + ":" + globalThis.__ceLog.join("|")
+            );
+            document.body.appendChild(container);
+            result.setAttribute("data-connected", globalThis.__ceLog.join("|"));
+            "#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        let result = result.borrow();
+        assert_eq!(result.value.get_attr("data-before"), Some("false:"));
+        // Upgrading a detached subtree runs the constructor but not
+        // `connectedCallback`.
+        assert_eq!(result.value.get_attr("data-after"), Some("true:"));
+        assert_eq!(result.value.get_attr("data-connected"), Some("connected"));
     }
 
     #[test]

@@ -38,9 +38,13 @@ pub enum JsTask {
     /// Update the language preferences exposed through `navigator`.
     SetLanguage { language: String },
     /// Replace DOM geometry and computed styles exposed by measurement APIs.
+    ///
+    /// Either half may be omitted when it is unchanged since the previous
+    /// update; the JS runtime then keeps the map it already has. A frame that
+    /// only scrolled still needs fresh geometry but not fresh computed styles.
     SetLayoutMetrics {
-        metrics: HashMap<u64, JsLayoutMetrics>,
-        computed_styles: HashMap<u64, Vec<(String, String)>>,
+        metrics: Option<HashMap<u64, JsLayoutMetrics>>,
+        computed_styles: Option<HashMap<u64, Vec<(String, String)>>>,
     },
     /// Execute a classic (blocking or deferred) script.
     RunScript {
@@ -120,6 +124,9 @@ pub struct JsTaskResult {
     pub(crate) dynamic_image_requests: Vec<JsDynamicImageRequest>,
     /// Top-level navigation URLs requested by scripts while running this task.
     pub(crate) navigation_requests: Vec<String>,
+    /// Milliseconds until the JS runtime's next timer deadline, or `None` when
+    /// no timers are scheduled. `Some(0)` means a timer is already due.
+    pub next_timer_due_in_ms: Option<u64>,
     /// The sequence number of the task that produced this result.
     pub version: u64,
 }
@@ -231,6 +238,7 @@ impl JsProcessor {
                     dynamic_style_requests,
                     dynamic_image_requests,
                     navigation_requests,
+                    next_timer_due_in_ms: runtime.next_timer_due_in_ms(),
                     version,
                 });
                 profile_log!(
@@ -300,8 +308,12 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
             metrics,
             computed_styles,
         } => {
-            runtime.set_layout_metrics_by_dom_id(metrics);
-            runtime.set_computed_styles_by_dom_id(computed_styles);
+            if let Some(metrics) = metrics {
+                runtime.set_layout_metrics_by_dom_id(metrics);
+            }
+            if let Some(computed_styles) = computed_styles {
+                runtime.set_computed_styles_by_dom_id(computed_styles);
+            }
             false
         }
         JsTask::RunScript { source, label } => {
