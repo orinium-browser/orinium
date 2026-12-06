@@ -2424,11 +2424,13 @@ pub fn apply_declaration(
         ("counter-increment", _) => {}
 
         _ => {
-            /*
-            if !name.starts_with('-') {
-                log::error!("{name}, {value:?}");
+            #[cfg(feature = "css_unknown_prop")]
+            {
+                // Skip vendor prefixes
+                if !name.starts_with('-') {
+                    log::debug!(target: "css_unknown_prop","Ignoring unknown CSS property for: {name}, {value:?}");
+                }
             }
-            */
             return None;
         }
     }
