@@ -1307,16 +1307,47 @@
 <a href=#1307 id=1307 data-nosnippet>1307</a>    }
 <a href=#1308 id=1308 data-nosnippet>1308</a>
 <a href=#1309 id=1309 data-nosnippet>1309</a>    <span class="attr">#[test]
-<a href=#1310 id=1310 data-nosnippet>1310</a>    </span><span class="kw">fn </span>continuation_lines_start_at_the_containing_block_without_floats() {
-<a href=#1311 id=1311 data-nosnippet>1311</a>        <span class="kw">let </span>clusters = word_clusters(<span class="number">4</span>, <span class="number">90.0</span>, <span class="number">10.0</span>);
-<a href=#1312 id=1312 data-nosnippet>1312</a>        <span class="comment">// Narrow first line but no floats: later lines use the full width and
-<a href=#1313 id=1313 data-nosnippet>1313</a>        // start at the containing block's left edge.
-<a href=#1314 id=1314 data-nosnippet>1314</a>        </span><span class="kw">let </span>result =
-<a href=#1315 id=1315 data-nosnippet>1315</a>            TextFlowLayouter::new(<span class="string">"aaaa bbbb cccc dddd"</span>.to_string(), float_flow(), clusters)
-<a href=#1316 id=1316 data-nosnippet>1316</a>                .compute_layout(<span class="number">120.0</span>, <span class="number">400.0</span>, (<span class="number">100.0</span>, <span class="number">0.0</span>));
-<a href=#1317 id=1317 data-nosnippet>1317</a>        <span class="macro">assert_eq!</span>(result.spans[<span class="number">0</span>].line_pos.<span class="number">0</span>, <span class="number">100.0</span>);
-<a href=#1318 id=1318 data-nosnippet>1318</a>        <span class="macro">assert_eq!</span>(result.spans[<span class="number">1</span>].line_pos.<span class="number">0</span>, <span class="number">0.0</span>);
-<a href=#1319 id=1319 data-nosnippet>1319</a>        <span class="macro">assert!</span>(result.spans[<span class="number">1</span>].width() &gt; <span class="number">120.0</span>);
-<a href=#1320 id=1320 data-nosnippet>1320</a>    }
-<a href=#1321 id=1321 data-nosnippet>1321</a>}
+<a href=#1310 id=1310 data-nosnippet>1310</a>    </span><span class="kw">fn </span>pre_mode_preserves_single_newline_as_one_break() {
+<a href=#1311 id=1311 data-nosnippet>1311</a>        <span class="comment">// "a\nb" has one newline -&gt; 2 lines.
+<a href=#1312 id=1312 data-nosnippet>1312</a>        </span><span class="kw">let </span>clusters = <span class="macro">vec!</span>[cluster(<span class="number">0</span>, <span class="number">10.0</span>, <span class="bool-val">false</span>), cluster(<span class="number">2</span>, <span class="number">10.0</span>, <span class="bool-val">false</span>)];
+<a href=#1313 id=1313 data-nosnippet>1313</a>        <span class="kw">let </span>result = layout_with(<span class="string">"a\nb"</span>, clusters, <span class="number">100.0</span>, WhiteSpace::Pre);
+<a href=#1314 id=1314 data-nosnippet>1314</a>        <span class="macro">assert_eq!</span>(result.spans.len(), <span class="number">2</span>, <span class="string">"one newline must yield 2 lines"</span>);
+<a href=#1315 id=1315 data-nosnippet>1315</a>        <span class="macro">assert_eq!</span>(result.line_texts.len(), <span class="number">2</span>);
+<a href=#1316 id=1316 data-nosnippet>1316</a>    }
+<a href=#1317 id=1317 data-nosnippet>1317</a>
+<a href=#1318 id=1318 data-nosnippet>1318</a>    <span class="attr">#[test]
+<a href=#1319 id=1319 data-nosnippet>1319</a>    </span><span class="kw">fn </span>pre_mode_preserves_blank_line_from_double_newline() {
+<a href=#1320 id=1320 data-nosnippet>1320</a>        <span class="comment">// "a\n\nb" has two newlines -&gt; 3 lines (one blank).
+<a href=#1321 id=1321 data-nosnippet>1321</a>        </span><span class="kw">let </span>clusters = <span class="macro">vec!</span>[cluster(<span class="number">0</span>, <span class="number">10.0</span>, <span class="bool-val">false</span>), cluster(<span class="number">3</span>, <span class="number">10.0</span>, <span class="bool-val">false</span>)];
+<a href=#1322 id=1322 data-nosnippet>1322</a>        <span class="kw">let </span>result = layout_with(<span class="string">"a\n\nb"</span>, clusters, <span class="number">100.0</span>, WhiteSpace::Pre);
+<a href=#1323 id=1323 data-nosnippet>1323</a>        <span class="macro">assert_eq!</span>(result.spans.len(), <span class="number">3</span>, <span class="string">"two newlines must yield 3 lines"</span>);
+<a href=#1324 id=1324 data-nosnippet>1324</a>    }
+<a href=#1325 id=1325 data-nosnippet>1325</a>
+<a href=#1326 id=1326 data-nosnippet>1326</a>    <span class="attr">#[test]
+<a href=#1327 id=1327 data-nosnippet>1327</a>    </span><span class="kw">fn </span>pre_mode_newline_only_text_yields_n_plus_one_lines() {
+<a href=#1328 id=1328 data-nosnippet>1328</a>        <span class="comment">// A text node consisting only of newlines: N newlines -&gt; N+1 lines.
+<a href=#1329 id=1329 data-nosnippet>1329</a>        </span><span class="kw">let </span>result = layout_with(<span class="string">"\n\n\n"</span>, Vec::new(), <span class="number">100.0</span>, WhiteSpace::Pre);
+<a href=#1330 id=1330 data-nosnippet>1330</a>        <span class="macro">assert_eq!</span>(result.spans.len(), <span class="number">4</span>, <span class="string">"3 newlines must yield 4 lines"</span>);
+<a href=#1331 id=1331 data-nosnippet>1331</a>    }
+<a href=#1332 id=1332 data-nosnippet>1332</a>
+<a href=#1333 id=1333 data-nosnippet>1333</a>    <span class="attr">#[test]
+<a href=#1334 id=1334 data-nosnippet>1334</a>    </span><span class="kw">fn </span>pre_mode_no_newline_yields_one_line() {
+<a href=#1335 id=1335 data-nosnippet>1335</a>        <span class="kw">let </span>clusters = <span class="macro">vec!</span>[cluster(<span class="number">0</span>, <span class="number">10.0</span>, <span class="bool-val">false</span>), cluster(<span class="number">1</span>, <span class="number">10.0</span>, <span class="bool-val">false</span>)];
+<a href=#1336 id=1336 data-nosnippet>1336</a>        <span class="kw">let </span>result = layout_with(<span class="string">"ab"</span>, clusters, <span class="number">100.0</span>, WhiteSpace::Pre);
+<a href=#1337 id=1337 data-nosnippet>1337</a>        <span class="macro">assert_eq!</span>(result.spans.len(), <span class="number">1</span>, <span class="string">"no newline must yield 1 line"</span>);
+<a href=#1338 id=1338 data-nosnippet>1338</a>    }
+<a href=#1339 id=1339 data-nosnippet>1339</a>
+<a href=#1340 id=1340 data-nosnippet>1340</a>    <span class="attr">#[test]
+<a href=#1341 id=1341 data-nosnippet>1341</a>    </span><span class="kw">fn </span>continuation_lines_start_at_the_containing_block_without_floats() {
+<a href=#1342 id=1342 data-nosnippet>1342</a>        <span class="kw">let </span>clusters = word_clusters(<span class="number">4</span>, <span class="number">90.0</span>, <span class="number">10.0</span>);
+<a href=#1343 id=1343 data-nosnippet>1343</a>        <span class="comment">// Narrow first line but no floats: later lines use the full width and
+<a href=#1344 id=1344 data-nosnippet>1344</a>        // start at the containing block's left edge.
+<a href=#1345 id=1345 data-nosnippet>1345</a>        </span><span class="kw">let </span>result =
+<a href=#1346 id=1346 data-nosnippet>1346</a>            TextFlowLayouter::new(<span class="string">"aaaa bbbb cccc dddd"</span>.to_string(), float_flow(), clusters)
+<a href=#1347 id=1347 data-nosnippet>1347</a>                .compute_layout(<span class="number">120.0</span>, <span class="number">400.0</span>, (<span class="number">100.0</span>, <span class="number">0.0</span>));
+<a href=#1348 id=1348 data-nosnippet>1348</a>        <span class="macro">assert_eq!</span>(result.spans[<span class="number">0</span>].line_pos.<span class="number">0</span>, <span class="number">100.0</span>);
+<a href=#1349 id=1349 data-nosnippet>1349</a>        <span class="macro">assert_eq!</span>(result.spans[<span class="number">1</span>].line_pos.<span class="number">0</span>, <span class="number">0.0</span>);
+<a href=#1350 id=1350 data-nosnippet>1350</a>        <span class="macro">assert!</span>(result.spans[<span class="number">1</span>].width() &gt; <span class="number">120.0</span>);
+<a href=#1351 id=1351 data-nosnippet>1351</a>    }
+<a href=#1352 id=1352 data-nosnippet>1352</a>}
 </code></pre></div></section></main></body></html>
