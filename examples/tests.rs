@@ -2660,6 +2660,10 @@ struct AuditTree {
     range: HashMap<usize, (usize, usize)>,
     label: HashMap<usize, String>,
     parent: HashMap<usize, usize>,
+    /// Nearest ancestor (including self) that carries a DOM id; used to
+    /// normalise painted sub-nodes (text spans, anonymous boxes) onto the
+    /// DOM element they belong to.
+    element_root: HashMap<usize, usize>,
 }
 
 impl AuditTree {
@@ -2670,18 +2674,30 @@ impl AuditTree {
     fn build(info: &InfoNode, labels: &[String]) -> Self {
         let mut tree = Self::default();
         let mut next = 0;
-        tree.collect(info, labels, &mut next);
+        tree.collect(info, labels, &mut next, None);
         tree
     }
 
-    fn collect(&mut self, info: &InfoNode, labels: &[String], next: &mut usize) {
+    fn collect(
+        &mut self,
+        info: &InfoNode,
+        labels: &[String],
+        next: &mut usize,
+        parent_element_root: Option<usize>,
+    ) {
         let key = Self::key(info);
         let start = *next;
         *next += 1;
         self.label.insert(key, dom_node_label(info, labels));
+        let this_root = if info.dom_id.is_some() {
+            key
+        } else {
+            parent_element_root.unwrap_or(key)
+        };
+        self.element_root.insert(key, this_root);
         for child in &info.children {
             self.parent.insert(Self::key(child), key);
-            self.collect(child, labels, next);
+            self.collect(child, labels, next, Some(this_root));
         }
         self.range.insert(key, (start, *next));
     }
@@ -2691,6 +2707,12 @@ impl AuditTree {
             .get(&key)
             .cloned()
             .unwrap_or_else(|| format!("[unknown {key:#x}]"))
+    }
+
+    /// Normalise a painted/hit node onto the DOM element it belongs to, so
+    /// text spans and anonymous boxes compare against their owning element.
+    fn normalize(&self, key: usize) -> usize {
+        self.element_root.get(&key).copied().unwrap_or(key)
     }
 
     /// Ancestors of `key`, nearest first.
@@ -2722,6 +2744,9 @@ enum AuditClass {
     /// Painted node and hit node are in one another's subtree (a wrapper, or text
     /// inside its element); nothing to fix.
     Related,
+    /// Same DOM element painted and hit, but a different sub-node (text span,
+    /// anonymous box, …) was the frontmost paint target. Not a real mismatch.
+    SameElement,
     /// Hit testing reaches a node that paint clips away: "invisible but clickable".
     Clip,
     /// Hit testing returns a node whose own box does not contain the point:
@@ -2738,9 +2763,10 @@ enum AuditClass {
 }
 
 impl AuditClass {
-    const ALL: [AuditClass; 8] = [
+    const ALL: [AuditClass; 9] = [
         AuditClass::Match,
         AuditClass::Related,
+        AuditClass::SameElement,
         AuditClass::Clip,
         AuditClass::Coord,
         AuditClass::Stacking,
@@ -2754,6 +2780,7 @@ impl AuditClass {
             AuditClass::Blank => "blank",
             AuditClass::Match => "match",
             AuditClass::Related => "related",
+            AuditClass::SameElement => "same-element",
             AuditClass::Clip => "clip",
             AuditClass::Coord => "coord",
             AuditClass::Stacking => "stacking",
@@ -2959,9 +2986,16 @@ fn run_hit_test_audit(
             }
             (Some(_), None) => AuditClass::PaintedWithoutHit,
             (Some(painted), Some(hit_key)) => {
-                if painted == hit_key {
-                    AuditClass::Match
-                } else if tree.covers(painted, hit_key) || tree.covers(hit_key, painted) {
+                let painted_norm = tree.normalize(painted);
+                let hit_norm = tree.normalize(hit_key);
+                if painted_norm == hit_norm {
+                    if painted == hit_key {
+                        AuditClass::Match
+                    } else {
+                        AuditClass::SameElement
+                    }
+                } else if tree.covers(painted_norm, hit_norm) || tree.covers(hit_norm, painted_norm)
+                {
                     AuditClass::Related
                 } else if painted_loose == Some(hit_key) {
                     // The hit-test target is the frontmost ink owner, but paint
@@ -3008,7 +3042,7 @@ fn run_hit_test_audit(
             }
             let bucket = blocker_examples.entry(kind).or_default();
             if bucket.len() < max_examples {
-                let label = blocker.map_or_else(|| "-".to_string(), |key| tree.label_of(key));
+                let _label = blocker.map_or_else(|| "-".to_string(), |key| tree.label_of(key));
                 let rect = blocker.and_then(|key| border_boxes.get(&key)).map(|rect| {
                     format!(
                         "{:.0}x{:.0}@({:.0},{:.0})",
@@ -3048,6 +3082,7 @@ fn run_hit_test_audit(
         let meaning = match class {
             AuditClass::Match => "same node painted and hit",
             AuditClass::Related => "hit node is an ancestor/descendant of the painted node",
+            AuditClass::SameElement => "same DOM element painted and hit, different sub-node",
             AuditClass::Clip => "hit-test target is clipped away in paint",
             AuditClass::Coord => "hit node's own box misses the point",
             AuditClass::Stacking => "unrelated boxes, order disagrees",
@@ -3113,7 +3148,12 @@ fn run_hit_test_audit(
 
     for class in AuditClass::ALL {
         let bucket = examples.get(class.name()).cloned().unwrap_or_default();
-        if bucket.is_empty() || matches!(class, AuditClass::Match | AuditClass::Blank) {
+        if bucket.is_empty()
+            || matches!(
+                class,
+                AuditClass::Match | AuditClass::SameElement | AuditClass::Blank
+            )
+        {
             continue;
         }
         println!("\n{}:", class.name());
@@ -3124,8 +3164,9 @@ fn run_hit_test_audit(
 
     // Machine-readable summary for before/after comparisons.
     println!(
-        "\nAUDIT_JSON {{\"points\":{total},\"match\":{},\"related\":{},\"clip\":{},\"coord\":{},\"stacking\":{},\"hit_without_ink\":{},\"painted_without_hit\":{},\"pwh_ancestor_box\":{},\"pwh_root_box\":{},\"visible_not_clickable\":{visible_not_clickable},\"clickable_not_visible\":{clickable_not_visible}}}",
+        "\nAUDIT_JSON {{\"points\":{total},\"match\":{},\"same_element\":{},\"related\":{},\"clip\":{},\"coord\":{},\"stacking\":{},\"hit_without_ink\":{},\"painted_without_hit\":{},\"pwh_ancestor_box\":{},\"pwh_root_box\":{},\"visible_not_clickable\":{visible_not_clickable},\"clickable_not_visible\":{clickable_not_visible}}}",
         counts.get("match").copied().unwrap_or(0),
+        counts.get("same-element").copied().unwrap_or(0),
         counts.get("related").copied().unwrap_or(0),
         counts.get("clip").copied().unwrap_or(0),
         counts.get("coord").copied().unwrap_or(0),
