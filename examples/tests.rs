@@ -1004,6 +1004,25 @@ fn build_layout_info_inner(
         js_runtime.run_script(&script, Some("inline script"));
     }
     js_runtime.dispatch_dom_content_loaded();
+    // Pump the JS event loop so async-bootstrapped SPAs (setTimeout /
+    // Promise / requestAnimationFrame based) mutate the DOM before layout.
+    // Mirrors what the live webview does over multiple frames, but in a
+    // bounded one-shot pass for the dump path.
+    for _ in 0..50 {
+        let ran_timers = js_runtime.run_due_timers();
+        js_runtime.drain_microtasks();
+        if !ran_timers {
+            break;
+        }
+    }
+    js_runtime.dispatch_window_load();
+    for _ in 0..50 {
+        let ran_timers = js_runtime.run_due_timers();
+        js_runtime.drain_microtasks();
+        if !ran_timers {
+            break;
+        }
+    }
     // Script-initiated top-level navigations (anti-bot challenge pages):
     // re-fetch the target URL and build the layout for the real page.
     if let Some(navigation) = js_runtime.take_navigation_requests().first().cloned()
