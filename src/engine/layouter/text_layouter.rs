@@ -1307,6 +1307,37 @@ mod tests {
     }
 
     #[test]
+    fn pre_mode_preserves_single_newline_as_one_break() {
+        // "a\nb" has one newline -> 2 lines.
+        let clusters = vec![cluster(0, 10.0, false), cluster(2, 10.0, false)];
+        let result = layout_with("a\nb", clusters, 100.0, WhiteSpace::Pre);
+        assert_eq!(result.spans.len(), 2, "one newline must yield 2 lines");
+        assert_eq!(result.line_texts.len(), 2);
+    }
+
+    #[test]
+    fn pre_mode_preserves_blank_line_from_double_newline() {
+        // "a\n\nb" has two newlines -> 3 lines (one blank).
+        let clusters = vec![cluster(0, 10.0, false), cluster(3, 10.0, false)];
+        let result = layout_with("a\n\nb", clusters, 100.0, WhiteSpace::Pre);
+        assert_eq!(result.spans.len(), 3, "two newlines must yield 3 lines");
+    }
+
+    #[test]
+    fn pre_mode_newline_only_text_yields_n_plus_one_lines() {
+        // A text node consisting only of newlines: N newlines -> N+1 lines.
+        let result = layout_with("\n\n\n", Vec::new(), 100.0, WhiteSpace::Pre);
+        assert_eq!(result.spans.len(), 4, "3 newlines must yield 4 lines");
+    }
+
+    #[test]
+    fn pre_mode_no_newline_yields_one_line() {
+        let clusters = vec![cluster(0, 10.0, false), cluster(1, 10.0, false)];
+        let result = layout_with("ab", clusters, 100.0, WhiteSpace::Pre);
+        assert_eq!(result.spans.len(), 1, "no newline must yield 1 line");
+    }
+
+    #[test]
     fn continuation_lines_start_at_the_containing_block_without_floats() {
         let clusters = word_clusters(4, 90.0, 10.0);
         // Narrow first line but no floats: later lines use the full width and
