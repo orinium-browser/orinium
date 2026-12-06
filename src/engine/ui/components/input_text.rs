@@ -110,6 +110,14 @@ impl InputTextComponent {
         input
     }
 
+    /// Sets the Enter-key callback on an already-constructed input.
+    ///
+    /// Used by the component registry when an input sits inside a `<form>`:
+    /// pressing Enter submits the form instead of editing the value.
+    pub fn set_on_enter(&mut self, on_enter: Arc<OnValueChange>) {
+        self.on_enter = Some(on_enter);
+    }
+
     /// Replaces the current value and moves the caret to the end.
     ///
     /// Used to sync the URL bar with the active tab after navigation.

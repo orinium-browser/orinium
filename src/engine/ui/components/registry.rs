@@ -32,6 +32,7 @@ use crate::engine::ui::select::{OnSelectChange, SelectComponent, SelectOption};
 pub enum DomWrite {
     Value(String),
     Checked(bool),
+    Submit,
 }
 
 pub type DomWriteBack = mpsc::Sender<(u32, DomWrite)>;
@@ -300,11 +301,34 @@ impl CustomNodeFactory for InputTextFactory {
             }) as Arc<OnValueChange>
         });
 
-        Some(Arc::new(if let Some(cb) = on_value_change {
+        // Find the nearest <form> ancestor so Enter submits the form.
+        let form_node_id = std::iter::successors(Some(ctx.dom_id), |&current| {
+            ctx.dom_snapshot.parent(current)
+        })
+        .find(|&id| {
+            ctx.dom_snapshot
+                .node(id)
+                .kind
+                .tag_name()
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("form"))
+        });
+
+        let mut input = if let Some(cb) = on_value_change {
             InputTextComponent::with_on_change(value, placeholder, Arc::clone(&ctx.measurer), cb)
         } else {
             InputTextComponent::new(value, placeholder, Arc::clone(&ctx.measurer))
-        }))
+        };
+
+        if let Some(form_node_id) = form_node_id
+            && let Some((sender, _)) = ctx.write_back.as_ref()
+        {
+            let sender = sender.clone();
+            input.set_on_enter(Arc::new(move |_value: &str| {
+                let _ = sender.send((form_node_id, DomWrite::Submit));
+            }));
+        }
+
+        Some(Arc::new(input))
     }
 }
 
