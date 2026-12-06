@@ -109,7 +109,7 @@ pub(crate) fn element_attach_shadow(vm: &mut VM, args: Vec<JSValue>) -> JSResult
     let shadow_dom_id = with_host_mut(vm, |host| {
         host.next_id += 1;
         let id = host.next_id;
-        host.refs.insert(id, Rc::downgrade(&shadow_node));
+        host.register_ref(id, &shadow_node);
         host.shadow_roots.insert(host_dom_id, id);
         host.detached_nodes.insert(id, Rc::clone(&shadow_node));
         id

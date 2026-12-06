@@ -4,10 +4,26 @@
 //! (`connectedCallback`, `disconnectedCallback`, `attributeChangedCallback`) are
 //! dispatched when elements are added/removed from the DOM or have observed
 //! attributes changed.
+//!
+//! `connectedCallback` fires only when an element transitions into a connected
+//! state (an ancestor chain reaches a `Document`).  A detached upgrade (e.g.
+//! from `createElement`, `createElementNS` (HTML namespace), or `define()` on a
+//! detached node) does not fire `connectedCallback`; it fires later when the
+//! element is inserted into a connected tree via `appendChild` /
+//! `insertBefore`.  Insertion and removal notify the whole inserted/removed
+//! subtree, and elements that are inserted without a class (`innerHTML`,
+//! `cloneNode`) are upgraded on insertion, so a container holding components
+//! behaves like it does in a browser.
+//!
+//! Upgrading an element that already carries observed attributes reports each of
+//! them through `attributeChangedCallback` (with a null old value) before
+//! `connectedCallback`, as the Custom Elements spec requires.
 
-use crate::engine::js::CustomElementDefinition;
-use crate::engine::js::common::{is_callable, with_host, with_host_mut};
+use crate::engine::html::HtmlNodeType;
+use crate::engine::js::common::{dom_node, is_callable, with_host, with_host_mut};
 use crate::engine::js::web_apis::dom::dom_exception::throw_dom_exception;
+use crate::engine::js::{CustomElementDefinition, JsHost};
+use crate::engine::tree::NodeRef;
 use pixi_byte::value::jsobject::JSObject;
 use pixi_byte::vm::VM;
 use pixi_byte::{JSError, JSResult, JSValue};
@@ -22,6 +38,16 @@ use std::rc::Rc;
 thread_local! {
     static CE_READ_CB: RefCell<Option<JSValue>> = const { RefCell::new(None) };
 }
+
+/// Wrapper property recording that the custom element constructor has run.
+const CE_CONSTRUCTED_FLAG: &str = "__orinium_ce_constructed";
+/// Wrapper property recording that `connectedCallback` was delivered and has not
+/// been undone by a removal since.
+///
+/// Without it, re-entrant insertion (a constructor or `connectedCallback` adding
+/// children to a connected node) would deliver `connectedCallback` twice for the
+/// children of the node being visited.
+const CE_CONNECTED_FLAG: &str = "__orinium_ce_connected";
 
 pub(crate) fn install_custom_elements(engine: &mut pixi_byte::JSEngine) {
     // Define the JS helper in the global scope.  Must run after
@@ -275,14 +301,13 @@ fn custom_elements_get(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if name.is_empty() {
         return Ok(JSValue::undefined());
     }
-    with_host(vm, |host| {
+    Ok(with_host(vm, |host| {
         host.custom_elements
             .get(&name)
             .map(|def| def.constructor.clone())
     })
     .flatten()
-    .ok_or_else(|| JSError::TypeError("customElements.get: definition not found".to_string()))
-    .or(Ok(JSValue::undefined()))
+    .unwrap_or(JSValue::undefined()))
 }
 
 // ---------------------------------------------------------------------------
@@ -291,77 +316,33 @@ fn custom_elements_get(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
 
 fn custom_elements_upgrade(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let root_value = args.get(1).cloned().unwrap_or(JSValue::undefined());
-
-    let matching_nodes: Vec<(
-        crate::engine::tree::NodeRef<crate::engine::html::HtmlNodeType>,
-        CustomElementDefinition,
-    )> = with_host(vm, |host| {
-        let root_dom_id = crate::engine::js::common::node_dom_id(&root_value);
-        let mut candidates = host.dom.find_all(|n| {
-            n.tag_name()
-                .is_some_and(|t| host.custom_elements.contains_key(&t.to_ascii_lowercase()))
-        });
-        for node in host.detached_nodes.values() {
-            if node
-                .borrow()
-                .value
-                .tag_name()
-                .is_some_and(|t| host.custom_elements.contains_key(&t.to_ascii_lowercase()))
-                && !candidates.iter().any(|existing| Rc::ptr_eq(existing, node))
-            {
-                candidates.push(Rc::clone(node));
-            }
-        }
-        for weak in host.refs.values() {
-            if let Some(node) = weak.upgrade()
-                && node
-                    .borrow()
-                    .value
-                    .tag_name()
-                    .is_some_and(|t| host.custom_elements.contains_key(&t.to_ascii_lowercase()))
-                && !candidates
-                    .iter()
-                    .any(|existing| Rc::ptr_eq(existing, &node))
-            {
-                candidates.push(node);
-            }
-        }
-
-        candidates
-            .into_iter()
-            .filter_map(|node| {
-                let tag = node.borrow().value.tag_name()?.to_ascii_lowercase();
-                let def = host.custom_elements.get(&tag)?.clone();
-                if let Some(root_id) = root_dom_id {
-                    let node_id = host.dom_id_for_node(&node)?;
-                    if node_id == root_id {
-                        return Some((node, def));
-                    }
-                    let mut current = Some(Rc::clone(&node));
-                    let mut found = false;
-                    while let Some(n) = current {
-                        if let Some(n_id) = host.dom_id_for_node(&n)
-                            && n_id == root_id
-                        {
-                            found = true;
-                            break;
-                        }
-                        current = n.borrow().parent();
-                    }
-                    if found { Some((node, def)) } else { None }
-                } else {
-                    Some((node, def))
-                }
-            })
-            .collect()
-    })
-    .unwrap_or_default();
-
-    for (node, def) in matching_nodes {
-        upgrade_custom_element(vm, &node, &def);
-    }
-
+    let Some(root) = dom_node(vm, &root_value) else {
+        return Err(JSError::TypeError(
+            "customElements.upgrade requires a Node".to_string(),
+        ));
+    };
+    upgrade_subtree(vm, &root);
     Ok(JSValue::undefined())
+}
+
+/// Upgrades the undefined custom elements in `root`'s subtree, in tree order.
+///
+/// The root's subtree is exactly the set `upgrade(root)` covers, so walking it
+/// is both the spec shape and much cheaper than collecting candidates from the
+/// whole document (and every detached node) and then testing each one's
+/// ancestors.
+fn upgrade_subtree(vm: &mut VM, root: &NodeRef<HtmlNodeType>) {
+    if !has_definitions(vm) {
+        return;
+    }
+    walk_subtree(vm, root, |vm, node| {
+        let Some(definition) = custom_element_definition(vm, node) else {
+            return;
+        };
+        if !is_custom_element_constructed(vm, node) {
+            upgrade_custom_element(vm, node, &definition);
+        }
+    });
 }
 
 /// Upgrades an element instance to a custom element per the Custom Elements spec.
@@ -377,7 +358,7 @@ pub(crate) fn upgrade_custom_element(
         return;
     };
 
-    if let Some(class_proto) = custom_element_class_prototype(definition)
+    if let Some(class_proto) = custom_element_class_prototype(vm, definition)
         && let Some(element) = with_host(vm, |host| host.objects.get(&dom_id).cloned()).flatten()
     {
         element
@@ -388,25 +369,76 @@ pub(crate) fn upgrade_custom_element(
     let should_construct = element_val
         .as_object()
         .map(|obj| {
-            if obj.borrow().get("__orinium_ce_constructed").to_boolean() {
+            if obj.borrow().get(CE_CONSTRUCTED_FLAG).to_boolean() {
                 false
             } else {
-                obj.borrow_mut().set(
-                    "__orinium_ce_constructed".to_string(),
-                    JSValue::from_bool(true),
-                );
+                obj.borrow_mut()
+                    .set(CE_CONSTRUCTED_FLAG.to_string(), JSValue::from_bool(true));
                 true
             }
         })
         .unwrap_or(false);
 
-    if should_construct
-        && let Err(err) = vm.call(definition.constructor.clone(), element_val, vec![])
-    {
-        log::info!("JS error in custom element constructor: {}", err);
+    if should_construct {
+        if let Err(err) = vm.call(definition.constructor.clone(), element_val, vec![]) {
+            log::info!("JS error in custom element constructor: {}", err);
+        }
+
+        // Per the Custom Elements spec, upgrading reports every observed
+        // attribute the element already carries (with a null old value) before
+        // `connectedCallback`.  Components that mirror attributes onto
+        // properties (Polymer, Lit) rely on this to build their first frame from
+        // the markup's values instead of their defaults, and the callback runs
+        // synchronously here so `connectedCallback` already sees them.
+        let initial_attributes: Vec<(String, String)> = {
+            let borrowed = node.borrow();
+            definition
+                .observed_attributes
+                .iter()
+                .filter_map(|name| {
+                    borrowed
+                        .value
+                        .get_attr(name)
+                        .map(|value| (name.clone(), value.to_string()))
+                })
+                .collect()
+        };
+        for (name, value) in initial_attributes {
+            dispatch_attribute_changed(vm, dom_id, &name, None, Some(&value), true);
+        }
     }
 
-    fire_lifecycle_callback(vm, dom_id, |d| d.connected_callback.clone());
+    // `connectedCallback` fires only when the element is connected to a
+    // document.  A detached upgrade (e.g. from `createElement` or `define()`
+    // on a detached node) must not fire `connectedCallback`; it fires later
+    // when the element is inserted into a connected tree via `appendChild` /
+    // `insertBefore`.
+    if is_node_connected(node) {
+        fire_connected_once(vm, dom_id);
+    }
+}
+
+/// Reads a boolean wrapper flag for the element with `dom_id`.
+fn custom_element_flag(vm: &VM, dom_id: u64, flag: &str) -> bool {
+    with_host(vm, |host| {
+        host.objects
+            .get(&dom_id)
+            .map(|object| object.borrow().get(flag).to_boolean())
+            .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
+/// Sets a boolean wrapper flag; a missing wrapper is not an error (the element
+/// has never been handed to script).
+fn set_custom_element_flag(vm: &mut VM, dom_id: u64, flag: &str, value: bool) {
+    let _ = with_host_mut(vm, |host| {
+        if let Some(object) = host.objects.get(&dom_id) {
+            object
+                .borrow_mut()
+                .set(flag.to_string(), JSValue::from_bool(value));
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -585,19 +617,150 @@ fn extract_string_array(value: &JSValue) -> Vec<String> {
         .collect()
 }
 
+/// Walks up the ancestor chain from `node` and returns `true` if a `Document`
+/// node is reached, meaning the node is connected to a document.
+pub(crate) fn is_node_connected(node: &NodeRef<HtmlNodeType>) -> bool {
+    let mut current = Some(Rc::clone(node));
+    while let Some(n) = current {
+        if matches!(n.borrow().value, HtmlNodeType::Document) {
+            return true;
+        }
+        current = n.borrow().parent();
+    }
+    false
+}
+
+/// Whether any custom element definition is registered at all.
+///
+/// Insertion and removal run on every DOM mutation, so pages that never define a
+/// custom element must not pay for a subtree walk.
+fn has_definitions(vm: &VM) -> bool {
+    with_host(vm, |host| !host.custom_elements.is_empty()).unwrap_or(false)
+}
+
+/// Looks a tag up in the registry, without allocating for a lowercase name.
+///
+/// These walks run over every node of an inserted/removed subtree, and the
+/// parser and `createElement` already lowercase HTML tags, so lowering a name
+/// is the exception rather than the rule.
+fn definition_for_tag<'a>(host: &'a JsHost, tag: &str) -> Option<&'a CustomElementDefinition> {
+    if tag.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        host.custom_elements.get(&tag.to_ascii_lowercase())
+    } else {
+        host.custom_elements.get(tag)
+    }
+}
+
+/// The definition registered for the node's tag, if any.
+fn custom_element_definition(
+    vm: &VM,
+    node: &NodeRef<HtmlNodeType>,
+) -> Option<CustomElementDefinition> {
+    with_host(vm, |host| {
+        let borrowed = node.borrow();
+        definition_for_tag(host, borrowed.value.tag_name()?).cloned()
+    })
+    .flatten()
+}
+
+/// Whether the node is an element whose tag has a registered definition.
+fn is_defined_custom_element(vm: &VM, node: &NodeRef<HtmlNodeType>) -> bool {
+    with_host(vm, |host| {
+        let borrowed = node.borrow();
+        borrowed
+            .value
+            .tag_name()
+            .is_some_and(|tag| definition_for_tag(host, tag).is_some())
+    })
+    .unwrap_or(false)
+}
+
+/// The DOM id of the node's JS wrapper, if it has one.
+fn wrapper_dom_id(vm: &VM, node: &NodeRef<HtmlNodeType>) -> Option<u64> {
+    with_host(vm, |host| host.dom_id_for_node(node)).flatten()
+}
+
+/// Whether the custom element constructor already ran for this node.
+fn is_custom_element_constructed(vm: &VM, node: &NodeRef<HtmlNodeType>) -> bool {
+    wrapper_dom_id(vm, node)
+        .is_some_and(|dom_id| custom_element_flag(vm, dom_id, CE_CONSTRUCTED_FLAG))
+}
+
+/// Delivers `connectedCallback` for one connection, at most once.
+fn fire_connected_once(vm: &mut VM, dom_id: u64) {
+    if custom_element_flag(vm, dom_id, CE_CONNECTED_FLAG) {
+        return;
+    }
+    set_custom_element_flag(vm, dom_id, CE_CONNECTED_FLAG, true);
+    fire_lifecycle_callback(vm, dom_id, |d| d.connected_callback.clone());
+}
+
+/// Visits `root` and its descendants in tree order.
+fn walk_subtree(
+    vm: &mut VM,
+    root: &NodeRef<HtmlNodeType>,
+    mut visit: impl FnMut(&mut VM, &NodeRef<HtmlNodeType>),
+) {
+    let mut stack = vec![Rc::clone(root)];
+    while let Some(node) = stack.pop() {
+        visit(vm, &node);
+        // Read the children after `visit`: a constructor may add its own.
+        let children: Vec<_> = node.borrow().children().to_vec();
+        stack.extend(children.into_iter().rev());
+    }
+}
+
+/// Runs the insertion steps for a subtree: every element whose name is defined
+/// is upgraded if needed and then told it became connected, in tree order.
+///
+/// Only the inserted node itself used to be notified, so inserting a container
+/// that held components (a cloned template, `innerHTML` markup, a wrapper div)
+/// left every nested component un-upgraded and unrendered.
+pub(crate) fn notify_subtree_connected(vm: &mut VM, root: &NodeRef<HtmlNodeType>) {
+    if !is_node_connected(root) || !has_definitions(vm) {
+        return;
+    }
+    walk_subtree(vm, root, |vm, node| {
+        let Some(definition) = custom_element_definition(vm, node) else {
+            return;
+        };
+        match wrapper_dom_id(vm, node) {
+            // Constructed already: only the connection reaction is missing.
+            Some(dom_id) if custom_element_flag(vm, dom_id, CE_CONSTRUCTED_FLAG) => {
+                fire_connected_once(vm, dom_id)
+            }
+            _ => upgrade_custom_element(vm, node, &definition),
+        }
+    });
+}
+
+/// Runs the removal steps for a detached subtree: every custom element that is
+/// currently connected is told it became disconnected, in tree order.
+///
+/// A component's nested elements belong to it, so removing the host removes
+/// them too; notifying only the host left nested components' listeners and
+/// timers alive after their host was gone.
+pub(crate) fn notify_subtree_disconnected(vm: &mut VM, root: &NodeRef<HtmlNodeType>) {
+    if !has_definitions(vm) {
+        return;
+    }
+    walk_subtree(vm, root, |vm, node| {
+        if !is_defined_custom_element(vm, node) {
+            return;
+        }
+        let Some(dom_id) = wrapper_dom_id(vm, node) else {
+            return;
+        };
+        if custom_element_flag(vm, dom_id, CE_CONNECTED_FLAG) {
+            set_custom_element_flag(vm, dom_id, CE_CONNECTED_FLAG, false);
+            fire_disconnected_callback(vm, dom_id);
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle callback dispatch (called from element.rs)
 // ---------------------------------------------------------------------------
-
-/// Returns the class `prototype` object of a custom element constructor so the
-/// element instance can inherit its methods.
-pub(crate) fn custom_element_class_prototype(
-    definition: &CustomElementDefinition,
-) -> Option<Rc<RefCell<JSObject>>> {
-    let constructor = &definition.constructor;
-    let prototype = constructor.as_object()?.borrow().get("prototype");
-    prototype.as_object()
-}
 
 /// Links an element wrapper to its custom element class prototype, returning
 /// the class prototype on success.
@@ -605,12 +768,51 @@ pub(crate) fn link_custom_element_prototype(
     _element: &Rc<RefCell<JSObject>>,
     definition: &CustomElementDefinition,
 ) -> Option<Rc<RefCell<JSObject>>> {
-    custom_element_class_prototype(definition)
+    custom_element_class_prototype_fast(definition)
 }
 
-/// Dispatches `connectedCallback` on a custom element after it is connected.
-pub(crate) fn fire_connected_callback(vm: &mut VM, dom_id: u64) {
-    fire_lifecycle_callback(vm, dom_id, |d| d.connected_callback.clone());
+/// Returns the class `prototype` object of a custom element constructor so the
+/// element instance can inherit its methods.
+///
+/// Tries the fast path (reading `.prototype` as a regular property) first,
+/// then falls back to the `__ce_read_cb` helper for class constructors whose
+/// prototype is stored in the VM's internal function-object map.
+pub(crate) fn custom_element_class_prototype(
+    vm: &mut VM,
+    definition: &CustomElementDefinition,
+) -> Option<Rc<RefCell<JSObject>>> {
+    // Fast path: JSObject constructors (e.g. HTMLElement).
+    if let Some(obj) = definition.constructor.as_object() {
+        let prototype = obj.borrow().get("prototype");
+        if let Some(proto) = prototype.as_object() {
+            return Some(Rc::clone(&proto));
+        }
+    }
+    // Slow path: class constructors (Function values).  The VM resolves
+    // `.prototype` through its internal `user_function_object` map.
+    let helper_fn = CE_READ_CB.with(|cell| cell.borrow().clone())?;
+    let result = vm.call(
+        helper_fn,
+        JSValue::undefined(),
+        vec![
+            definition.constructor.clone(),
+            JSValue::from_string("prototype".to_string()),
+        ],
+    );
+    match result {
+        Ok(value) => value.as_object(),
+        _ => None,
+    }
+}
+
+/// Fast-path-only variant used by `expose_node_inner` which only has `&VM`
+/// (no `&mut VM` available for the slow-path `vm.call`).
+fn custom_element_class_prototype_fast(
+    definition: &CustomElementDefinition,
+) -> Option<Rc<RefCell<JSObject>>> {
+    let constructor = &definition.constructor;
+    let prototype = constructor.as_object()?.borrow().get("prototype");
+    prototype.as_object()
 }
 
 /// Dispatches `disconnectedCallback` on a custom element after removal.
@@ -652,7 +854,21 @@ fn fire_lifecycle_callback(
         JSValue::from_object(Rc::clone(&element_obj)),
         vec![],
     ) {
-        log::info!("JS error in lifecycle callback: {}", err);
+        // A page can throw a plain object (Polymer and Closure both do); print
+        // the Error-shaped fields instead of the useless `[object Object]`.
+        if let pixi_byte::JSError::Thrown(value) = &err
+            && let Some(object) = value.as_object()
+        {
+            let object = object.borrow();
+            let details = ["name", "message", "stack"]
+                .iter()
+                .map(|key| format!("{key}={}", object.get(key).to_console_string()))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            log::info!("JS error in lifecycle callback for <{tag_name}>: {details}");
+        } else {
+            log::info!("JS error in lifecycle callback for <{tag_name}>: {err}");
+        }
     }
 }
 
@@ -665,6 +881,23 @@ pub(crate) fn fire_attribute_changed_callback(
     attribute_name: &str,
     old_value: Option<&str>,
     new_value: Option<&str>,
+) {
+    dispatch_attribute_changed(vm, dom_id, attribute_name, old_value, new_value, false);
+}
+
+/// Delivers `attributeChangedCallback` for an observed attribute.
+///
+/// Attribute mutations defer to the microtask queue so the callback never runs
+/// while the native that changed the attribute still holds a borrow of the
+/// element. An upgrade reports its existing attributes synchronously instead,
+/// because `connectedCallback` must already see them.
+fn dispatch_attribute_changed(
+    vm: &mut VM,
+    dom_id: u64,
+    attribute_name: &str,
+    old_value: Option<&str>,
+    new_value: Option<&str>,
+    sync: bool,
 ) {
     let tag_name = with_host(vm, |host| {
         host.refs
@@ -709,15 +942,19 @@ pub(crate) fn fire_attribute_changed_callback(
         None => JSValue::null(),
     };
 
-    vm.enqueue_job(
-        callback,
-        JSValue::from_object(Rc::clone(&element_obj)),
-        vec![
-            JSValue::from_string(attribute_name.to_string()),
-            old_js,
-            new_js,
-        ],
-    );
+    let this = JSValue::from_object(Rc::clone(&element_obj));
+    let callback_args = vec![
+        JSValue::from_string(attribute_name.to_string()),
+        old_js,
+        new_js,
+    ];
+    if sync {
+        if let Err(err) = vm.call(callback, this, callback_args) {
+            log::info!("JS error in attributeChangedCallback: {}", err);
+        }
+    } else {
+        vm.enqueue_job(callback, this, callback_args);
+    }
 }
 
 /// Reserved custom element names per the HTML spec (MathML + SVG elements that

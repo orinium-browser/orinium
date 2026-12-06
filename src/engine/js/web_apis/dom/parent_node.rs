@@ -9,7 +9,7 @@
 
 use crate::engine::html::HtmlNodeType;
 use crate::engine::js::common::{UNDEFINED, dom_node, mark_dom_dirty, with_host, with_host_mut};
-use crate::engine::js::web_apis::dom::custom_elements::fire_disconnected_callback;
+use crate::engine::js::web_apis::dom::custom_elements::notify_subtree_disconnected;
 use crate::engine::js::web_apis::dom::document::{create_text_node, expose_node};
 use crate::engine::js::web_apis::dom::element::{
     append_child, insert_before, read_only_accessor_property,
@@ -72,8 +72,8 @@ pub(crate) fn parent_node_replace_children(vm: &mut VM, args: Vec<JSValue>) -> J
     for child in children {
         if TreeNode::remove_child(&parent, &child).is_some() {
             mark_dom_dirty(vm);
+            notify_subtree_disconnected(vm, &child);
             if let Some(dom_id) = with_host(vm, |host| host.dom_id_for_node(&child)).flatten() {
-                fire_disconnected_callback(vm, dom_id);
                 let _ = with_host_mut(vm, |host| {
                     host.detached_nodes.insert(dom_id, Rc::clone(&child));
                 });

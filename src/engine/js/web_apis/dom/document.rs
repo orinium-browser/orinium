@@ -6,8 +6,11 @@ use crate::engine::js::common::{
 };
 use crate::engine::js::web_apis::abort::signal_is_aborted;
 use crate::engine::js::web_apis::browser_env::window_dispatch_event;
-use crate::engine::js::web_apis::dom::custom_elements::link_custom_element_prototype;
+use crate::engine::js::web_apis::dom::custom_elements::{
+    link_custom_element_prototype, notify_subtree_connected, upgrade_custom_element,
+};
 use crate::engine::js::web_apis::dom::dom_exception::throw_dom_exception;
+use crate::engine::js::web_apis::dom::element::HTML_NAMESPACE;
 use crate::engine::js::web_apis::dom::element::{
     accessor_property, configurable_accessor_property, define_node_constants, make_comment_node,
     make_doctype_node, make_document_fragment, make_element, make_node_interface,
@@ -46,7 +49,7 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
             None => {
                 host.next_id += 1;
                 let dom_id = host.next_id;
-                host.refs.insert(dom_id, Rc::downgrade(&root));
+                host.register_ref(dom_id, &root);
                 dom_id
             }
         };
@@ -353,6 +356,16 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
 
     // Node constants
     let (node_prototype, node_constructor) = make_node_interface();
+    // Every DOM wrapper chains to `Node.prototype`, so linking the node
+    // interface to `Object.prototype` gives elements, documents and fragments
+    // the ordinary object surface (`__proto__`, `hasOwnProperty`, `toString`)
+    // that real pages expect. Polyfills such as webcomponents-sd assign
+    // `fragment.__proto__ = ShadowRoot.prototype`; without the `__proto__`
+    // accessor that write was a plain data property and the prototype never
+    // changed.
+    node_prototype
+        .borrow_mut()
+        .set_prototype(Some(Rc::clone(&engine.vm().object_prototype)));
     {
         let mut node_obj = node_constructor.borrow_mut();
         node_obj.define_property(
@@ -531,6 +544,22 @@ fn define_document_interface(document: &mut JSObject) {
     document.define_property(
         "origin".to_string(),
         read_only_accessor_property(get_document_origin),
+    );
+    document.define_property(
+        "URL".to_string(),
+        read_only_accessor_property(get_document_url),
+    );
+    document.define_property(
+        "location".to_string(),
+        read_only_accessor_property(get_document_location),
+    );
+    document.define_property(
+        "documentURI".to_string(),
+        read_only_accessor_property(get_document_url),
+    );
+    document.define_property(
+        "referrer".to_string(),
+        read_only_accessor_property(get_document_referrer),
     );
     document.define_property(
         "implementation".to_string(),
@@ -718,17 +747,37 @@ fn shadow_root_construct_error(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JS
 /// `instanceof ShadowRoot` hook: matches exposed shadow-root wrappers, which
 /// are document fragments carrying a `mode`. A plain `DocumentFragment` has
 /// the same node type but no `mode`.
+///
+/// The prototype chain is honoured as well: ShadyDOM builds a fake shadow root
+/// by assigning `fragment.__proto__ = ShadowRoot.prototype`, and browsers then
+/// report `fragment instanceof ShadowRoot`. The polyfill's patched
+/// `appendChild` relies on that (`if (this != child || !(child instanceof
+/// ShadowRoot))`), so without it `shadowRoot.appendChild(dom)` with the fake
+/// root as both receiver and argument is inserted into itself and raises
+/// `HierarchyRequestError`.
 fn shadow_root_has_instance(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let matches = args
-        .get(1)
-        .and_then(JSValue::as_object)
-        .map(|object| {
-            let borrowed = object.borrow();
-            borrowed.get("nodeType").as_number() == Some(11.0)
-                && borrowed.get("mode").as_string().is_some()
-        })
-        .unwrap_or(false);
-    Ok(JSValue::from_bool(matches))
+    let Some(object) = args.get(1).and_then(JSValue::as_object) else {
+        return Ok(JSValue::from_bool(false));
+    };
+    let is_shadow_fragment = {
+        let borrowed = object.borrow();
+        borrowed.get("nodeType").as_number() == Some(11.0)
+            && borrowed.get("mode").as_string().is_some()
+    };
+    if is_shadow_fragment {
+        return Ok(JSValue::from_bool(true));
+    }
+    // Walk the prototype chain for the interface marker installed on
+    // `ShadowRoot.prototype`, so fakes that borrow that prototype match too.
+    let mut prototype = object.borrow().get_prototype();
+    while let Some(current) = prototype {
+        let borrowed = current.borrow();
+        if borrowed.get("__orinium_shadow_root_interface").to_boolean() {
+            return Ok(JSValue::from_bool(true));
+        }
+        prototype = borrowed.get_prototype();
+    }
+    Ok(JSValue::from_bool(false))
 }
 
 fn html_iframe_element_has_instance(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -1111,11 +1160,23 @@ fn create_element_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         attributes: Vec::new(),
     });
     adopt_owner_document(args.first().unwrap_or(&JSValue::undefined()), &node);
-    let value = expose_detached_node(vm, node).unwrap_or(JSValue::null());
+    let value = expose_detached_node(vm, Rc::clone(&node)).unwrap_or(JSValue::null());
     if let Some(dom_id) = node_dom_id(&value) {
         let _ = with_host_mut(vm, |host| {
-            host.namespaces.insert(dom_id, namespace);
+            host.namespaces.insert(dom_id, namespace.clone());
         });
+    }
+    // HTML-namespace autonomous custom elements are upgraded like
+    // `createElement`; other namespaces are left unchanged.
+    if namespace == HTML_NAMESPACE
+        && let Some(definition) = with_host(vm, |host| {
+            host.custom_elements
+                .get(&local_name.to_ascii_lowercase())
+                .cloned()
+        })
+        .flatten()
+    {
+        upgrade_custom_element(vm, &node, &definition);
     }
     Ok(value)
 }
@@ -1346,6 +1407,21 @@ fn get_document_ready_state(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValu
 fn get_document_origin(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
     let origin = with_host(vm, |host| host.origin.clone()).unwrap_or_else(|| "null".to_string());
     Ok(JSValue::from_string(origin))
+}
+
+fn get_document_url(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let url = with_host(vm, |host| host.document_url.clone())
+        .unwrap_or_else(|| "about:blank".to_string());
+    Ok(JSValue::from_string(url))
+}
+
+/// `document.location` is the same Location object as `window.location`.
+fn get_document_location(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(vm.global_object.borrow().get("location"))
+}
+
+fn get_document_referrer(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(JSValue::from_string(String::new()))
 }
 
 fn get_document_implementation(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -1876,7 +1952,7 @@ fn expose_node_inner(vm: &VM, node: NodeRef<HtmlNodeType>, kind: NodeKind) -> Op
         }
         host.next_id += 1;
         let dom_id = host.next_id;
-        host.refs.insert(dom_id, Rc::downgrade(&node));
+        host.register_ref(dom_id, &node);
         dom_id
     })?;
 
@@ -2217,6 +2293,7 @@ fn document_write(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let children: Vec<_> = source.borrow().children().to_vec();
     for child in children {
         TreeNode::append_child(&target, Rc::clone(&child));
+        notify_subtree_connected(vm, &child);
         mark_dom_dirty(vm);
     }
 
@@ -2639,6 +2716,7 @@ fn iframe_append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
             host.detached_nodes.remove(&dom_id);
         }
     });
+    notify_subtree_connected(vm, &child);
     mark_dom_dirty(vm);
     Ok(child_value)
 }

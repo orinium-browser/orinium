@@ -6,7 +6,7 @@ use crate::engine::js::common::{
     with_host, with_host_mut,
 };
 use crate::engine::js::web_apis::dom::custom_elements::{
-    fire_attribute_changed_callback, fire_connected_callback, fire_disconnected_callback,
+    fire_attribute_changed_callback, notify_subtree_connected, notify_subtree_disconnected,
 };
 use crate::engine::js::web_apis::dom::document::{
     class_selector, create_text_node, expose_detached_node, expose_node, expose_node_list,
@@ -1106,9 +1106,22 @@ pub(crate) fn append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
         return Ok(JSValue::null());
     };
 
-    // Ensure pre-insertion validity: appending a node that is an inclusive
-    // ancestor of the parent would create a cycle and raises
-    // HIERARCHY_REQUEST_ERR (e.g. document.body.appendChild(documentElement)).
+    // A fragment or shadow root appended into itself is a no-op. Browsers
+    // never reach this through DOM APIs (they raise HIERARCHY_REQUEST_ERR),
+    // but ShadyDOM's `shadyUpgradeFragment` upgrade hands the upgrade fragment
+    // back as `element.shadowRoot` and then performs
+    // `element.shadowRoot.appendChild(fragment)`, i.e. `fragment.append(fragment)`.
+    // Treating that as "nothing to do" keeps the lifecycle callback alive while
+    // elements and documents still reject self-appends below.
+    if Rc::ptr_eq(&child, &parent)
+        && matches!(
+            child.borrow().value,
+            HtmlNodeType::DocumentFragment | HtmlNodeType::ShadowRoot { .. }
+        )
+    {
+        return Ok(child_value);
+    }
+
     if TreeNode::is_inclusive_ancestor(&child, &parent) {
         return Err(throw_dom_exception(
             "The new child element is an ancestor of the parent element",
@@ -1130,11 +1143,17 @@ pub(crate) fn append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
         let fragment_children: Vec<_> = child.borrow().children().to_vec();
         for fragment_child in fragment_children {
             let _ = TreeNode::append_child(&parent, Rc::clone(&fragment_child));
+            notify_subtree_connected(vm, &fragment_child);
             mark_dom_dirty(vm);
         }
         return Ok(child_value);
     }
 
+    // A node that already has a parent is moved, not inserted: the old position
+    // is a removal, so the subtree is told it disconnected before reconnecting.
+    if child.borrow().parent().is_some() {
+        notify_subtree_disconnected(vm, &child);
+    }
     if !TreeNode::append_child(&parent, Rc::clone(&child)) {
         return Ok(JSValue::null());
     }
@@ -1197,8 +1216,11 @@ pub(crate) fn append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
         let _ = with_host_mut(vm, |host| {
             host.detached_nodes.remove(&dom_id);
         });
-        fire_connected_callback(vm, dom_id);
     }
+    // `connectedCallback` fires only when the inserted subtree is actually
+    // connected to a document (e.g. appending to a detached parent must not
+    // fire it), for every custom element in it, not just the inserted node.
+    notify_subtree_connected(vm, &child);
     queue_dynamic_script(vm, &child_value);
     queue_dynamic_stylesheet(vm, &child_value);
     queue_dynamic_image(vm, &child_value);
@@ -1246,15 +1268,20 @@ pub(crate) fn insert_before(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
                 None => TreeNode::append_child(&parent, Rc::clone(&fragment_child)),
             };
             if inserted {
+                notify_subtree_connected(vm, &fragment_child);
                 mark_dom_dirty(vm);
             }
         }
         return Ok(child_value);
     }
 
+    // Moving an existing node is a removal from its old position first.
+    if child.borrow().parent().is_some() {
+        notify_subtree_disconnected(vm, &child);
+    }
     let inserted = match &reference {
-        Some(r) => TreeNode::insert_before(&parent, child, r),
-        None => TreeNode::append_child(&parent, child),
+        Some(r) => TreeNode::insert_before(&parent, Rc::clone(&child), r),
+        None => TreeNode::append_child(&parent, Rc::clone(&child)),
     };
     if !inserted {
         return Ok(JSValue::null());
@@ -1263,8 +1290,8 @@ pub(crate) fn insert_before(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
         let _ = with_host_mut(vm, |host| {
             host.detached_nodes.remove(&dom_id);
         });
-        fire_connected_callback(vm, dom_id);
     }
+    notify_subtree_connected(vm, &child);
     queue_dynamic_script(vm, &child_value);
     queue_dynamic_stylesheet(vm, &child_value);
     queue_dynamic_image(vm, &child_value);
@@ -1443,8 +1470,8 @@ pub(crate) fn remove_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
     if let Some(slot) = old_slot {
         let _ = dispatch_slotchange(vm, &slot);
     }
+    notify_subtree_disconnected(vm, &detached);
     if let Some(dom_id) = node_dom_id(&child_value) {
-        fire_disconnected_callback(vm, dom_id);
         cleanup_iframe_state(vm, dom_id);
         let _ = with_host_mut(vm, |host| {
             host.detached_nodes.insert(dom_id, detached);
@@ -1466,8 +1493,8 @@ fn remove_node(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         if let Some(slot) = old_slot {
             let _ = dispatch_slotchange(vm, &slot);
         }
+        notify_subtree_disconnected(vm, &node);
         if let Some(dom_id) = node_dom_id(this) {
-            fire_disconnected_callback(vm, dom_id);
             cleanup_iframe_state(vm, dom_id);
             let _ = with_host_mut(vm, |host| {
                 host.detached_nodes.insert(dom_id, node);
@@ -1517,8 +1544,8 @@ pub(crate) fn replace_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
     {
         let _ = dispatch_slotchange(vm, slot);
     }
+    notify_subtree_disconnected(vm, &detached);
     if let Some(dom_id) = node_dom_id(&old_child_value) {
-        fire_disconnected_callback(vm, dom_id);
         cleanup_iframe_state(vm, dom_id);
         let _ = with_host_mut(vm, |host| {
             host.detached_nodes.insert(dom_id, detached);
@@ -1528,8 +1555,8 @@ pub(crate) fn replace_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
         let _ = with_host_mut(vm, |host| {
             host.detached_nodes.remove(&dom_id);
         });
-        fire_connected_callback(vm, dom_id);
     }
+    notify_subtree_connected(vm, &new_child);
     queue_dynamic_script(vm, &new_child_value);
     queue_dynamic_stylesheet(vm, &new_child_value);
     queue_dynamic_image(vm, &new_child_value);
@@ -4278,6 +4305,12 @@ fn set_text_content(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         .get(1)
         .map(|v| v.to_console_string())
         .unwrap_or_default();
+    // Replacing the children removes them from the document, so any custom
+    // element in them is torn down first.
+    let old_children = node.borrow().children().to_vec();
+    for child in &old_children {
+        notify_subtree_disconnected(vm, child);
+    }
     DomTree::set_text_content(&node, &new_text);
     mark_dom_dirty(vm);
     Ok(JSValue::undefined())
@@ -4440,6 +4473,11 @@ pub(crate) fn set_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
             }
         }
     });
+    // The replaced children are removed from the document, so their custom
+    // elements are torn down before the new markup is parsed.
+    for child in &old_children {
+        notify_subtree_disconnected(vm, child);
+    }
     node.borrow_mut().clear_children();
 
     let mut parser = HtmlParser::new(&html);
@@ -4455,6 +4493,13 @@ pub(crate) fn set_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
         for child in children {
             TreeNode::append_child(&node, child);
         }
+    }
+    // `innerHTML` markup is parsed into elements that have no class yet; on a
+    // connected element they are upgraded and connected here, like the parser's
+    // insertion steps in a browser.
+    let inserted_children: Vec<_> = node.borrow().children().to_vec();
+    for child in &inserted_children {
+        notify_subtree_connected(vm, child);
     }
     mark_dom_dirty(vm);
     Ok(JSValue::undefined())
