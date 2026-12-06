@@ -1293,7 +1293,7 @@ mod tests {
         child.layout_box =
             ui_layout::LayoutBox::BlockBox(box_model(40.0, 40.0, 20.0, 20.0, 20.0, 20.0));
 
-        let mut parent_style = ui_layout::Style::default();
+        let parent_style = ui_layout::Style::default();
         let mut layout = LayoutNode::with_children(parent_style, [child]);
         layout.layout_box =
             ui_layout::LayoutBox::BlockBox(box_model(0.0, 0.0, 200.0, 0.0, 200.0, 0.0));
@@ -1317,12 +1317,12 @@ mod tests {
         child.layout_box =
             ui_layout::LayoutBox::BlockBox(box_model(40.0, 40.0, 20.0, 20.0, 20.0, 20.0));
 
-        let mut clipping_style = ui_layout::Style::default();
+        let clipping_style = ui_layout::Style::default();
         let mut clipping = LayoutNode::with_children(clipping_style, [child]);
         clipping.layout_box =
             ui_layout::LayoutBox::BlockBox(box_model(0.0, 0.0, 200.0, 0.0, 200.0, 0.0));
 
-        let mut root_style = ui_layout::Style::default();
+        let root_style = ui_layout::Style::default();
         let mut layout = LayoutNode::with_children(root_style, [clipping]);
         layout.layout_box =
             ui_layout::LayoutBox::BlockBox(box_model(0.0, 0.0, 200.0, 200.0, 200.0, 200.0));
