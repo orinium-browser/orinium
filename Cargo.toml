@@ -5,6 +5,9 @@ edition = "2024"
 license = "Apache-2.0"
 
 [features]
+default = ["css_unknown_prop"]
+
+css_unknown_prop = []
 dhat-heap = ["dep:dhat"]
 # Compiles in timing instrumentation and its log output
 # (`[LayoutMetrics]`, `[JsMetrics]`, `TextMeasurer`, `TextRenderer`, …).
@@ -13,6 +16,10 @@ profile = []
 [[bench]]
 harness = false
 name = "cache_bench"
+
+[[bench]]
+harness = false
+name = "page_bench"
 
 [dependencies]
 dhat = { version = "0.3.3", optional = true }
@@ -37,7 +44,7 @@ image = "0.25.10"
 ipc-channel = "0.23.0"
 log = "0.4.32"
 lru = "0.19"
-pixi_byte = { git = "https://github.com/orinium-browser/pixi_byte", rev = "13b61158f8a95c39f510b507e98e4b1e00b021ab" }
+pixi_byte = { git = "https://github.com/orinium-browser/pixi_byte", rev = "74c37d3" }
 pollster = "1.0"
 rustls = { version = "0.23.40", default-features = false, features = ["tls12"] }
 rustls-native-certs = "0.8.4"
@@ -49,7 +56,7 @@ symphonia = { version = "0.6.0", features = ["aac", "flac", "mp3", "vorbis", "wa
 tokio = { version = "1.52", features = ["fs", "io-std", "net", "rt", "time"] }
 tokio-rustls = "0.26.4"
 ttf-parser = "0.25.1"
-ui_layout = { git = "https://github.com/098orin/ui_layout-rs", rev = "79488f8ca6f21cb458cad8dbdf91b6c3e96fccf5" }
+ui_layout = { git = "https://github.com/098orin/ui_layout-rs.git", rev = "6017360" }
 url = "2.5"
 wgpu = "30.0.2"
 winit = "0.30.13"
