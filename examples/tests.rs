@@ -1,6 +1,6 @@
 use orinium_browser::{
     ProcessHandler,
-    browser::{BrowserApp, BrowserUi, Tab, core::resource_loader::BrowserResourceLoader},
+    browser::core::resource_loader::BrowserResourceLoader,
     engine::{
         css::matcher::ElementChain,
         css::parser::Parser as CssParser,
@@ -287,8 +287,13 @@ fn main() -> Result<()> {
                     println!("Dumping layout box geometry for URL: {}", raw_url);
 
                     let mut ctx = build_layout_info(raw_url, (viewport_w, viewport_h))?;
-                    for _ in 0..3 {
+                    let passes: usize = std::env::var("ORINIUM_LAYOUT_PASSES")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(3);
+                    for pass in 0..passes {
                         LayoutEngine::layout(&mut ctx.layout, viewport_w, viewport_h);
+                        println!("pass {pass} done");
                         if !constrain_auto_grid_track_items(&mut ctx.layout) {
                             break;
                         }
@@ -298,6 +303,22 @@ fn main() -> Result<()> {
                 } else {
                     eprintln!(
                         "Please provide a URL and optional viewport size (URL [WIDTH HEIGHT])."
+                    );
+                }
+            }
+            "hit_test_audit" => {
+                if (3..=6).contains(&args.len()) {
+                    let raw_url = &args[2];
+                    let (viewport_w, viewport_h) = viewport_args(&args, 1440.0, 600.0)?;
+                    let grid = args.get(5).map_or(Ok(8.0), |value| value.parse::<f32>())?;
+                    println!(
+                        "Auditing hit testing against painting for URL: {} ({viewport_w}x{viewport_h}, {grid}px grid)",
+                        raw_url
+                    );
+                    run_hit_test_audit(raw_url, (viewport_w, viewport_h), grid, 8)?;
+                } else {
+                    eprintln!(
+                        "Please provide a URL and optional viewport size and grid (URL [WIDTH HEIGHT [GRID]])."
                     );
                 }
             }
@@ -388,22 +409,6 @@ fn main() -> Result<()> {
                     eprintln!(
                         "Please provide a URL and optional viewport size (URL [WIDTH HEIGHT])."
                     );
-                }
-            }
-            "simple_render" => {
-                if args.len() == 3 {
-                    let url = &args[2];
-                    println!("Testing simple rendering for URL: {}", url);
-
-                    let mut tab = Tab::default();
-                    tab.navigate(url.parse()?);
-
-                    let mut browser = BrowserApp::default();
-                    browser.set_default_ui(BrowserUi::with_tab(tab));
-
-                    browser.run()?
-                } else {
-                    eprintln!("Please provide a URL for simple rendering test.");
                 }
             }
             "webcompat" => {
@@ -2555,6 +2560,14 @@ fn get_commands<'a>() -> HashMap<&'a str, (&'a str, &'a str, &'a str)> {
         ),
     );
     map.insert(
+        "hit_test_audit",
+        (
+            "Compare the topmost painted node with the hit-test answer on a sample of points.",
+            "URL [WIDTH HEIGHT [GRID]]",
+            "Samples a grid (default 8px) plus every painted box's corners, edge midpoints and centre, then reports how many points disagree between painting and hit testing, split into clip, coordinate, stacking, visible-but-not-clickable and clickable-but-not-visible.",
+        ),
+    );
+    map.insert(
         "dump_draw_command",
         (
             "Fetch HTML and CSS, build layout tree, run layout engine, and generate draw commands.",
@@ -2594,15 +2607,6 @@ fn get_commands<'a>() -> HashMap<&'a str, (&'a str, &'a str, &'a str)> {
             "Fetches/reads the source, then parses it with pixi_byte (Lexer/Parser). Reports success with the top-level statement count, or prints the parse error.",
         ),
     );
-
-    map.insert(
-        "simple_render",
-        (
-            "Fetch HTML and CSS, build layout tree, generate draw commands, then render.",
-            "URL",
-            "",
-        ),
-    );
     map.insert(
         "webcompat",
         (
@@ -2621,4 +2625,496 @@ fn get_commands<'a>() -> HashMap<&'a str, (&'a str, &'a str, &'a str)> {
     );
 
     map
+}
+
+// ---------------------------------------------------------------------------
+// hit_test_audit: compare where things are painted with what hit testing says.
+// Temporary diagnostic; remove once it has been promoted to a test.
+// ---------------------------------------------------------------------------
+
+use orinium_browser::engine::{input::hit_test, renderer_model::paint_trace};
+
+/// Identity of an info node and its pre-order position, so the audit can talk
+/// about the same node across the paint trace and the hit-test path.
+#[derive(Default)]
+struct AuditTree {
+    range: HashMap<usize, (usize, usize)>,
+    label: HashMap<usize, String>,
+    parent: HashMap<usize, usize>,
+}
+
+impl AuditTree {
+    fn key(info: &InfoNode) -> usize {
+        info as *const InfoNode as usize
+    }
+
+    fn build(info: &InfoNode, labels: &[String]) -> Self {
+        let mut tree = Self::default();
+        let mut next = 0;
+        tree.collect(info, labels, &mut next);
+        tree
+    }
+
+    fn collect(&mut self, info: &InfoNode, labels: &[String], next: &mut usize) {
+        let key = Self::key(info);
+        let start = *next;
+        *next += 1;
+        self.label.insert(key, dom_node_label(info, labels));
+        for child in &info.children {
+            self.parent.insert(Self::key(child), key);
+            self.collect(child, labels, next);
+        }
+        self.range.insert(key, (start, *next));
+    }
+
+    fn label_of(&self, key: usize) -> String {
+        self.label
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| format!("[unknown {key:#x}]"))
+    }
+
+    /// Ancestors of `key`, nearest first.
+    fn ancestors(&self, key: usize) -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut current = key;
+        while let Some(parent) = self.parent.get(&current).copied() {
+            chain.push(parent);
+            current = parent;
+        }
+        chain
+    }
+
+    /// Whether `ancestor` is `node` or contains it.
+    fn covers(&self, ancestor: usize, node: usize) -> bool {
+        match (self.range.get(&ancestor), self.range.get(&node)) {
+            (Some(&(a_start, a_end)), Some(&(n_start, n_end))) => {
+                a_start <= n_start && n_end <= a_end
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuditClass {
+    Blank,
+    Match,
+    /// Painted node and hit node are in one another's subtree (a wrapper, or text
+    /// inside its element); nothing to fix.
+    Related,
+    /// Hit testing reaches a node that paint clips away: "invisible but clickable".
+    Clip,
+    /// Hit testing returns a node whose own box does not contain the point:
+    /// coordinates, scroll or transform are applied differently.
+    Coord,
+    /// Both boxes contain the point but they are unrelated: paint order and hit
+    /// order disagree.
+    Stacking,
+    /// Hit testing returns a node that paints nothing anywhere (and no ancestor
+    /// paints at the point either): "invisible but clickable".
+    HitWithoutInk,
+    /// Something visible at the point, but hit testing returns nothing.
+    PaintedWithoutHit,
+}
+
+impl AuditClass {
+    const ALL: [AuditClass; 8] = [
+        AuditClass::Match,
+        AuditClass::Related,
+        AuditClass::Clip,
+        AuditClass::Coord,
+        AuditClass::Stacking,
+        AuditClass::HitWithoutInk,
+        AuditClass::PaintedWithoutHit,
+        AuditClass::Blank,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            AuditClass::Blank => "blank",
+            AuditClass::Match => "match",
+            AuditClass::Related => "related",
+            AuditClass::Clip => "clip",
+            AuditClass::Coord => "coord",
+            AuditClass::Stacking => "stacking",
+            AuditClass::HitWithoutInk => "hit-without-ink",
+            AuditClass::PaintedWithoutHit => "painted-without-hit",
+        }
+    }
+
+    /// The two counts the report separates: visible pixels that cannot be
+    /// clicked, and clickable regions that show nothing.
+    fn is_visible_not_clickable(self) -> bool {
+        matches!(
+            self,
+            AuditClass::PaintedWithoutHit | AuditClass::Stacking | AuditClass::Coord
+        )
+    }
+
+    fn is_clickable_not_visible(self) -> bool {
+        matches!(self, AuditClass::Clip | AuditClass::HitWithoutInk)
+    }
+}
+
+/// Whether the element paints a background (the canvas background propagates
+/// `html`→`body`, so it can cover the whole viewport).
+fn has_background(info: &InfoNode) -> bool {
+    matches!(
+        &info.kind,
+        orinium_browser::engine::layouter::types::NodeKind::Container { style, .. }
+            if style.background.color.is_some_and(|color| color.3 > 0)
+                || style.background.layers.iter().any(|layer| layer.image.is_some())
+    )
+}
+
+/// The element whose background paints the canvas, if any.
+fn find_canvas_owner(info: &InfoNode, labels: &[String]) -> Option<usize> {
+    let html = info
+        .children
+        .iter()
+        .find(|child| dom_node_label(child, labels).contains("<html"))?;
+    if has_background(html) {
+        return Some(AuditTree::key(html));
+    }
+    html.children
+        .iter()
+        .find(|child| dom_node_label(child, labels).contains("<body"))
+        .filter(|body| has_background(body))
+        .map(AuditTree::key)
+}
+
+fn rect_contains(rect: &DrawRect, x: f32, y: f32) -> bool {
+    x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height
+}
+
+fn paint_event_ink_at(event: &paint_trace::PaintEvent, x: f32, y: f32) -> Option<&DrawRect> {
+    if event.hidden {
+        return None;
+    }
+    if let Some(rect) = &event.ink.box_ink
+        && rect_contains(rect, x, y)
+    {
+        return Some(rect);
+    }
+    if let Some(rect) = &event.ink.content_ink
+        && rect_contains(rect, x, y)
+    {
+        return Some(rect);
+    }
+    None
+}
+
+fn run_hit_test_audit(
+    url: &str,
+    viewport: (f32, f32),
+    grid: f32,
+    max_examples: usize,
+) -> Result<()> {
+    let mut ctx = build_layout_info(url, viewport)?;
+    for _ in 0..3 {
+        LayoutEngine::layout(&mut ctx.layout, viewport.0, viewport.1);
+        if !constrain_auto_grid_track_items(&mut ctx.layout) {
+            break;
+        }
+    }
+    correct_atomic_inline_spacing_with_info(&mut ctx.layout, &ctx.info);
+
+    paint_trace::enable();
+    let mut commands = Vec::new();
+    generate_draw_commands(&mut commands, &ctx.layout, &ctx.info, viewport);
+    let events = paint_trace::take();
+    println!(
+        "paint trace: {} nodes, {} draw commands",
+        events.len(),
+        commands.len()
+    );
+
+    let tree = AuditTree::build(&ctx.info, &ctx.dom_labels);
+    let canvas_owner = find_canvas_owner(&ctx.info, &ctx.dom_labels);
+    let mut border_boxes: HashMap<usize, DrawRect> = HashMap::new();
+    for event in &events {
+        border_boxes.insert(event.node as usize, event.border_box);
+    }
+
+    // Sample points: a regular grid plus every painted box's corners, edge
+    // midpoints and centre, so thin and small boxes are not missed.
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    let mut seen: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+    let mut push_point = |x: f32, y: f32, points: &mut Vec<(f32, f32)>| {
+        if x < 0.0 || y < 0.0 || x >= viewport.0 || y >= viewport.1 {
+            return;
+        }
+        if seen.insert((x.round() as i32, y.round() as i32)) {
+            points.push((x, y));
+        }
+    };
+    let step = grid.max(1.0);
+    let mut y = step / 2.0;
+    while y < viewport.1 {
+        let mut x = step / 2.0;
+        while x < viewport.0 {
+            push_point(x, y, &mut points);
+            x += step;
+        }
+        y += step;
+    }
+    for event in &events {
+        let rect = &event.border_box;
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            continue;
+        }
+        let (x0, y0) = (rect.x + 0.5, rect.y + 0.5);
+        let (x1, y1) = (rect.x + rect.width - 0.5, rect.y + rect.height - 0.5);
+        let cx = rect.x + rect.width / 2.0;
+        let cy = rect.y + rect.height / 2.0;
+        for (x, y) in [
+            (cx, cy),
+            (x0, y0),
+            (x1, y0),
+            (x0, y1),
+            (x1, y1),
+            (cx, y0),
+            (cx, y1),
+            (x0, cy),
+            (x1, cy),
+        ] {
+            push_point(x, y, &mut points);
+        }
+    }
+
+    let mut counts: HashMap<&'static str, usize> = HashMap::new();
+    let mut blocker_kind: HashMap<&'static str, usize> = HashMap::new();
+    let mut blocker_nodes: HashMap<usize, usize> = HashMap::new();
+    let mut blocker_examples: HashMap<&'static str, Vec<String>> = HashMap::new();
+    let mut related_ink: HashMap<&'static str, usize> = HashMap::new();
+    let mut examples: HashMap<&'static str, Vec<String>> = HashMap::new();
+    for class in AuditClass::ALL {
+        counts.insert(class.name(), 0);
+        examples.insert(class.name(), Vec::new());
+    }
+
+    for &(x, y) in &points {
+        let hit_path = hit_test(&ctx.layout, &ctx.info, x, y);
+        let hit = hit_path.first().map(|item| AuditTree::key(item.info));
+
+        let mut painted_tight = None;
+        let mut painted_loose = None;
+        for event in &events {
+            let key = event.node as usize;
+            if paint_event_ink_at(event, x, y).is_some() {
+                painted_loose = Some(key);
+                let clipped = event.clip.as_ref().is_some_and(|clip| {
+                    x < clip.x || y < clip.y || x > clip.x + clip.width || y > clip.y + clip.height
+                });
+                if !clipped {
+                    painted_tight = Some(key);
+                }
+            }
+        }
+
+        // The canvas background paints the whole viewport below every box.
+        if painted_tight.is_none() && painted_loose.is_none() {
+            painted_tight = canvas_owner;
+            painted_loose = canvas_owner;
+        }
+
+        let class = match (painted_tight, hit) {
+            (None, None) => AuditClass::Blank,
+            (None, Some(_)) => {
+                // A transparent wrapper is still a legitimate hit target as long
+                // as something in its hit path is painted here.
+                let ancestor_inked = hit_path.iter().any(|item| {
+                    let key = AuditTree::key(item.info);
+                    events.iter().any(|event| {
+                        event.node as usize == key && paint_event_ink_at(event, x, y).is_some()
+                    })
+                });
+                if ancestor_inked {
+                    // A transparent wrapper (or a text node's element) is
+                    // clickable without painting: normal.
+                    AuditClass::Related
+                } else {
+                    AuditClass::HitWithoutInk
+                }
+            }
+            (Some(_), None) => AuditClass::PaintedWithoutHit,
+            (Some(painted), Some(hit_key)) => {
+                if painted == hit_key {
+                    AuditClass::Match
+                } else if tree.covers(painted, hit_key) || tree.covers(hit_key, painted) {
+                    AuditClass::Related
+                } else if painted_loose == Some(hit_key) {
+                    // The hit-test target is the frontmost ink owner, but paint
+                    // clips it away at this point.
+                    AuditClass::Clip
+                } else if border_boxes
+                    .get(&hit_key)
+                    .is_none_or(|rect| !rect_contains(rect, x, y))
+                {
+                    AuditClass::Coord
+                } else {
+                    AuditClass::Stacking
+                }
+            }
+        };
+
+        *counts.entry(class.name()).or_default() += 1;
+
+        // Why did hit testing return nothing although something is painted?
+        // The hit walk requires the point to be inside every ancestor's padding
+        // box, so a zero-height (or otherwise mis-sized) ancestor blocks its
+        // overflowing descendants from ever being hit.
+        if class == AuditClass::PaintedWithoutHit
+            && let Some(painted) = painted_tight
+        {
+            let mut blocker = None;
+            for ancestor in tree.ancestors(painted) {
+                let inside = border_boxes
+                    .get(&ancestor)
+                    .is_some_and(|rect| rect_contains(rect, x, y));
+                if !inside {
+                    blocker = Some(ancestor);
+                    break;
+                }
+            }
+            let kind = match blocker {
+                Some(ancestor) if tree.parent.contains_key(&ancestor) => "ancestor-box",
+                Some(_) => "root-box",
+                None => "no-blocker",
+            };
+            *blocker_kind.entry(kind).or_default() += 1;
+            if let Some(blocker) = blocker {
+                *blocker_nodes.entry(blocker).or_default() += 1;
+            }
+            let bucket = blocker_examples.entry(kind).or_default();
+            if bucket.len() < max_examples {
+                let label = blocker.map_or_else(|| "-".to_string(), |key| tree.label_of(key));
+                let rect = blocker.and_then(|key| border_boxes.get(&key)).map(|rect| {
+                    format!(
+                        "{:.0}x{:.0}@({:.0},{:.0})",
+                        rect.width, rect.height, rect.x, rect.y
+                    )
+                });
+                bucket.push(format!(
+                    "({x:>7.1},{y:>6.1}) painted={} box={}",
+                    tree.label_of(painted),
+                    rect.unwrap_or_default()
+                ));
+            }
+        }
+
+        let detail = format!(
+            "({x:>7.1},{y:>6.1}) hit={} painted={}",
+            hit.map_or_else(|| "-".to_string(), |key| tree.label_of(key)),
+            painted_tight.map_or_else(|| "-".to_string(), |key| tree.label_of(key)),
+        );
+        if class == AuditClass::Related {
+            *related_ink.entry("related").or_default() += 1;
+        }
+        let bucket = examples.entry(class.name()).or_default();
+        if bucket.len() < max_examples {
+            bucket.push(detail);
+        }
+    }
+
+    let total = points.len();
+    println!("\nsampled points: {total}");
+    println!(
+        "{:<22} {:>8} {:>8}  {}",
+        "class", "points", "share", "meaning"
+    );
+    for class in AuditClass::ALL {
+        let count = *counts.get(class.name()).unwrap_or(&0);
+        let meaning = match class {
+            AuditClass::Match => "same node painted and hit",
+            AuditClass::Related => "hit node is an ancestor/descendant of the painted node",
+            AuditClass::Clip => "hit-test target is clipped away in paint",
+            AuditClass::Coord => "hit node's own box misses the point",
+            AuditClass::Stacking => "unrelated boxes, order disagrees",
+            AuditClass::HitWithoutInk => "clickable, nothing visible",
+            AuditClass::PaintedWithoutHit => "visible, hit test returns nothing",
+            AuditClass::Blank => "nothing there",
+        };
+        println!(
+            "{:<22} {:>8} {:>7.2}%  {meaning}",
+            class.name(),
+            count,
+            if total == 0 {
+                0.0
+            } else {
+                100.0 * count as f64 / total as f64
+            }
+        );
+    }
+
+    let visible_not_clickable: usize = AuditClass::ALL
+        .iter()
+        .filter(|class| class.is_visible_not_clickable())
+        .map(|class| counts.get(class.name()).copied().unwrap_or(0))
+        .sum();
+    let clickable_not_visible: usize = AuditClass::ALL
+        .iter()
+        .filter(|class| class.is_clickable_not_visible())
+        .map(|class| counts.get(class.name()).copied().unwrap_or(0))
+        .sum();
+    if !blocker_kind.is_empty() {
+        println!("\npainted-without-hit: the ancestor box that blocks the hit walk");
+        let mut kinds: Vec<_> = blocker_kind.iter().collect();
+        kinds.sort_by(|a, b| b.1.cmp(a.1));
+        for (kind, count) in kinds {
+            println!("  {kind:<14} {count}");
+        }
+        let mut nodes: Vec<_> = blocker_nodes.iter().collect();
+        nodes.sort_by(|a, b| b.1.cmp(a.1));
+        println!("  blocking boxes:");
+        for (node, count) in nodes.iter().take(10) {
+            let rect = border_boxes.get(node).map(|rect| {
+                format!(
+                    "{:.0}x{:.0}@({:.0},{:.0})",
+                    rect.width, rect.height, rect.x, rect.y
+                )
+            });
+            println!(
+                "    {:<40} {count:>6}  {}",
+                tree.label_of(**node),
+                rect.unwrap_or_else(|| "-".to_string())
+            );
+        }
+        for (kind, lines) in &blocker_examples {
+            println!("  examples ({kind}):");
+            for line in lines {
+                println!("    {line}");
+            }
+        }
+    }
+
+    println!("\nvisible but not clickable: {visible_not_clickable}");
+    println!("clickable but not visible: {clickable_not_visible}");
+
+    for class in AuditClass::ALL {
+        let bucket = examples.get(class.name()).cloned().unwrap_or_default();
+        if bucket.is_empty() || matches!(class, AuditClass::Match | AuditClass::Blank) {
+            continue;
+        }
+        println!("\n{}:", class.name());
+        for line in bucket {
+            println!("  {line}");
+        }
+    }
+
+    // Machine-readable summary for before/after comparisons.
+    println!(
+        "\nAUDIT_JSON {{\"points\":{total},\"match\":{},\"related\":{},\"clip\":{},\"coord\":{},\"stacking\":{},\"hit_without_ink\":{},\"painted_without_hit\":{},\"pwh_ancestor_box\":{},\"pwh_root_box\":{},\"visible_not_clickable\":{visible_not_clickable},\"clickable_not_visible\":{clickable_not_visible}}}",
+        counts.get("match").copied().unwrap_or(0),
+        counts.get("related").copied().unwrap_or(0),
+        counts.get("clip").copied().unwrap_or(0),
+        counts.get("coord").copied().unwrap_or(0),
+        counts.get("stacking").copied().unwrap_or(0),
+        counts.get("hit-without-ink").copied().unwrap_or(0),
+        counts.get("painted-without-hit").copied().unwrap_or(0),
+        blocker_kind.get("ancestor-box").copied().unwrap_or(0),
+        blocker_kind.get("root-box").copied().unwrap_or(0),
+    );
+    Ok(())
 }
