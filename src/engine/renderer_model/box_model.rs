@@ -13,6 +13,7 @@ use crate::engine::layouter::types::{
 };
 use crate::engine::renderer_model::draw_command::{Brush, DrawCommand, FillRule, Paint};
 use crate::engine::renderer_model::geom::AffineTransform;
+use crate::engine::renderer_model::paint_trace::{self as trace, PaintEvent, PaintInk};
 use crate::engine::renderer_model::path::{
     Path, append_quarter_ellipse, clamp_radii, ellipse_path, offset_path, polygon_path, rect_path,
     rounded_rect_path,
@@ -35,6 +36,32 @@ struct BoxPushState {
     cull: bool,
 }
 
+/// Push states of one node's box models.
+///
+/// Block boxes have exactly one box model, so the common case is kept inline;
+/// only inline containers (one box model per line box) spill into a `Vec`. This
+/// keeps command generation allocation-free per visited node, which dominates
+/// the traversal once offscreen painting is culled.
+#[derive(Default)]
+struct BoxStates {
+    first: Option<BoxPushState>,
+    rest: Vec<BoxPushState>,
+}
+
+impl BoxStates {
+    fn push(&mut self, state: BoxPushState) {
+        if self.first.is_none() {
+            self.first = Some(state);
+        } else {
+            self.rest.push(state);
+        }
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &BoxPushState> {
+        self.first.iter().chain(self.rest.iter())
+    }
+}
+
 // --------------------------------
 // Helpers
 // --------------------------------
@@ -47,6 +74,65 @@ fn push_transform(cmd_buf: &mut Vec<DrawCommand>, dx: f32, dy: f32) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Visible region that emitted draw commands must intersect to be seen,
+/// expressed in the same coordinate space as those commands.
+///
+/// Culling is what keeps scrolling a long feed cheap: the laid-out boxes of
+/// offscreen cards are still traversed (cheap), but they emit no paths, text or
+/// style clones (the expensive part). `None` disables culling for the subtree,
+/// because transformed, fixed and sticky boxes can paint away from their
+/// laid-out position.
+#[derive(Clone, Copy)]
+struct PaintWindow {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl PaintWindow {
+    fn translated(self, dx: f32, dy: f32) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            ..self
+        }
+    }
+
+    /// Clips this window to a rectangle given in the current space.
+    fn intersected(self, x: f32, y: f32, width: f32, height: f32) -> Self {
+        let left = self.x.max(x);
+        let top = self.y.max(y);
+        let right = (self.x + self.width).min(x + width);
+        let bottom = (self.y + self.height).min(y + height);
+        Self {
+            x: left,
+            y: top,
+            width: (right - left).max(0.0),
+            height: (bottom - top).max(0.0),
+        }
+    }
+
+    fn intersects(self, x: f32, y: f32, width: f32, height: f32) -> bool {
+        x < self.x + self.width
+            && self.x < x + width
+            && y < self.y + self.height
+            && self.y < y + height
+    }
+}
+
+/// Whether a border box lies at least partly inside the culling window.
+///
+/// An inline element owns one box per line box, so this is decided per box
+/// model: a wrapped inline can have its first line offscreen and a later one
+/// visible.
+fn box_in_window(paint_window: Option<PaintWindow>, rect: &ui_layout::Rect) -> bool {
+    match paint_window {
+        Some(window) => window.intersects(rect.x, rect.y, rect.width, rect.height),
+        None => true,
     }
 }
 
@@ -856,6 +942,11 @@ fn pop_box_model(cmd_buf: &mut Vec<DrawCommand>, state: BoxPushState) {
 }
 
 /// Draw text spans for a single text node.
+///
+/// `paint_window` is the visible region in the space the spans are emitted in;
+/// lines entirely outside it are skipped. Text is the single most expensive
+/// part of command generation (every line clones the text style and its strings),
+/// so not emitting the offscreen lines of a long feed matters.
 fn draw_text(
     cmd_buf: &mut Vec<DrawCommand>,
     style: &TextStyle,
@@ -863,17 +954,39 @@ fn draw_text(
     text_id: usize,
     offset: (f32, f32),
     opacity: f32,
+    paint_window: Option<PaintWindow>,
 ) {
     if let Some(result) = TextFlowLayouter::get_result(text_id) {
-        // Text is composited directly onto the page surface, so multiplying
-        // the color alpha by `opacity` is equivalent to a real opacity layer.
-        let mut style = style.clone();
-        style.color.3 = (style.color.3 as f32 * opacity).round() as u8;
+        // Cloning the text style allocates (font families), so it happens once,
+        // lazily, only when a line is actually painted: the offscreen text of a
+        // long feed must not pay for it.
+        let mut painted_style: Option<TextStyle> = None;
         for (i, line_text) in result.line_texts.iter().enumerate() {
             let span = &result.spans[i];
             let x = span.line_pos.0 + offset.0;
             let y = span.line_pos.1 + offset.1;
 
+            // Line height is not recorded on the span, so use a generous box
+            // around the glyphs; culling must never drop a visible line.
+            if let Some(window) = paint_window
+                && !window.intersects(
+                    x,
+                    y,
+                    (span.x_range.end - span.x_range.start).max(1.0),
+                    (flow_style.font_size * 2.0).max(1.0),
+                )
+            {
+                continue;
+            }
+
+            // Text is composited directly onto the page surface, so
+            // multiplying the color alpha by `opacity` is equivalent to a real
+            // opacity layer.
+            let style = painted_style.get_or_insert_with(|| {
+                let mut style = style.clone();
+                style.color.3 = (style.color.3 as f32 * opacity).round() as u8;
+                style
+            });
             cmd_buf.push(DrawCommand::DrawText {
                 x,
                 y,
@@ -1078,6 +1191,15 @@ pub fn generate_draw_commands(
     viewport: (f32, f32),
 ) {
     emit_canvas_background(cmd_buf, info, viewport);
+    // The root establishes the page scrollport: in page space the visible
+    // region is the viewport itself, and the root's scroll offset is applied as
+    // the walk descends into its content.
+    let paint_window = Some(PaintWindow {
+        x: 0.0,
+        y: 0.0,
+        width: viewport.0,
+        height: viewport.1,
+    });
     let (scroll_x, scroll_y) = info.kind.scroll_offsets();
     let root_viewport = StickyViewport {
         top_left: (-scroll_x, scroll_y),
@@ -1106,6 +1228,7 @@ pub fn generate_draw_commands(
         &mut popups,
         1.0,
         true,
+        paint_window,
     );
     // Top-layer popups render after every other box, outside all ancestor
     // clips and transforms.
@@ -1176,6 +1299,9 @@ fn child_transform_origin(
 /// Open popups owned by custom nodes are collected (with the page-space
 /// translation of their content-box origin) instead of being drawn inline, so
 /// the caller can emit them above all page content.
+///
+/// `paint_window` is the visible region in this node's parent-content space;
+/// boxes entirely outside it are not painted (see [`PaintWindow`]).
 #[allow(clippy::too_many_arguments)]
 fn generate_draw_commands_inner(
     cmd_buf: &mut Vec<DrawCommand>,
@@ -1189,6 +1315,7 @@ fn generate_draw_commands_inner(
     popups: &mut Vec<(Vec<DrawCommand>, (f32, f32))>,
     opacity: f32,
     is_root: bool,
+    paint_window: Option<PaintWindow>,
 ) {
     // CSS `visibility` semantics: a hidden element paints nothing of its own
     // (box, borders, backgrounds, text) but still participates in layout, and
@@ -1220,11 +1347,78 @@ fn generate_draw_commands_inner(
         opacity * own
     };
 
-    let mut box_states: Vec<BoxPushState> = Vec::new();
+    let mut box_states = BoxStates::default();
 
     let is_fixed = layout.style().position.kind == Position::Fixed;
     let is_sticky = layout.style().position.kind == Position::Sticky;
     let is_inline = matches!(layout.layout_box, ui_layout::LayoutBox::InlineBox(_));
+
+    // Fixed, sticky and transformed boxes can paint away from their laid-out
+    // position (and so can their descendants), so culling stops at them.
+    let has_transform = match &info.kind {
+        NodeKind::Container { style, .. }
+        | NodeKind::Custom { style, .. }
+        | NodeKind::Svg { style, .. } => style
+            .transform
+            .is_some_and(|transform| transform != AffineTransform::identity()),
+        _ => false,
+    };
+    let paint_window = if is_fixed || is_sticky || has_transform {
+        None
+    } else {
+        paint_window
+    };
+
+    // The box itself, in the space the enclosing content box established.
+    // Boxes entirely outside the window emit nothing.
+    let own_border_box = layout
+        .layout_box
+        .iter()
+        .next()
+        .map(|model| model.border_box);
+    let box_visible = own_border_box
+        .map(|rect| box_in_window(paint_window, &rect))
+        .unwrap_or(true);
+
+    // TEMPORARY hit-test audit hook: record this node's paint-order position,
+    // page-space geometry, inherited clip and where it paints ink. The page
+    // space here is unscrolled from the root, matching `origin`.
+    if trace::enabled()
+        && let Some(bm) = layout.layout_box.iter().next()
+    {
+        let border_box = crate::engine::renderer_model::geom::Rect {
+            x: origin.0 + (bm.border_box.x - bm.content_box.x),
+            y: origin.1 + (bm.border_box.y - bm.content_box.y),
+            width: bm.border_box.width,
+            height: bm.border_box.height,
+        };
+        let content_box = crate::engine::renderer_model::geom::Rect {
+            x: origin.0,
+            y: origin.1,
+            width: bm.content_box.width,
+            height: bm.content_box.height,
+        };
+        let parent_origin = (origin.0 - bm.content_box.x, origin.1 - bm.content_box.y);
+        let clip = paint_window.map(|window| crate::engine::renderer_model::geom::Rect {
+            x: parent_origin.0 + window.x,
+            y: parent_origin.1 + window.y,
+            width: window.width,
+            height: window.height,
+        });
+        let hidden = self_hidden || !box_visible || effective_opacity <= 0.0;
+        let ink = if hidden {
+            PaintInk::default()
+        } else {
+            trace::own_ink(info, layout.style(), border_box, content_box)
+        };
+        trace::record(PaintEvent {
+            node: info as *const InfoNode,
+            border_box,
+            clip,
+            ink,
+            hidden,
+        });
+    }
 
     // Inline containers that establish their own inline formatting context
     // (display: inline-block, or a blockified float) nest their descendants in
@@ -1291,7 +1485,7 @@ fn generate_draw_commands_inner(
                     is_inline,
                     *scroll_x || *scroll_y,
                     true,
-                    !self_hidden,
+                    !self_hidden && box_in_window(paint_window, &box_model.border_box),
                     effective_opacity,
                 ));
             }
@@ -1319,14 +1513,17 @@ fn generate_draw_commands_inner(
                     is_inline,
                     *scroll_x || *scroll_y,
                     true,
-                    !self_hidden,
+                    !self_hidden && box_in_window(paint_window, &box_model.border_box),
                     effective_opacity,
                 ));
             }
 
             // The vector content belongs to the element itself (like its borders
             // and background), so a hidden node paints nothing.
-            if !self_hidden && let Some(bm) = layout.layout_box.iter().next() {
+            if !self_hidden
+                && box_visible
+                && let Some(bm) = layout.layout_box.iter().next()
+            {
                 emit_commands(
                     cmd_buf,
                     (
@@ -1365,7 +1562,7 @@ fn generate_draw_commands_inner(
                     false,
                     *scroll_x || *scroll_y,
                     true,
-                    !self_hidden,
+                    !self_hidden && box_in_window(paint_window, &box_model.border_box),
                     effective_opacity,
                 ));
             }
@@ -1385,7 +1582,7 @@ fn generate_draw_commands_inner(
                 break 'custom;
             };
             let culled = box_states.iter().any(|s| s.cull);
-            if !self_hidden && !culled {
+            if !self_hidden && !culled && box_visible {
                 node.draw_sized(cmd_buf, text_style, text_flow_style, layout_style, size);
             }
             // Collect open popups so they render above every other box,
@@ -1483,6 +1680,41 @@ fn generate_draw_commands_inner(
     let flow_root_inline_pushed =
         flow_root_inline_dx != 0.0 && push_transform(cmd_buf, flow_root_inline_dx, 0.0);
 
+    // Rebase the visible window into this node's content space, where its
+    // children's boxes live: past the border-box transform, the overflow clip
+    // it may establish, the content-box transform, and this node's own scroll
+    // offset. A flow-root inline box additionally translates its content on X.
+    let child_paint_window = match (paint_window, own_border_box) {
+        (Some(window), Some(box_rect)) => {
+            let mut window = window;
+            if !is_inline {
+                window = window.translated(-box_rect.x, -box_rect.y);
+                if box_states.iter().any(|state| state.overflow_clip)
+                    && let Some(model) = layout.layout_box.iter().next()
+                {
+                    window = window.intersected(
+                        model.padding_box.x - model.border_box.x,
+                        model.padding_box.y - model.border_box.y,
+                        model.padding_box.width,
+                        model.padding_box.height,
+                    );
+                }
+                if let Some(model) = layout.layout_box.iter().next() {
+                    window = window.translated(
+                        -(model.content_box.x - model.border_box.x),
+                        -(model.content_box.y - model.border_box.y),
+                    );
+                }
+                window = window.translated(own_scroll.0, own_scroll.1);
+            }
+            if flow_root_inline_dx != 0.0 {
+                window = window.translated(-flow_root_inline_dx, 0.0);
+            }
+            Some(window)
+        }
+        _ => paint_window,
+    };
+
     let mut layout_iter = layout.children.iter();
     let mut positive_stacking_children: Vec<(i32, usize, Vec<DrawCommand>)> = Vec::new();
 
@@ -1507,6 +1739,7 @@ fn generate_draw_commands_inner(
                         *text_id,
                         (0.0, 0.0),
                         effective_opacity,
+                        child_paint_window,
                     );
                 }
                 layout_iter.next();
@@ -1547,6 +1780,7 @@ fn generate_draw_commands_inner(
                             popups,
                             effective_opacity,
                             false,
+                            child_paint_window,
                         );
                         positive_stacking_children.push((z_index, child_order, child_commands));
                     } else {
@@ -1562,6 +1796,7 @@ fn generate_draw_commands_inner(
                             popups,
                             effective_opacity,
                             false,
+                            child_paint_window,
                         );
                     }
                 }
@@ -1596,6 +1831,7 @@ fn generate_draw_commands_inner(
                             popups,
                             effective_opacity,
                             false,
+                            child_paint_window,
                         );
                     }
                     // Inline custom element: consume the Object and draw it
