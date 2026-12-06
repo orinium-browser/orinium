@@ -226,6 +226,10 @@ pub struct BasicChrome {
     /// since moved over the toolbar or the page, so the click completes.
     debug_press_active: bool,
 
+    /// Whether the DevTools pane currently owns keyboard input. While true,
+    /// key events are routed to the pane instead of the browsed page.
+    debug_keyboard_focus: bool,
+
     /// `true` = pane on the right (vertical split), `false` = pane on the bottom (horizontal split).
     debug_pane_vertical: bool,
     /// Split ratio (0.0–1.0) of the page area consumed by the pane.
@@ -281,6 +285,7 @@ impl BasicChrome {
             is_debug_open: false,
             debug_pane: tab,
             debug_press_active: false,
+            debug_keyboard_focus: false,
             debug_pane_vertical: true,
             debug_pane_ratio: 0.5,
             debug_dragging: false,
@@ -584,6 +589,9 @@ impl Chrome for BasicChrome {
             // reach the browsed tab. Only the debug pane (and a press that
             // started there) is handled by the chrome.
             if !inside && !self.debug_press_active {
+                if matches!(event, PointerEvent::Down { .. }) {
+                    self.debug_keyboard_focus = false;
+                }
                 return ChromeEventResult::none();
             }
 
@@ -600,6 +608,7 @@ impl Chrome for BasicChrome {
                 }
                 PointerEvent::Down { .. } => {
                     self.debug_press_active = inside;
+                    self.debug_keyboard_focus = inside;
                     self.debug_pane.handle_mouse_input(px, py, state);
                 }
                 _ => {
@@ -626,6 +635,12 @@ impl Chrome for BasicChrome {
                 consumed: true,
                 action: ChromeAction::None,
             };
+        }
+
+        // A press on a chrome element takes keyboard focus away from the
+        // devtools pane.
+        if matches!(event, PointerEvent::Down { .. }) {
+            self.debug_keyboard_focus = false;
         }
 
         let handled = self.dispatch(hit, event);
@@ -705,10 +720,33 @@ impl Chrome for BasicChrome {
     }
 
     fn accepts_text_input(&self) -> bool {
-        self.toolbar.url_bar.is_focused()
+        self.toolbar.url_bar.is_focused() || self.debug_keyboard_focus
     }
 
     fn key_event(&mut self, event: &KeyEvent, ctrl: bool) -> ChromeAction {
+        if self.debug_keyboard_focus {
+            let special = logical_key_to_special_event(&event.logical_key, ctrl);
+            let key = logical_key_to_text_key(&event.logical_key);
+            let handled = if let Some(special) = special {
+                self.debug_pane.dispatch_text_input(special)
+            } else if let Some(key) = key {
+                self.debug_pane
+                    .dispatch_text_input(InputTextEvent::Key(key))
+            } else if !ctrl && !self.debug_pane.is_text_input_composing() {
+                event.text.as_ref().is_some_and(|text| {
+                    self.debug_pane
+                        .dispatch_text_input(InputTextEvent::Insert(text.to_string()))
+                })
+            } else {
+                false
+            };
+            return if handled {
+                ChromeAction::Repaint
+            } else {
+                ChromeAction::None
+            };
+        }
+
         if let winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter) = &event.logical_key {
             let url = self.toolbar.url_bar.state().value;
             self.toolbar
@@ -769,6 +807,7 @@ impl Chrome for BasicChrome {
 
     fn blur(&mut self) {
         self.toolbar.url_bar.set_focused(false);
+        self.debug_keyboard_focus = false;
     }
 
     fn needs_repaint(&self) -> bool {
