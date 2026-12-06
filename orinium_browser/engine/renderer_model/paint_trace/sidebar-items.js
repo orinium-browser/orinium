@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["enable","enabled","own_ink","record","take"],"struct":["PaintEvent","PaintInk"]};

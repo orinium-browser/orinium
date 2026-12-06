@@ -1,4 +1,4 @@
-<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `src/engine/layouter/builder/apply.rs`."><title>apply.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../../../" data-static-root-path="../../../../../static.files/" data-current-crate="orinium_browser" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.0 (0ef1bc386 2026-11-09)" data-channel="1.100.0" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../../../static.files/src-script-813739b1.js"></script><script defer src="../../../../../src-files.js"></script><script defer src="../../../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">orinium_browser/engine/layouter/builder/</div>apply.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-4"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="kw">use </span>std::sync::LazyLock;
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `src/engine/layouter/builder/apply.rs`."><title>apply.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../../../static.files/rustdoc-203241e4.css"><meta name="rustdoc-vars" data-root-path="../../../../../" data-static-root-path="../../../../../static.files/" data-current-crate="orinium_browser" data-themes="" data-resource-suffix="" data-rustdoc-version="1.100.1 (20ddd0171 2026-11-25)" data-channel="1.100.1" data-search-js="search-b167f383.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../../../../../static.files/storage-41dd4d93.js"></script><script defer src="../../../../../static.files/src-script-813739b1.js"></script><script defer src="../../../../../src-files.js"></script><script defer src="../../../../../static.files/main-1814ead3.js"></script><noscript><link rel="stylesheet" href="../../../../../static.files/noscript-9f56287d.css"></noscript><link rel="alternate icon" type="image/png" href="../../../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><h1><div class="sub-heading">orinium_browser/engine/layouter/builder/</div>apply.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-4"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="kw">use </span>std::sync::LazyLock;
 <a href=#2 id=2 data-nosnippet>2</a>
 <a href=#3 id=3 data-nosnippet>3</a><span class="kw">use </span>smol_str::SmolStr;
 <a href=#4 id=4 data-nosnippet>4</a>
@@ -2424,109 +2424,111 @@
 <a href=#2424 id=2424 data-nosnippet>2424</a>        (<span class="string">"counter-increment"</span>, <span class="kw">_</span>) =&gt; {}
 <a href=#2425 id=2425 data-nosnippet>2425</a>
 <a href=#2426 id=2426 data-nosnippet>2426</a>        <span class="kw">_ </span>=&gt; {
-<a href=#2427 id=2427 data-nosnippet>2427</a>            <span class="comment">/*
-<a href=#2428 id=2428 data-nosnippet>2428</a>            if !name.starts_with('-') {
-<a href=#2429 id=2429 data-nosnippet>2429</a>                log::error!("{name}, {value:?}");
-<a href=#2430 id=2430 data-nosnippet>2430</a>            }
-<a href=#2431 id=2431 data-nosnippet>2431</a>            */
-<a href=#2432 id=2432 data-nosnippet>2432</a>            </span><span class="kw">return </span><span class="prelude-val">None</span>;
-<a href=#2433 id=2433 data-nosnippet>2433</a>        }
-<a href=#2434 id=2434 data-nosnippet>2434</a>    }
-<a href=#2435 id=2435 data-nosnippet>2435</a>    <span class="prelude-val">Some</span>(())
-<a href=#2436 id=2436 data-nosnippet>2436</a>}
-<a href=#2437 id=2437 data-nosnippet>2437</a>
-<a href=#2438 id=2438 data-nosnippet>2438</a><span class="doccomment">/// Parse a CSS `cursor` value into a [`CursorStyle`].
-<a href=#2439 id=2439 data-nosnippet>2439</a>///
-<a href=#2440 id=2440 data-nosnippet>2440</a>/// Supports:
-<a href=#2441 id=2441 data-nosnippet>2441</a>/// - Keywords: `auto`, `default`, `none`, `pointer`, `text`, `move`,
-<a href=#2442 id=2442 data-nosnippet>2442</a>///   `not-allowed`, `wait`, `crosshair`, `grab`, `grabbing`
-<a href=#2443 id=2443 data-nosnippet>2443</a>/// - Custom images: `url("cursor.png")`, `url("cursor.png") 8 8`
-<a href=#2444 id=2444 data-nosnippet>2444</a>/// - Fallback chains: `url("a.png"), url("b.png") 4 4, auto`
-<a href=#2445 id=2445 data-nosnippet>2445</a></span><span class="kw">fn </span>parse_cursor_value(value: <span class="kw-2">&amp;</span>CssValue, _font_size: f32) -&gt; CursorStyle {
-<a href=#2446 id=2446 data-nosnippet>2446</a>    <span class="comment">// Collect comma-separated items.
-<a href=#2447 id=2447 data-nosnippet>2447</a>    </span><span class="kw">let </span>items: Vec&lt;<span class="kw-2">&amp;</span>CssValue&gt; = <span class="kw">match </span>value {
-<a href=#2448 id=2448 data-nosnippet>2448</a>        CssValue::List(items) =&gt; items.iter().collect(),
-<a href=#2449 id=2449 data-nosnippet>2449</a>        <span class="kw">_ </span>=&gt; <span class="macro">vec!</span>[value],
-<a href=#2450 id=2450 data-nosnippet>2450</a>    };
-<a href=#2451 id=2451 data-nosnippet>2451</a>
-<a href=#2452 id=2452 data-nosnippet>2452</a>    <span class="kw">let </span><span class="kw-2">mut </span>images: Vec&lt;CustomCursor&gt; = Vec::new();
-<a href=#2453 id=2453 data-nosnippet>2453</a>    <span class="kw">let </span><span class="kw-2">mut </span>fallback: <span class="prelude-ty">Option</span>&lt;CursorKeyword&gt; = <span class="prelude-val">None</span>;
-<a href=#2454 id=2454 data-nosnippet>2454</a>
-<a href=#2455 id=2455 data-nosnippet>2455</a>    <span class="kw">for </span>item <span class="kw">in </span>items {
-<a href=#2456 id=2456 data-nosnippet>2456</a>        <span class="kw">match </span>item {
-<a href=#2457 id=2457 data-nosnippet>2457</a>            CssValue::Function(fn_name, args) <span class="kw">if </span>fn_name.eq_ignore_ascii_case(<span class="string">"url"</span>) =&gt; {
-<a href=#2458 id=2458 data-nosnippet>2458</a>                <span class="kw">let </span>source = args.iter().flatten().find_map(|v| <span class="kw">match </span>v {
-<a href=#2459 id=2459 data-nosnippet>2459</a>                    CssValue::String(s) =&gt; <span class="prelude-val">Some</span>(s.clone()),
-<a href=#2460 id=2460 data-nosnippet>2460</a>                    CssValue::Keyword(s) =&gt; <span class="prelude-val">Some</span>(s.to_string()),
-<a href=#2461 id=2461 data-nosnippet>2461</a>                    <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
-<a href=#2462 id=2462 data-nosnippet>2462</a>                });
-<a href=#2463 id=2463 data-nosnippet>2463</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(src) = source {
-<a href=#2464 id=2464 data-nosnippet>2464</a>                    <span class="comment">// Look for hotspot coordinates: two numbers after the url args.
-<a href=#2465 id=2465 data-nosnippet>2465</a>                    </span><span class="kw">let </span>hotspot = parse_cursor_hotspot(args);
-<a href=#2466 id=2466 data-nosnippet>2466</a>                    images.push(CustomCursor {
-<a href=#2467 id=2467 data-nosnippet>2467</a>                        source: src,
-<a href=#2468 id=2468 data-nosnippet>2468</a>                        hotspot,
-<a href=#2469 id=2469 data-nosnippet>2469</a>                    });
-<a href=#2470 id=2470 data-nosnippet>2470</a>                }
-<a href=#2471 id=2471 data-nosnippet>2471</a>            }
-<a href=#2472 id=2472 data-nosnippet>2472</a>            CssValue::Keyword(kw) =&gt; {
-<a href=#2473 id=2473 data-nosnippet>2473</a>                <span class="comment">// A keyword can only be the final fallback.
-<a href=#2474 id=2474 data-nosnippet>2474</a>                </span><span class="kw">if </span>images.is_empty() &amp;&amp; fallback.is_none() {
-<a href=#2475 id=2475 data-nosnippet>2475</a>                    <span class="kw">return </span>CursorStyle::Keyword(CursorKeyword::from_keyword(kw));
-<a href=#2476 id=2476 data-nosnippet>2476</a>                }
-<a href=#2477 id=2477 data-nosnippet>2477</a>                fallback = <span class="prelude-val">Some</span>(CursorKeyword::from_keyword(kw));
-<a href=#2478 id=2478 data-nosnippet>2478</a>            }
-<a href=#2479 id=2479 data-nosnippet>2479</a>            <span class="kw">_ </span>=&gt; {}
-<a href=#2480 id=2480 data-nosnippet>2480</a>        }
-<a href=#2481 id=2481 data-nosnippet>2481</a>    }
-<a href=#2482 id=2482 data-nosnippet>2482</a>
-<a href=#2483 id=2483 data-nosnippet>2483</a>    <span class="kw">if </span>images.is_empty() {
-<a href=#2484 id=2484 data-nosnippet>2484</a>        CursorStyle::Keyword(fallback.unwrap_or(CursorKeyword::Auto))
-<a href=#2485 id=2485 data-nosnippet>2485</a>    } <span class="kw">else </span>{
-<a href=#2486 id=2486 data-nosnippet>2486</a>        CursorStyle::Custom {
-<a href=#2487 id=2487 data-nosnippet>2487</a>            images,
-<a href=#2488 id=2488 data-nosnippet>2488</a>            fallback: fallback.unwrap_or(CursorKeyword::Auto),
-<a href=#2489 id=2489 data-nosnippet>2489</a>        }
-<a href=#2490 id=2490 data-nosnippet>2490</a>    }
-<a href=#2491 id=2491 data-nosnippet>2491</a>}
-<a href=#2492 id=2492 data-nosnippet>2492</a>
-<a href=#2493 id=2493 data-nosnippet>2493</a><span class="doccomment">/// Parse optional hotspot coordinates from `url()` args.
-<a href=#2494 id=2494 data-nosnippet>2494</a>///
-<a href=#2495 id=2495 data-nosnippet>2495</a>/// CSS allows `url("cursor.png") 8 8` where the two numbers are the
-<a href=#2496 id=2496 data-nosnippet>2496</a>/// hotspot x and y. Looks for two `Number` values among the args.
-<a href=#2497 id=2497 data-nosnippet>2497</a></span><span class="kw">fn </span>parse_cursor_hotspot(args: <span class="kw-2">&amp;</span>[Vec&lt;CssValue&gt;]) -&gt; <span class="prelude-ty">Option</span>&lt;(u32, u32)&gt; {
-<a href=#2498 id=2498 data-nosnippet>2498</a>    <span class="kw">let </span><span class="kw-2">mut </span>nums: Vec&lt;u32&gt; = Vec::new();
-<a href=#2499 id=2499 data-nosnippet>2499</a>    <span class="kw">for </span>group <span class="kw">in </span>args {
-<a href=#2500 id=2500 data-nosnippet>2500</a>        <span class="kw">for </span>item <span class="kw">in </span>group {
-<a href=#2501 id=2501 data-nosnippet>2501</a>            <span class="kw">if let </span>CssValue::Number(n) = item {
-<a href=#2502 id=2502 data-nosnippet>2502</a>                nums.push(<span class="kw-2">*</span>n <span class="kw">as </span>u32);
-<a href=#2503 id=2503 data-nosnippet>2503</a>            }
-<a href=#2504 id=2504 data-nosnippet>2504</a>        }
-<a href=#2505 id=2505 data-nosnippet>2505</a>    }
-<a href=#2506 id=2506 data-nosnippet>2506</a>    <span class="kw">if </span>nums.len() &gt;= <span class="number">2 </span>{
-<a href=#2507 id=2507 data-nosnippet>2507</a>        <span class="prelude-val">Some</span>((nums[<span class="number">0</span>], nums[<span class="number">1</span>]))
-<a href=#2508 id=2508 data-nosnippet>2508</a>    } <span class="kw">else </span>{
-<a href=#2509 id=2509 data-nosnippet>2509</a>        <span class="prelude-val">None
-<a href=#2510 id=2510 data-nosnippet>2510</a>    </span>}
-<a href=#2511 id=2511 data-nosnippet>2511</a>}
-<a href=#2512 id=2512 data-nosnippet>2512</a>
-<a href=#2513 id=2513 data-nosnippet>2513</a><span class="doccomment">/// Convert a CSS keyword string to a [`CursorKeyword`].
-<a href=#2514 id=2514 data-nosnippet>2514</a></span><span class="kw">impl </span>CursorKeyword {
-<a href=#2515 id=2515 data-nosnippet>2515</a>    <span class="kw">fn </span>from_keyword(kw: <span class="kw-2">&amp;</span>SmolStr) -&gt; CursorKeyword {
-<a href=#2516 id=2516 data-nosnippet>2516</a>        <span class="kw">match </span>kw.as_str() {
-<a href=#2517 id=2517 data-nosnippet>2517</a>            <span class="string">"auto" </span>=&gt; CursorKeyword::Auto,
-<a href=#2518 id=2518 data-nosnippet>2518</a>            <span class="string">"default" </span>=&gt; CursorKeyword::Default,
-<a href=#2519 id=2519 data-nosnippet>2519</a>            <span class="string">"none" </span>=&gt; CursorKeyword::None,
-<a href=#2520 id=2520 data-nosnippet>2520</a>            <span class="string">"pointer" </span>=&gt; CursorKeyword::Pointer,
-<a href=#2521 id=2521 data-nosnippet>2521</a>            <span class="string">"text" </span>=&gt; CursorKeyword::Text,
-<a href=#2522 id=2522 data-nosnippet>2522</a>            <span class="string">"move" </span>=&gt; CursorKeyword::Move,
-<a href=#2523 id=2523 data-nosnippet>2523</a>            <span class="string">"not-allowed" </span>=&gt; CursorKeyword::NotAllowed,
-<a href=#2524 id=2524 data-nosnippet>2524</a>            <span class="string">"wait" </span>=&gt; CursorKeyword::Wait,
-<a href=#2525 id=2525 data-nosnippet>2525</a>            <span class="string">"crosshair" </span>=&gt; CursorKeyword::Crosshair,
-<a href=#2526 id=2526 data-nosnippet>2526</a>            <span class="string">"grab" </span>=&gt; CursorKeyword::Grab,
-<a href=#2527 id=2527 data-nosnippet>2527</a>            <span class="string">"grabbing" </span>=&gt; CursorKeyword::Grabbing,
-<a href=#2528 id=2528 data-nosnippet>2528</a>            <span class="kw">_ </span>=&gt; CursorKeyword::Auto,
-<a href=#2529 id=2529 data-nosnippet>2529</a>        }
-<a href=#2530 id=2530 data-nosnippet>2530</a>    }
-<a href=#2531 id=2531 data-nosnippet>2531</a>}
+<a href=#2427 id=2427 data-nosnippet>2427</a>            <span class="attr">#[cfg(feature = <span class="string">"css_unknown_prop"</span>)]
+<a href=#2428 id=2428 data-nosnippet>2428</a>            </span>{
+<a href=#2429 id=2429 data-nosnippet>2429</a>                <span class="comment">// Skip vendor prefixes
+<a href=#2430 id=2430 data-nosnippet>2430</a>                </span><span class="kw">if </span>!name.starts_with(<span class="string">'-'</span>) {
+<a href=#2431 id=2431 data-nosnippet>2431</a>                    <span class="macro">log::debug!</span>(target: <span class="string">"css_unknown_prop"</span>,<span class="string">"Ignoring unknown CSS property for: {name}, {value:?}"</span>);
+<a href=#2432 id=2432 data-nosnippet>2432</a>                }
+<a href=#2433 id=2433 data-nosnippet>2433</a>            }
+<a href=#2434 id=2434 data-nosnippet>2434</a>            <span class="kw">return </span><span class="prelude-val">None</span>;
+<a href=#2435 id=2435 data-nosnippet>2435</a>        }
+<a href=#2436 id=2436 data-nosnippet>2436</a>    }
+<a href=#2437 id=2437 data-nosnippet>2437</a>    <span class="prelude-val">Some</span>(())
+<a href=#2438 id=2438 data-nosnippet>2438</a>}
+<a href=#2439 id=2439 data-nosnippet>2439</a>
+<a href=#2440 id=2440 data-nosnippet>2440</a><span class="doccomment">/// Parse a CSS `cursor` value into a [`CursorStyle`].
+<a href=#2441 id=2441 data-nosnippet>2441</a>///
+<a href=#2442 id=2442 data-nosnippet>2442</a>/// Supports:
+<a href=#2443 id=2443 data-nosnippet>2443</a>/// - Keywords: `auto`, `default`, `none`, `pointer`, `text`, `move`,
+<a href=#2444 id=2444 data-nosnippet>2444</a>///   `not-allowed`, `wait`, `crosshair`, `grab`, `grabbing`
+<a href=#2445 id=2445 data-nosnippet>2445</a>/// - Custom images: `url("cursor.png")`, `url("cursor.png") 8 8`
+<a href=#2446 id=2446 data-nosnippet>2446</a>/// - Fallback chains: `url("a.png"), url("b.png") 4 4, auto`
+<a href=#2447 id=2447 data-nosnippet>2447</a></span><span class="kw">fn </span>parse_cursor_value(value: <span class="kw-2">&amp;</span>CssValue, _font_size: f32) -&gt; CursorStyle {
+<a href=#2448 id=2448 data-nosnippet>2448</a>    <span class="comment">// Collect comma-separated items.
+<a href=#2449 id=2449 data-nosnippet>2449</a>    </span><span class="kw">let </span>items: Vec&lt;<span class="kw-2">&amp;</span>CssValue&gt; = <span class="kw">match </span>value {
+<a href=#2450 id=2450 data-nosnippet>2450</a>        CssValue::List(items) =&gt; items.iter().collect(),
+<a href=#2451 id=2451 data-nosnippet>2451</a>        <span class="kw">_ </span>=&gt; <span class="macro">vec!</span>[value],
+<a href=#2452 id=2452 data-nosnippet>2452</a>    };
+<a href=#2453 id=2453 data-nosnippet>2453</a>
+<a href=#2454 id=2454 data-nosnippet>2454</a>    <span class="kw">let </span><span class="kw-2">mut </span>images: Vec&lt;CustomCursor&gt; = Vec::new();
+<a href=#2455 id=2455 data-nosnippet>2455</a>    <span class="kw">let </span><span class="kw-2">mut </span>fallback: <span class="prelude-ty">Option</span>&lt;CursorKeyword&gt; = <span class="prelude-val">None</span>;
+<a href=#2456 id=2456 data-nosnippet>2456</a>
+<a href=#2457 id=2457 data-nosnippet>2457</a>    <span class="kw">for </span>item <span class="kw">in </span>items {
+<a href=#2458 id=2458 data-nosnippet>2458</a>        <span class="kw">match </span>item {
+<a href=#2459 id=2459 data-nosnippet>2459</a>            CssValue::Function(fn_name, args) <span class="kw">if </span>fn_name.eq_ignore_ascii_case(<span class="string">"url"</span>) =&gt; {
+<a href=#2460 id=2460 data-nosnippet>2460</a>                <span class="kw">let </span>source = args.iter().flatten().find_map(|v| <span class="kw">match </span>v {
+<a href=#2461 id=2461 data-nosnippet>2461</a>                    CssValue::String(s) =&gt; <span class="prelude-val">Some</span>(s.clone()),
+<a href=#2462 id=2462 data-nosnippet>2462</a>                    CssValue::Keyword(s) =&gt; <span class="prelude-val">Some</span>(s.to_string()),
+<a href=#2463 id=2463 data-nosnippet>2463</a>                    <span class="kw">_ </span>=&gt; <span class="prelude-val">None</span>,
+<a href=#2464 id=2464 data-nosnippet>2464</a>                });
+<a href=#2465 id=2465 data-nosnippet>2465</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(src) = source {
+<a href=#2466 id=2466 data-nosnippet>2466</a>                    <span class="comment">// Look for hotspot coordinates: two numbers after the url args.
+<a href=#2467 id=2467 data-nosnippet>2467</a>                    </span><span class="kw">let </span>hotspot = parse_cursor_hotspot(args);
+<a href=#2468 id=2468 data-nosnippet>2468</a>                    images.push(CustomCursor {
+<a href=#2469 id=2469 data-nosnippet>2469</a>                        source: src,
+<a href=#2470 id=2470 data-nosnippet>2470</a>                        hotspot,
+<a href=#2471 id=2471 data-nosnippet>2471</a>                    });
+<a href=#2472 id=2472 data-nosnippet>2472</a>                }
+<a href=#2473 id=2473 data-nosnippet>2473</a>            }
+<a href=#2474 id=2474 data-nosnippet>2474</a>            CssValue::Keyword(kw) =&gt; {
+<a href=#2475 id=2475 data-nosnippet>2475</a>                <span class="comment">// A keyword can only be the final fallback.
+<a href=#2476 id=2476 data-nosnippet>2476</a>                </span><span class="kw">if </span>images.is_empty() &amp;&amp; fallback.is_none() {
+<a href=#2477 id=2477 data-nosnippet>2477</a>                    <span class="kw">return </span>CursorStyle::Keyword(CursorKeyword::from_keyword(kw));
+<a href=#2478 id=2478 data-nosnippet>2478</a>                }
+<a href=#2479 id=2479 data-nosnippet>2479</a>                fallback = <span class="prelude-val">Some</span>(CursorKeyword::from_keyword(kw));
+<a href=#2480 id=2480 data-nosnippet>2480</a>            }
+<a href=#2481 id=2481 data-nosnippet>2481</a>            <span class="kw">_ </span>=&gt; {}
+<a href=#2482 id=2482 data-nosnippet>2482</a>        }
+<a href=#2483 id=2483 data-nosnippet>2483</a>    }
+<a href=#2484 id=2484 data-nosnippet>2484</a>
+<a href=#2485 id=2485 data-nosnippet>2485</a>    <span class="kw">if </span>images.is_empty() {
+<a href=#2486 id=2486 data-nosnippet>2486</a>        CursorStyle::Keyword(fallback.unwrap_or(CursorKeyword::Auto))
+<a href=#2487 id=2487 data-nosnippet>2487</a>    } <span class="kw">else </span>{
+<a href=#2488 id=2488 data-nosnippet>2488</a>        CursorStyle::Custom {
+<a href=#2489 id=2489 data-nosnippet>2489</a>            images,
+<a href=#2490 id=2490 data-nosnippet>2490</a>            fallback: fallback.unwrap_or(CursorKeyword::Auto),
+<a href=#2491 id=2491 data-nosnippet>2491</a>        }
+<a href=#2492 id=2492 data-nosnippet>2492</a>    }
+<a href=#2493 id=2493 data-nosnippet>2493</a>}
+<a href=#2494 id=2494 data-nosnippet>2494</a>
+<a href=#2495 id=2495 data-nosnippet>2495</a><span class="doccomment">/// Parse optional hotspot coordinates from `url()` args.
+<a href=#2496 id=2496 data-nosnippet>2496</a>///
+<a href=#2497 id=2497 data-nosnippet>2497</a>/// CSS allows `url("cursor.png") 8 8` where the two numbers are the
+<a href=#2498 id=2498 data-nosnippet>2498</a>/// hotspot x and y. Looks for two `Number` values among the args.
+<a href=#2499 id=2499 data-nosnippet>2499</a></span><span class="kw">fn </span>parse_cursor_hotspot(args: <span class="kw-2">&amp;</span>[Vec&lt;CssValue&gt;]) -&gt; <span class="prelude-ty">Option</span>&lt;(u32, u32)&gt; {
+<a href=#2500 id=2500 data-nosnippet>2500</a>    <span class="kw">let </span><span class="kw-2">mut </span>nums: Vec&lt;u32&gt; = Vec::new();
+<a href=#2501 id=2501 data-nosnippet>2501</a>    <span class="kw">for </span>group <span class="kw">in </span>args {
+<a href=#2502 id=2502 data-nosnippet>2502</a>        <span class="kw">for </span>item <span class="kw">in </span>group {
+<a href=#2503 id=2503 data-nosnippet>2503</a>            <span class="kw">if let </span>CssValue::Number(n) = item {
+<a href=#2504 id=2504 data-nosnippet>2504</a>                nums.push(<span class="kw-2">*</span>n <span class="kw">as </span>u32);
+<a href=#2505 id=2505 data-nosnippet>2505</a>            }
+<a href=#2506 id=2506 data-nosnippet>2506</a>        }
+<a href=#2507 id=2507 data-nosnippet>2507</a>    }
+<a href=#2508 id=2508 data-nosnippet>2508</a>    <span class="kw">if </span>nums.len() &gt;= <span class="number">2 </span>{
+<a href=#2509 id=2509 data-nosnippet>2509</a>        <span class="prelude-val">Some</span>((nums[<span class="number">0</span>], nums[<span class="number">1</span>]))
+<a href=#2510 id=2510 data-nosnippet>2510</a>    } <span class="kw">else </span>{
+<a href=#2511 id=2511 data-nosnippet>2511</a>        <span class="prelude-val">None
+<a href=#2512 id=2512 data-nosnippet>2512</a>    </span>}
+<a href=#2513 id=2513 data-nosnippet>2513</a>}
+<a href=#2514 id=2514 data-nosnippet>2514</a>
+<a href=#2515 id=2515 data-nosnippet>2515</a><span class="doccomment">/// Convert a CSS keyword string to a [`CursorKeyword`].
+<a href=#2516 id=2516 data-nosnippet>2516</a></span><span class="kw">impl </span>CursorKeyword {
+<a href=#2517 id=2517 data-nosnippet>2517</a>    <span class="kw">fn </span>from_keyword(kw: <span class="kw-2">&amp;</span>SmolStr) -&gt; CursorKeyword {
+<a href=#2518 id=2518 data-nosnippet>2518</a>        <span class="kw">match </span>kw.as_str() {
+<a href=#2519 id=2519 data-nosnippet>2519</a>            <span class="string">"auto" </span>=&gt; CursorKeyword::Auto,
+<a href=#2520 id=2520 data-nosnippet>2520</a>            <span class="string">"default" </span>=&gt; CursorKeyword::Default,
+<a href=#2521 id=2521 data-nosnippet>2521</a>            <span class="string">"none" </span>=&gt; CursorKeyword::None,
+<a href=#2522 id=2522 data-nosnippet>2522</a>            <span class="string">"pointer" </span>=&gt; CursorKeyword::Pointer,
+<a href=#2523 id=2523 data-nosnippet>2523</a>            <span class="string">"text" </span>=&gt; CursorKeyword::Text,
+<a href=#2524 id=2524 data-nosnippet>2524</a>            <span class="string">"move" </span>=&gt; CursorKeyword::Move,
+<a href=#2525 id=2525 data-nosnippet>2525</a>            <span class="string">"not-allowed" </span>=&gt; CursorKeyword::NotAllowed,
+<a href=#2526 id=2526 data-nosnippet>2526</a>            <span class="string">"wait" </span>=&gt; CursorKeyword::Wait,
+<a href=#2527 id=2527 data-nosnippet>2527</a>            <span class="string">"crosshair" </span>=&gt; CursorKeyword::Crosshair,
+<a href=#2528 id=2528 data-nosnippet>2528</a>            <span class="string">"grab" </span>=&gt; CursorKeyword::Grab,
+<a href=#2529 id=2529 data-nosnippet>2529</a>            <span class="string">"grabbing" </span>=&gt; CursorKeyword::Grabbing,
+<a href=#2530 id=2530 data-nosnippet>2530</a>            <span class="kw">_ </span>=&gt; CursorKeyword::Auto,
+<a href=#2531 id=2531 data-nosnippet>2531</a>        }
+<a href=#2532 id=2532 data-nosnippet>2532</a>    }
+<a href=#2533 id=2533 data-nosnippet>2533</a>}
 </code></pre></div></section></main></body></html>
