@@ -55,6 +55,16 @@ You can run Orinium using Cargo.
 cargo run
 ```
 
+### Usage
+
+Give a URL and run the command as shown below.
+
+```bash
+cargo run [URL]
+```
+
+If you leave the argument empty, the URL is set to [`resource:///test/test.html`](./resource/test/test.html) and loaded.
+
 ### Development test harness
 
 A development test harness is available at `examples/tests.rs`.
@@ -65,9 +75,6 @@ cargo run --example tests help
 
 # Parse DOM from a URL
 cargo run --example tests parse_dom https://example.com
-
-# Full rendering pipeline with a window
-cargo run --example tests simple_render https://example.com
 ```
 
 ### Web Platform Tests
