@@ -20,9 +20,7 @@ use crate::browser::Tab;
 use crate::browser::core::resource_loader::{BrowserNetworkError, BrowserResponse};
 use crate::browser::core::tab::{FetchKind, TabTask};
 use crate::browser::core::ui::chrome::{Chrome, ChromeAction, ChromeEventResult, DEVTOOLS_URL};
-use crate::browser::core::ui::{
-    FetchRequest, logical_key_to_special_event, logical_key_to_text_key,
-};
+use crate::browser::core::ui::{FetchRequest, key_to_text_event};
 use crate::engine::bridge::text::TextMeasurer;
 use crate::engine::html::ScriptingMode;
 use crate::engine::layouter::types::{Color, TextFlowStyle, TextStyle};
@@ -311,6 +309,27 @@ impl BasicChrome {
             self.dispatch(previous, PointerEvent::Leave);
         }
     }
+
+    fn blur_debug_input(&mut self) {
+        if self.debug_keyboard_focus {
+            self.debug_pane.defocus_text_input();
+            self.debug_keyboard_focus = false;
+        }
+    }
+
+    /// Ordinary editing and IME composition must target the same field.
+    fn dispatch_text_input(&self, event: InputTextEvent) -> ChromeAction {
+        let handled = if self.debug_keyboard_focus {
+            self.debug_pane.dispatch_text_input(event)
+        } else {
+            self.toolbar.url_bar.is_focused() && self.toolbar.url_bar.handle_text_input(event)
+        };
+        if handled {
+            ChromeAction::Repaint
+        } else {
+            ChromeAction::None
+        }
+    }
 }
 
 impl Default for BasicChrome {
@@ -584,9 +603,6 @@ impl Chrome for BasicChrome {
             // reach the browsed tab. Only the debug pane (and a press that
             // started there) is handled by the chrome.
             if !inside && !self.debug_press_active {
-                if matches!(event, PointerEvent::Down { .. }) {
-                    self.debug_keyboard_focus = false;
-                }
                 return ChromeEventResult::none();
             }
 
@@ -603,8 +619,15 @@ impl Chrome for BasicChrome {
                 }
                 PointerEvent::Down { .. } => {
                     self.debug_press_active = inside;
-                    self.debug_keyboard_focus = inside;
-                    self.debug_pane.handle_mouse_input(px, py, state);
+                    self.toolbar.url_bar.set_focused(false);
+                    let (_, focused) = self.debug_pane.handle_mouse_input(px, py, state);
+                    self.debug_keyboard_focus = focused;
+                    if focused {
+                        return ChromeEventResult {
+                            consumed: true,
+                            action: ChromeAction::EnableIme,
+                        };
+                    }
                 }
                 _ => {
                     self.debug_press_active = false;
@@ -635,7 +658,10 @@ impl Chrome for BasicChrome {
         // A press on a chrome element takes keyboard focus away from the
         // devtools pane.
         if matches!(event, PointerEvent::Down { .. }) {
-            self.debug_keyboard_focus = false;
+            self.blur_debug_input();
+            if hit != ChromeHit::UrlBar {
+                self.toolbar.url_bar.set_focused(false);
+            }
         }
 
         // Custom nodes (including the URL bar) expect content-box coordinates.
@@ -727,66 +753,28 @@ impl Chrome for BasicChrome {
     }
 
     fn key_event(&mut self, event: &KeyEvent, ctrl: bool) -> ChromeAction {
-        if self.debug_keyboard_focus {
-            let special = logical_key_to_special_event(&event.logical_key, ctrl);
-            let key = logical_key_to_text_key(&event.logical_key);
-            let handled = if let Some(special) = special {
-                self.debug_pane.dispatch_text_input(special)
-            } else if let Some(key) = key {
-                self.debug_pane
-                    .dispatch_text_input(InputTextEvent::Key(key))
-            } else if !ctrl && !self.debug_pane.is_text_input_composing() {
-                event.text.as_ref().is_some_and(|text| {
-                    self.debug_pane
-                        .dispatch_text_input(InputTextEvent::Insert(text.to_string()))
-                })
-            } else {
-                false
-            };
-            return if handled {
-                ChromeAction::Repaint
-            } else {
-                ChromeAction::None
-            };
-        }
-
-        if let winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter) = &event.logical_key {
+        let composing = if self.debug_keyboard_focus {
+            self.debug_pane.is_text_input_composing()
+        } else {
+            self.toolbar.url_bar.is_composing()
+        };
+        let Some(input) =
+            key_to_text_event(&event.logical_key, event.text.as_deref(), ctrl, composing)
+        else {
+            return ChromeAction::None;
+        };
+        if !self.debug_keyboard_focus && input == InputTextEvent::Enter {
             let url = self.toolbar.url_bar.state().value;
-            self.toolbar
-                .url_bar
-                .handle_text_input(InputTextEvent::Enter);
-            match Url::parse(&url).or_else(|_| Url::parse(&format!("https://{url}"))) {
+            self.toolbar.url_bar.handle_text_input(input);
+            return match Url::parse(&url).or_else(|_| Url::parse(&format!("https://{url}"))) {
                 Ok(url) => ChromeAction::Navigate(url),
                 Err(_) => {
                     log::warn!("Ignoring invalid URL entered in address bar: {}", url);
                     ChromeAction::Repaint
                 }
-            }
-        } else {
-            let special = logical_key_to_special_event(&event.logical_key, ctrl);
-            let key = logical_key_to_text_key(&event.logical_key);
-            let handled = if let Some(special) = special {
-                self.toolbar.url_bar.handle_text_input(special)
-            } else if let Some(key) = key {
-                self.toolbar
-                    .url_bar
-                    .handle_text_input(InputTextEvent::Key(key))
-            } else if !ctrl && !self.toolbar.url_bar.is_composing() {
-                event.text.as_ref().is_some_and(|text| {
-                    self.toolbar
-                        .url_bar
-                        .handle_text_input(InputTextEvent::Insert(text.to_string()))
-                })
-            } else {
-                false
             };
-
-            if handled {
-                ChromeAction::Repaint
-            } else {
-                ChromeAction::None
-            }
         }
+        self.dispatch_text_input(input)
     }
 
     fn ime_event(&mut self, event: &Ime) -> ChromeAction {
@@ -797,11 +785,7 @@ impl Chrome for BasicChrome {
             Ime::Enabled => return ChromeAction::None,
         };
 
-        if self.toolbar.url_bar.handle_text_input(event) {
-            ChromeAction::Repaint
-        } else {
-            ChromeAction::None
-        }
+        self.dispatch_text_input(event)
     }
 
     fn on_devtools_response(&mut self, id: u64, result: String) {
@@ -810,7 +794,7 @@ impl Chrome for BasicChrome {
 
     fn blur(&mut self) {
         self.toolbar.url_bar.set_focused(false);
-        self.debug_keyboard_focus = false;
+        self.blur_debug_input();
     }
 
     fn needs_repaint(&self) -> bool {
@@ -1204,6 +1188,104 @@ mod tests {
             cursor_to(rig, rig.rects.devtools.x + 1.0, rig.rects.devtools.y + 1.0);
             press_left(rig);
             release_left(rig);
+        }
+
+        #[test]
+        fn page_input_enables_ime_until_focus_moves_away() {
+            let mut rig = rig(r#"<input type="text">"#, "");
+            let y = rig.rects.toolbar.height + 14.0;
+            cursor_to(&mut rig, 30.0, y);
+            assert_eq!(
+                press_left(&mut rig),
+                BrowserCommand::SetImeAllowed {
+                    allowed: true,
+                    position: (30.0, y as f64),
+                }
+            );
+            cursor_to(&mut rig, 400.0, y);
+            assert!(!matches!(
+                release_left(&mut rig),
+                BrowserCommand::SetImeAllowed { .. }
+            ));
+
+            let (layout, info) = rig.ui.active_tab().unwrap().layout_and_info().unwrap();
+            let path = crate::engine::input::hit_test(layout, info, 30.0, 14.0);
+            let input = Arc::clone(crate::engine::input::hit_custom_node(&path).unwrap());
+            assert!(input.is_focused());
+            rig.ui.handle_ime_input(Ime::Enabled);
+            rig.ui
+                .handle_ime_input(Ime::Preedit("にほん".into(), Some((9, 9))));
+            assert!(input.is_composing());
+            assert_eq!(input.value().as_deref(), Some(""));
+            rig.ui.handle_ime_input(Ime::Preedit(String::new(), None));
+            rig.ui.handle_ime_input(Ime::Commit("日本".into()));
+            rig.ui.handle_ime_input(Ime::Disabled);
+            assert_eq!(input.value().as_deref(), Some("日本"));
+
+            rig.ui.handle_ime_input(Ime::Preedit("ご".into(), None));
+            assert!(matches!(
+                press_left(&mut rig),
+                BrowserCommand::SetImeAllowed { allowed: false, .. }
+            ));
+            assert!(!input.is_focused());
+            assert!(!input.is_composing());
+            rig.ui.handle_ime_input(Ime::Commit("語".into()));
+            assert_eq!(input.value().as_deref(), Some("日本"));
+        }
+
+        #[test]
+        fn ime_follows_focus_between_url_bar_devtools_and_page() {
+            let mut rig = rig("<input>", r#"<input value="dev">"#);
+            open_debug_pane(&mut rig);
+            let bar = rig.rects.url_bar;
+            let y = rig.rects.toolbar.height + 14.0;
+            rig.ui.renderer.chrome.sync_url(Some("url"));
+            cursor_to(&mut rig, bar.x + 100.0, bar.y + 5.0);
+            assert!(matches!(
+                press_left(&mut rig),
+                BrowserCommand::SetImeAllowed { allowed: true, .. }
+            ));
+            release_left(&mut rig);
+            rig.ui.handle_ime_input(Ime::Commit("一".into()));
+
+            cursor_to(&mut rig, W / 2.0 + 100.0, y);
+            assert!(matches!(
+                press_left(&mut rig),
+                BrowserCommand::SetImeAllowed { allowed: true, .. }
+            ));
+            assert!(!matches!(
+                release_left(&mut rig),
+                BrowserCommand::SetImeAllowed { .. }
+            ));
+            rig.ui.handle_ime_input(Ime::Preedit("に".into(), None));
+            rig.ui.handle_ime_input(Ime::Commit("二".into()));
+            let mut commands = Vec::new();
+            rig.ui.renderer.chrome.draw(&mut commands, W, H);
+            for expected in ["url一", "dev二"] {
+                assert!(
+                    commands.iter().any(|cmd| matches!(cmd,
+                    DrawCommand::DrawText { text, .. } if text == expected)),
+                    "missing {expected}"
+                );
+            }
+
+            cursor_to(&mut rig, 30.0, y);
+            assert!(matches!(
+                press_left(&mut rig),
+                BrowserCommand::SetImeAllowed { allowed: true, .. }
+            ));
+            release_left(&mut rig);
+            assert!(!rig.ui.renderer.chrome.accepts_text_input());
+            rig.ui.handle_ime_input(Ime::Commit("三".into()));
+            let (layout, info) = rig.ui.active_tab().unwrap().layout_and_info().unwrap();
+            let path = crate::engine::input::hit_test(layout, info, 30.0, 14.0);
+            assert_eq!(
+                crate::engine::input::hit_custom_node(&path)
+                    .unwrap()
+                    .value()
+                    .as_deref(),
+                Some("三")
+            );
         }
 
         #[test]

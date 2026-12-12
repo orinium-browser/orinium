@@ -609,6 +609,8 @@ impl Tab {
         }
     }
 
+    /// Returns (needs repaint, focused a text input on this press).
+    /// Releases leave keyboard focus unchanged.
     pub fn handle_mouse_input(&mut self, px: f32, py: f32, state: ElementState) -> (bool, bool) {
         // Hit-test the content area, dispatch the pointer event to custom
         // nodes, and remember which DOM element the press/release landed on.
@@ -620,6 +622,7 @@ impl Tab {
         let dom_id = crate::engine::input::hit_dom_id(&path);
 
         let mut repaint = false;
+        let mut input_focused = false;
 
         match state {
             ElementState::Pressed => {
@@ -638,8 +641,7 @@ impl Tab {
                     }
                 });
 
-                let input_focused =
-                    crate::engine::input::focus_text_input(info, input_target.as_ref());
+                input_focused = crate::engine::input::focus_text_input(info, input_target.as_ref());
 
                 // Text inputs consume presses to position the caret, but
                 // clicking one must still dismiss another control's popup.
@@ -695,10 +697,8 @@ impl Tab {
             }
         }
 
-        let (move_repaint, move_focused) = self.handle_pointer_move(px, py);
-        repaint |= move_repaint;
-
-        (repaint, move_focused)
+        repaint |= self.handle_pointer_move(px, py).0;
+        (repaint, input_focused)
     }
 
     /// Dispatches a pointer move and updates hover state without touching
@@ -708,7 +708,7 @@ impl Tab {
     pub fn handle_pointer_move(&mut self, px: f32, py: f32) -> (bool, bool) {
         let move_path = self.hit_test(px, py);
 
-        let input_focused =
+        let move_consumed =
             crate::engine::input::dispatch_pointer(&move_path, PointerEvent::Move { x: px, y: py });
 
         let previous = self.hovered.as_ref();
@@ -732,7 +732,7 @@ impl Tab {
             }
         }
 
-        (repaint, input_focused)
+        (repaint, move_consumed)
     }
 
     /// Clears pointer interaction state when the pointer leaves the content.
