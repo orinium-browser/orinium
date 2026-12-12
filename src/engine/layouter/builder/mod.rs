@@ -553,8 +553,9 @@ pub fn build_layout_and_info_from_snapshot(
             let parent_text_style = text_style.clone();
             let parent_text_flow_style = text_flow_style;
 
-            // Inherit container visibility
+            // Inherited properties stored on the container.
             container_style.visibility = parent_container_style.visibility;
+            container_style.object_position = parent_container_style.object_position;
 
             // Collect CSS candidates.
             perf_scope!(css_match);
@@ -1023,12 +1024,16 @@ pub fn build_layout_and_info_from_snapshot(
             }) = svg_content.as_ref()
                 && *vbw > 0.0
                 && *vbh > 0.0
-                && matches!(style.size.height, LengthOrAuto::Auto)
-                && let Some(width) = style.size.width.clone().length()
-                && let Length::Px(width_px) = width
-                && width_px > 0.0
             {
-                style.size.height = LengthOrAuto::Length(Length::Px(width_px * *vbh / *vbw));
+                if container_style.aspect_ratio.is_some_and(|r| r.auto) {
+                    style.aspect_ratio = Some(ui_layout::AspectRatio::new(*vbw / *vbh));
+                } else if style.aspect_ratio.is_none()
+                    && matches!(style.size.height, LengthOrAuto::Auto)
+                    && let LengthOrAuto::Length(Length::Px(width_px)) = style.size.width
+                    && width_px > 0.0
+                {
+                    style.size.height = LengthOrAuto::Length(Length::Px(width_px * *vbh / *vbw));
+                }
             }
 
             // An `<svg>` has no layout children; capture this early so it can
@@ -1099,7 +1104,14 @@ pub fn build_layout_and_info_from_snapshot(
                 });
 
                 if node.preserves_intrinsic_aspect_ratio() {
+                    // In `auto <ratio>` the author ratio is a fallback until
+                    // decoding supplies the image's natural ratio.
+                    if container_style.aspect_ratio.is_some_and(|r| r.auto) {
+                        style.aspect_ratio = None;
+                    }
                     apply_intrinsic_ratio(&mut style, &parent_style, node.intrinsic_size());
+                } else if style.aspect_ratio.is_some() {
+                    style.size.auto_behavior = AutoSizeBehavior::Fill;
                 }
                 let bridge = CustomNodeBridge::new_content(Arc::clone(&node), &style);
                 let container_opacity = container_style.opacity;
@@ -2365,7 +2377,7 @@ fn apply_intrinsic_ratio(style: &mut Style, parent: &Style, intrinsic: ContentSi
         // a ratio alone would stretch it to the containing block's width.
         let s = &style.spacing;
         match (constrain_width, constrain_height) {
-            (true, false) => {
+            (_, false) if constrain_width || style.aspect_ratio.is_some() => {
                 let edges = [
                     &s.padding_left,
                     &s.padding_right,
@@ -2396,7 +2408,9 @@ fn apply_intrinsic_ratio(style: &mut Style, parent: &Style, intrinsic: ContentSi
         size.height =
             LengthOrAuto::Length(Length::Min(Box::new(height.clone()), Box::new(max.clone())));
     }
-    style.aspect_ratio = Some(ui_layout::AspectRatio::new(ratio));
+    style
+        .aspect_ratio
+        .get_or_insert(ui_layout::AspectRatio::new(ratio));
     size.auto_behavior = AutoSizeBehavior::Fill;
 
     // Grid's default alignment for items with an intrinsic ratio is start.

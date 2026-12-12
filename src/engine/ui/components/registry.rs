@@ -193,10 +193,12 @@ impl CustomNodeFactory for ImageFactory {
             .and_then(|source| ctx.images.get(&source))
             .cloned()
             .map(ImageElement::Image);
-        Some(Arc::new(ImageComponent::new(
+        Some(Arc::new(ImageComponent {
             image,
-            (ctx.get_attr)("alt").unwrap_or_default(),
-        )))
+            alt: (ctx.get_attr)("alt").unwrap_or_default(),
+            object_fit: ctx.container_style.object_fit,
+            object_position: ctx.container_style.object_position,
+        }))
     }
 }
 

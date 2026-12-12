@@ -4,7 +4,9 @@ use smol_str::SmolStr;
 
 use crate::engine::css::values::{CssValue, Unit};
 use crate::engine::layouter::builder::css_resolve::parse_grid_template;
-use crate::engine::layouter::types::{CursorKeyword, CursorStyle, CustomCursor};
+use crate::engine::layouter::types::{
+    CssAspectRatio, CursorKeyword, CursorStyle, CustomCursor, ObjectFit,
+};
 use crate::engine::renderer_model::AffineTransform;
 
 use ui_layout::{
@@ -71,6 +73,38 @@ static DEFAULT_STYLE: LazyLock<Style> = LazyLock::new(Style::default);
 static DEFAULT_CONTAINER_STYLE: LazyLock<ContainerStyle> = LazyLock::new(ContainerStyle::default);
 static DEFAULT_TEXT_STYLE: LazyLock<TextStyle> = LazyLock::new(TextStyle::default);
 static DEFAULT_TEXT_FLOW_STYLE: LazyLock<TextFlowStyle> = LazyLock::new(TextFlowStyle::default);
+
+/// Parses the ratio and optional leading or trailing `auto` in `aspect-ratio`.
+fn parse_aspect_ratio(value: &CssValue, flow: &TextFlowStyle) -> Option<CssAspectRatio> {
+    let values = match value {
+        CssValue::List(values) => values.as_slice(),
+        value => std::slice::from_ref(value),
+    };
+    let (auto, ratio) = match values {
+        [CssValue::Keyword(key), rest @ ..] if key.eq_ignore_ascii_case("auto") => (true, rest),
+        [rest @ .., CssValue::Keyword(key)] if key.eq_ignore_ascii_case("auto") => (true, rest),
+        _ => (false, values),
+    };
+    let number = |v: &CssValue| {
+        if !matches!(v, CssValue::Number(_) | CssValue::Function(..)) {
+            return None;
+        }
+        match resolve_calc_value("aspect-ratio", v, flow)? {
+            CalcValue::Number(n) if n.is_finite() && n >= 0.0 => Some(n),
+            _ => None,
+        }
+    };
+    let (numerator, denominator) = match ratio {
+        [w] => (number(w)?, 1.0),
+        [w, CssValue::Keyword(slash), h] if slash == "/" => (number(w)?, number(h)?),
+        _ => return None,
+    };
+    Some(CssAspectRatio {
+        auto,
+        numerator,
+        denominator,
+    })
+}
 
 pub fn blockify_out_of_flow_positioned(style: &mut Style) {
     if style.position.kind.is_out_of_flow()
@@ -1891,6 +1925,51 @@ pub fn apply_declaration(
         }
         ("max-height", _) => {
             style.size.max_height = resolve_css_len_auto(name, value, text_flow_style)?;
+        }
+        ("aspect-ratio", _) => {
+            apply_property!(
+                aspect_ratio,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                match value {
+                    CssValue::Keyword(k) if k.eq_ignore_ascii_case("auto") => None,
+                    _ => Some(parse_aspect_ratio(value, text_flow_style)?),
+                }
+            );
+            style.aspect_ratio = container_style
+                .aspect_ratio
+                .and_then(CssAspectRatio::preferred);
+        }
+        ("object-fit", _) => {
+            apply_property!(
+                object_fit,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                CssValue::Keyword(k),
+                match k.to_ascii_lowercase().as_str() {
+                    "fill" => ObjectFit::Fill,
+                    "contain" => ObjectFit::Contain,
+                    "cover" => ObjectFit::Cover,
+                    "none" => ObjectFit::None,
+                    "scale-down" => ObjectFit::ScaleDown,
+                    _ => return None,
+                }
+            );
+        }
+        ("object-position", _) => {
+            // Unlike background-position, object-position is inherited and
+            // only accepts a single position.
+            container_style.object_position = match value {
+                CssValue::Keyword(k) if k == "initial" => DEFAULT_CONTAINER_STYLE.object_position,
+                CssValue::Keyword(k) if k == "inherit" || k == "unset" => {
+                    parent_container_style.object_position
+                }
+                _ => super::background::parse_object_position(value, text_flow_style.font_size)?,
+            };
         }
 
         /* ======================

@@ -964,6 +964,12 @@ impl MediaEvaluator {
 
 struct SupportsEvaluator;
 
+/// Query the same declaration parser used by stylesheet `@supports` rules.
+pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
+    resolve_inline_value(value)
+        .is_some_and(|value| SupportsEvaluator::is_supported(property, &value))
+}
+
 impl SupportsEvaluator {
     /// Dispatch on the `AtQuery` AST variant.
     fn evaluate(query: &AtQuery) -> bool {

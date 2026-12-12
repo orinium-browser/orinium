@@ -7,9 +7,9 @@ use ui_layout::{
 
 use crate::engine::layouter::text_layouter::TextFlowLayouter;
 use crate::engine::layouter::types::{
-    Background, BackgroundDimension, BackgroundImage, BackgroundOffset, BackgroundPositionAxis,
-    BackgroundRepeat, BackgroundSize, BorderRadius, ClipPath, Color, ContainerStyle, CornerRadius,
-    InfoNode, NodeKind, TextDecoration, TextFlowStyle, TextStyle, Visibility,
+    Background, BackgroundDimension, BackgroundImage, BackgroundPositionAxis, BackgroundRepeat,
+    BackgroundSize, BorderRadius, ClipPath, Color, ContainerStyle, CornerRadius, InfoNode,
+    NodeKind, ObjectFit, TextDecoration, TextFlowStyle, TextStyle, Visibility,
 };
 use crate::engine::renderer_model::draw_command::{Brush, DrawCommand, FillRule, Paint};
 use crate::engine::renderer_model::geom::AffineTransform;
@@ -673,14 +673,15 @@ fn resolve_background_image_size(
     match size {
         BackgroundSize::Auto => (intrinsic_width, intrinsic_height),
         BackgroundSize::Contain | BackgroundSize::Cover => {
-            let width_scale = area_width / intrinsic_width;
-            let height_scale = area_height / intrinsic_height;
-            let scale = if matches!(size, BackgroundSize::Contain) {
-                width_scale.min(height_scale)
+            let fit = if size == BackgroundSize::Contain {
+                ObjectFit::Contain
             } else {
-                width_scale.max(height_scale)
+                ObjectFit::Cover
             };
-            (intrinsic_width * scale, intrinsic_height * scale)
+            fit.fitted_size(
+                (intrinsic_width, intrinsic_height),
+                (area_width, area_height),
+            )
         }
         BackgroundSize::Explicit { width, height } => {
             let width = resolve_background_dimension(width, area_width);
@@ -696,18 +697,7 @@ fn resolve_background_image_size(
 }
 
 fn resolve_background_axis(area: f32, image: f32, position: BackgroundPositionAxis) -> f32 {
-    let available = area - image;
-    let length_offset = |offset| match offset {
-        BackgroundOffset::Zero => 0.0,
-        BackgroundOffset::Length(value) => value,
-        BackgroundOffset::Percent(value) => area * value,
-    };
-    match position {
-        BackgroundPositionAxis::Start(BackgroundOffset::Percent(value)) => available * value,
-        BackgroundPositionAxis::Start(offset) => length_offset(offset),
-        BackgroundPositionAxis::Center(offset) => available * 0.5 + length_offset(offset),
-        BackgroundPositionAxis::End(offset) => available - length_offset(offset),
-    }
+    position.resolve(area - image, area)
 }
 
 fn background_tile_positions(base: f32, tile: f32, area: f32, repeat: bool) -> Vec<f32> {
@@ -1955,6 +1945,7 @@ mod tests {
 
     #[test]
     fn scratch_background_image_geometry_is_resolved() {
+        use crate::engine::layouter::types::BackgroundOffset;
         let (width, height) = resolve_background_image_size(
             1200.0,
             600.0,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::renderer_model::{Brush, DrawCommand, Image, rect_path};
 
 use crate::engine::layouter::types::{
     Background, BackgroundDimension, BackgroundImage, BackgroundLayer, BackgroundPosition,
@@ -609,4 +610,143 @@ fn cursor_unknown_keyword_falls_back_to_auto() {
     let css = declaration_value("cursor: unknown-value;");
     let cs = apply_container_property("cursor", css);
     assert_eq!(cs.cursor, CursorStyle::Keyword(CursorKeyword::Auto));
+}
+
+#[test]
+fn css_aspect_ratio_derives_only_an_auto_dimension() {
+    let (mut layout, _) = layout_and_info_for(
+        r#"<div style="width:160px;aspect-ratio:16/9"></div>
+           <div style="height:60px;aspect-ratio:1.5"></div>
+           <div style="width:80px;height:50px;aspect-ratio:1"></div>
+           <div style="width:120px;aspect-ratio:auto 3 / 2"></div>"#,
+        "body { margin:0 }",
+    );
+    ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+    let sizes: Vec<_> = body_layout_children(&layout)
+        .iter()
+        .filter_map(LayoutChild::node)
+        .map(|n| (n.layout_box.width_box(), n.layout_box.height_box()))
+        .collect();
+    assert_eq!(
+        sizes,
+        [(160.0, 90.0), (90.0, 60.0), (80.0, 50.0), (120.0, 80.0)]
+    );
+}
+
+#[test]
+fn img_prefers_a_declared_ratio_unless_auto_selects_the_decoded_image() {
+    let image = Image::from_rgba(200, 100, vec![255; 200 * 100 * 4]).unwrap();
+    let images = HashMap::from([("x.png".to_string(), image)]);
+    for (src, style, expected) in [
+        ("x.png", "width:120px;aspect-ratio:1", (120.0, 120.0)),
+        ("x.png", "height:90px;aspect-ratio:4 / 3", (120.0, 90.0)),
+        ("x.png", "aspect-ratio:4 / 3", (200.0, 150.0)),
+        ("x.png", "width:120px;aspect-ratio:auto 1", (120.0, 60.0)),
+        (
+            "x.png",
+            "width:120px;aspect-ratio:1 / 1 auto",
+            (120.0, 60.0),
+        ),
+        ("x.png", "width:120px;aspect-ratio:0/1", (120.0, 60.0)),
+        (
+            "missing.png",
+            "width:120px;aspect-ratio:auto 1",
+            (120.0, 120.0),
+        ),
+    ] {
+        let (mut layout, _) = layout_and_info_with_images(
+            &format!(r#"<img src="{src}" style="{style}"><p>end</p>"#),
+            "img { display: inline-block }",
+            &images,
+        );
+        ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+        let img = body_layout_children(&layout)[0].node().unwrap();
+        assert_eq!(
+            (img.layout_box.width_box(), img.layout_box.height_box()),
+            expected,
+            "{src} {style}"
+        );
+    }
+}
+
+#[test]
+fn object_fit_and_position_affect_paint_without_resizing_the_image_box() {
+    let image = Image::from_rgba(80, 40, vec![255; 80 * 40 * 4]).unwrap();
+    let images = HashMap::from([("x.png".to_string(), image)]);
+    for (style, expected, clip) in [
+        ("", rect_path(0.0, 0.0, 100.0, 100.0), false),
+        (
+            "object-fit:contain",
+            rect_path(0.0, 25.0, 100.0, 50.0),
+            false,
+        ),
+        (
+            "object-fit:contain;object-position:bottom",
+            rect_path(0.0, 50.0, 100.0, 50.0),
+            false,
+        ),
+        (
+            "object-fit:cover",
+            rect_path(-50.0, 0.0, 200.0, 100.0),
+            true,
+        ),
+        (
+            "object-fit:cover;object-position:75% 0",
+            rect_path(-75.0, 0.0, 200.0, 100.0),
+            true,
+        ),
+        (
+            "object-fit:none;object-position:bottom 5px right 2px",
+            rect_path(18.0, 55.0, 80.0, 40.0),
+            false,
+        ),
+        (
+            "object-fit:none;object-position:calc(100% - 2px) 50%",
+            rect_path(18.0, 30.0, 80.0, 40.0),
+            false,
+        ),
+        (
+            "object-fit:scale-down",
+            rect_path(10.0, 30.0, 80.0, 40.0),
+            false,
+        ),
+        (
+            "object-fit:fill;object-position:10px -5px",
+            rect_path(10.0, -5.0, 100.0, 100.0),
+            true,
+        ),
+    ] {
+        let (mut layout, info) = layout_and_info_with_images(
+            r#"<img src="x.png"><p>end</p>"#,
+            &format!("img {{ display:inline-block; width:100px; aspect-ratio:1; {style} }}"),
+            &images,
+        );
+        ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+        let img = body_layout_children(&layout)[0].node().unwrap();
+        assert_eq!(
+            (img.layout_box.width_box(), img.layout_box.height_box()),
+            (100.0, 100.0),
+            "{style}"
+        );
+        let mut commands = Vec::new();
+        generate_draw_commands(&mut commands, &layout, &info, (800.0, 600.0));
+        let (i, path) = commands
+            .iter()
+            .enumerate()
+            .find_map(|(i, cmd)| match cmd {
+                DrawCommand::Fill { path, paint, .. } if matches!(paint.brush, Brush::Image(_)) => {
+                    Some((i, path))
+                }
+                _ => None,
+            })
+            .expect("image fill");
+        assert_eq!(path, &expected, "{style}");
+        if clip {
+            assert!(
+                matches!(&commands[i-1], DrawCommand::PushClip { path, .. } if *path == rect_path(0.0,0.0,100.0,100.0)),
+                "{style}"
+            );
+            assert!(matches!(commands[i + 1], DrawCommand::PopClip), "{style}");
+        }
+    }
 }

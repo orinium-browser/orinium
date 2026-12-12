@@ -10,8 +10,8 @@ use crate::engine::animation::{AnimatedOverrides, AnimationRuntime};
 use crate::engine::bridge::audio::AudioSinkFactory;
 use crate::engine::image_decoder::ImageDecoder;
 use crate::engine::layouter::types::{
-    Color, ColorScheme, ContainerStyle, CursorKeyword, CursorStyle, FontStyle, TextAlign,
-    TextFlowStyle, TextStyle, Visibility, WhiteSpace,
+    BackgroundOffset, BackgroundPositionAxis, Color, ColorScheme, ContainerStyle, CursorKeyword,
+    CursorStyle, FontStyle, ObjectFit, TextAlign, TextFlowStyle, TextStyle, Visibility, WhiteSpace,
 };
 use crate::engine::{
     css::{
@@ -3092,6 +3092,31 @@ fn container_overflow(info: &NodeKind, horizontal: bool) -> String {
 }
 
 fn push_container_computed(declarations: &mut Vec<(String, String)>, style: &ContainerStyle) {
+    let ratio = style.aspect_ratio.map_or_else(
+        || "auto".to_owned(),
+        |r| {
+            let prefix = if r.auto { "auto " } else { "" };
+            format!("{prefix}{} / {}", r.numerator, r.denominator)
+        },
+    );
+    declarations.push(("aspect-ratio".into(), ratio));
+    let fit = match style.object_fit {
+        ObjectFit::Fill => "fill",
+        ObjectFit::Contain => "contain",
+        ObjectFit::Cover => "cover",
+        ObjectFit::None => "none",
+        ObjectFit::ScaleDown => "scale-down",
+    };
+    declarations.push(("object-fit".into(), fit.into()));
+    let position = style.object_position;
+    declarations.push((
+        "object-position".into(),
+        format!(
+            "{} {}",
+            css_object_axis(position.x),
+            css_object_axis(position.y)
+        ),
+    ));
     declarations.push(("opacity".into(), css_opacity(style.opacity)));
     declarations.push(("visibility".into(), css_visibility(style.visibility)));
     declarations.push((
@@ -3113,6 +3138,30 @@ fn push_container_computed(declarations: &mut Vec<(String, String)>, style: &Con
         && color.3 > 0
     {
         declarations.push(("background-color".into(), css_color(&color)));
+    }
+}
+
+fn css_object_axis(axis: BackgroundPositionAxis) -> String {
+    let (base, sign, offset) = match axis {
+        BackgroundPositionAxis::Start(offset) => (0.0, 1.0, offset),
+        BackgroundPositionAxis::Center(offset) => (50.0, 1.0, offset),
+        BackgroundPositionAxis::End(offset) => (100.0, -1.0, offset),
+    };
+    let (fraction, px) = match offset {
+        BackgroundOffset::Zero => (0.0, 0.0),
+        BackgroundOffset::Percent(f) => (f, 0.0),
+        BackgroundOffset::Length(px) => (0.0, px),
+        BackgroundOffset::Calc { fraction, px } => (fraction, px),
+    };
+    let percent = base + sign * fraction * 100.0;
+    let px = sign * px;
+    if px == 0.0 {
+        format!("{percent}%")
+    } else if percent == 0.0 {
+        css_px(px)
+    } else {
+        let op = if px < 0.0 { "-" } else { "+" };
+        format!("calc({percent}% {op} {}px)", px.abs())
     }
 }
 
@@ -3963,7 +4012,9 @@ mod tests {
         webview.tick();
         webview.viewport = (800.0, 600.0);
         webview.on_html_fetched(
-            r#"<img id="photo" src="photo.png" width="120">"#.to_string(),
+            r#"<img id="photo" src="photo.png" width="120">
+               <img id="fallback" src="photo.png" width="120" style="aspect-ratio:auto 1 / 1">"#
+                .to_string(),
             Url::parse("https://example.test/").unwrap(),
         );
         webview.rebuild_styles_and_layout();
@@ -3972,6 +4023,10 @@ mod tests {
             |wv| wv.layout_and_info.is_some() && !wv.layout_pending,
             "the placeholder layout",
         );
+        let fallback = dom_id_for_attribute(&mut webview, "id", "fallback");
+        let params = format!(r#"{{"domId":{fallback}}}"#);
+        let model = webview.inspect("getBoxModel", &params).unwrap();
+        assert_eq!(model["model"]["content"], json!([120.0, 120.0]));
 
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(4, 3)
@@ -3986,11 +4041,48 @@ mod tests {
             "the decoded image layout",
         );
 
+        let model = webview.inspect("getBoxModel", &params).unwrap();
+        assert_eq!(model["model"]["content"], json!([120.0, 90.0]));
         let id = dom_id_for_attribute(&mut webview, "id", "photo");
         let model = webview
             .inspect("getBoxModel", &format!(r#"{{"domId":{id}}}"#))
             .unwrap();
         assert_eq!(model["model"]["content"], json!([120.0, 90.0]));
+    }
+
+    #[test]
+    fn computed_image_style_keeps_the_declared_ratio_and_inherited_position() {
+        let mut webview = WebView::default();
+        webview.tick();
+        webview.viewport = (800.0, 600.0);
+        webview.on_html_fetched(
+            r#"<div style="object-position:right 10px bottom 5%;object-fit:none">
+                 <img style="width:120px;aspect-ratio:auto 4/3;object-fit:cover">
+               </div>"#
+                .to_string(),
+            Url::parse("https://example.test/").unwrap(),
+        );
+        webview.rebuild_styles_and_layout();
+        pump_until(
+            &mut webview,
+            |wv| wv.layout_and_info.is_some() && !wv.layout_pending,
+            "the image layout",
+        );
+        let (layout, info) = webview.layout_and_info().unwrap();
+        fn find_image(layout: &LayoutNode, info: &InfoNode) -> Option<Vec<(String, String)>> {
+            if matches!(info.kind, NodeKind::Custom { .. }) {
+                return Some(computed_style_declarations(layout, info));
+            }
+            layout
+                .children
+                .iter()
+                .zip(&info.children)
+                .find_map(|(child, info)| find_image(child.node()?, info))
+        }
+        let properties: HashMap<_, _> = find_image(layout, info).unwrap().into_iter().collect();
+        assert_eq!(properties["aspect-ratio"], "auto 4 / 3");
+        assert_eq!(properties["object-fit"], "cover");
+        assert_eq!(properties["object-position"], "calc(100% - 10px) 95%");
     }
 
     #[test]

@@ -374,16 +374,67 @@ pub enum BackgroundSize {
     },
 }
 
-/// An offset following an edge keyword in `background-position`.
+/// A specified CSS ratio, retained separately from an image's natural ratio.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CssAspectRatio {
+    /// With `auto <ratio>`, a decoded image prefers its natural ratio.
+    pub auto: bool,
+    pub numerator: f32,
+    pub denominator: f32,
+}
+
+impl CssAspectRatio {
+    /// Zero in either component makes the preferred ratio behave as auto.
+    pub(crate) fn preferred(self) -> Option<ui_layout::AspectRatio> {
+        let ratio = self.numerator / self.denominator;
+        (ratio.is_finite() && ratio > 0.0).then(|| ui_layout::AspectRatio::new(ratio))
+    }
+}
+
+/// How a replaced element fits its content into the CSS content box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ObjectFit {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+impl ObjectFit {
+    /// Computes the painted size without changing the element's layout box.
+    pub(crate) fn fitted_size(self, natural: (f32, f32), area: (f32, f32)) -> (f32, f32) {
+        let (w, h) = natural;
+        if w <= 0.0 || h <= 0.0 || area.0 <= 0.0 || area.1 <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let scale = match self {
+            Self::Fill => return area,
+            Self::None => return natural,
+            Self::Contain => (area.0 / w).min(area.1 / h),
+            Self::Cover => (area.0 / w).max(area.1 / h),
+            Self::ScaleDown => (area.0 / w).min(area.1 / h).min(1.0),
+        };
+        (w * scale, h * scale)
+    }
+}
+
+/// An offset following an edge keyword in a CSS position.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum BackgroundOffset {
     #[default]
     Zero,
     Length(f32),
     Percent(f32),
+    /// A linear `calc()` expression, evaluated once the available space is known.
+    Calc {
+        fraction: f32,
+        px: f32,
+    },
 }
 
-/// One horizontal or vertical component of `background-position`.
+/// One horizontal or vertical component of a CSS position.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BackgroundPositionAxis {
     Start(BackgroundOffset),
@@ -397,10 +448,36 @@ impl Default for BackgroundPositionAxis {
     }
 }
 
+impl BackgroundPositionAxis {
+    /// Resolve a position against the space left after sizing the image.
+    /// A percentage edge offset can use a separate positioning area.
+    pub(crate) fn resolve(self, available: f32, offset_basis: f32) -> f32 {
+        let distance = |offset, basis| match offset {
+            BackgroundOffset::Zero => 0.0,
+            BackgroundOffset::Length(px) => px,
+            BackgroundOffset::Percent(fraction) => basis * fraction,
+            BackgroundOffset::Calc { fraction, px } => basis * fraction + px,
+        };
+        match self {
+            Self::Start(offset) => distance(offset, available),
+            Self::Center(offset) => available * 0.5 + distance(offset, offset_basis),
+            Self::End(offset) => available - distance(offset, offset_basis),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BackgroundPosition {
     pub x: BackgroundPositionAxis,
     pub y: BackgroundPositionAxis,
+}
+
+impl BackgroundPosition {
+    /// The initial value of `object-position` (50% 50%).
+    pub const CENTER: Self = Self {
+        x: BackgroundPositionAxis::Center(BackgroundOffset::Zero),
+        y: BackgroundPositionAxis::Center(BackgroundOffset::Zero),
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -719,6 +796,10 @@ impl AnchorStyle {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContainerStyle {
     pub cursor: CursorStyle,
+    /// The declared ratio before a replaced element's intrinsic size is known.
+    pub aspect_ratio: Option<CssAspectRatio>,
+    pub object_fit: ObjectFit,
+    pub object_position: BackgroundPosition,
 
     /// The whole background: independent bottom-most color plus image/gradient layers.
     pub background: Background,
@@ -759,6 +840,9 @@ impl Default for ContainerStyle {
     fn default() -> Self {
         Self {
             cursor: Default::default(),
+            aspect_ratio: None,
+            object_fit: ObjectFit::Fill,
+            object_position: BackgroundPosition::CENTER,
             background: Default::default(),
             z_index: Default::default(),
             visibility: Default::default(),

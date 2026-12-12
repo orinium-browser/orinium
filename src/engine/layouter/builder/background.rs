@@ -135,10 +135,53 @@ fn parse_single_background_size(value: &CssValue, font_size: f32) -> Option<Back
 }
 
 fn background_offset(value: &CssValue, font_size: f32) -> Option<BackgroundOffset> {
-    match background_dimension(value, font_size)? {
-        BackgroundDimension::Length(value) => Some(BackgroundOffset::Length(value)),
-        BackgroundDimension::Percent(value) => Some(BackgroundOffset::Percent(value)),
-        BackgroundDimension::Auto => None,
+    if !matches!(
+        value,
+        CssValue::Length(..) | CssValue::Number(0.0) | CssValue::Function(..)
+    ) {
+        return None;
+    }
+    let flow = TextFlowStyle {
+        font_size,
+        ..Default::default()
+    };
+    let length = resolve_css_len("position", std::slice::from_ref(value), &flow)?;
+    let (fraction, px) = position_terms(&length)?;
+    if !fraction.is_finite() || !px.is_finite() {
+        return None;
+    }
+    Some(match (fraction, px) {
+        (0.0, _) => BackgroundOffset::Length(px),
+        (_, 0.0) => BackgroundOffset::Percent(fraction),
+        _ => BackgroundOffset::Calc { fraction, px },
+    })
+}
+
+/// Preserve percentage and absolute terms separately until image fitting.
+fn position_terms(length: &Length) -> Option<(f32, f32)> {
+    match length {
+        Length::Px(px) => Some((0.0, *px)),
+        Length::Percent(p) => Some((*p / 100.0, 0.0)),
+        Length::Add(a, b) | Length::Sub(a, b) => {
+            let (ap, ax) = position_terms(a)?;
+            let (bp, bx) = position_terms(b)?;
+            let sign = if matches!(length, Length::Add(..)) {
+                1.0
+            } else {
+                -1.0
+            };
+            Some((ap + sign * bp, ax + sign * bx))
+        }
+        Length::Mul(a, n) | Length::Div(a, n) => {
+            let (p, x) = position_terms(a)?;
+            let factor = if matches!(length, Length::Mul(..)) {
+                *n
+            } else {
+                n.recip()
+            };
+            Some((factor * p, factor * x))
+        }
+        _ => None,
     }
 }
 
@@ -191,7 +234,24 @@ pub fn parse_background_position(value: &CssValue, font_size: f32) -> Vec<Backgr
     positions
 }
 
-/// Parse a single background position from the full value (existing logic).
+/// An object position takes one, two, or four components. Three components
+/// and offsets from center are not part of the four-value edge syntax.
+pub(super) fn parse_object_position(
+    value: &CssValue,
+    font_size: f32,
+) -> Option<BackgroundPosition> {
+    if let CssValue::List(values) = value {
+        match values.as_slice() {
+            [_] | [_, _] => {}
+            [CssValue::Keyword(a), _, CssValue::Keyword(b), _]
+                if !a.eq_ignore_ascii_case("center") && !b.eq_ignore_ascii_case("center") => {}
+            _ => return None,
+        }
+    }
+    parse_single_position(value, font_size)
+}
+
+/// Parse one CSS position for a background layer or a replaced object.
 fn parse_single_position(value: &CssValue, font_size: f32) -> Option<BackgroundPosition> {
     let values: Vec<&CssValue> = match value {
         CssValue::List(values) => values.iter().collect(),
@@ -296,12 +356,11 @@ fn parse_single_position(value: &CssValue, font_size: f32) -> Option<BackgroundP
         CssValue::Keyword(keyword) => Some(keyword.to_ascii_lowercase()),
         _ => None,
     };
-    let reversed = first_keyword
-        .as_deref()
-        .is_some_and(|keyword| matches!(keyword, "top" | "bottom"))
-        && second_keyword
-            .as_deref()
-            .is_some_and(|keyword| matches!(keyword, "left" | "right" | "center"));
+    let reversed = matches!(
+        (first_keyword.as_deref(), second_keyword.as_deref()),
+        (Some("top" | "bottom"), Some("left" | "right" | "center"))
+            | (Some("center"), Some("left" | "right"))
+    );
     let axis = |value: &CssValue, horizontal: bool| match value {
         CssValue::Keyword(keyword) => keyword_axis(&keyword.to_ascii_lowercase(), horizontal),
         value => Some(BackgroundPositionAxis::Start(background_offset(

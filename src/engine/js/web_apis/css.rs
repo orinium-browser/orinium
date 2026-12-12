@@ -79,9 +79,7 @@ fn css_style_declaration_construct(_vm: &mut VM, _args: Vec<JSValue>) -> JSResul
 /// `CSS.supports(property, value)` or `CSS.supports(conditionText)`.
 ///
 /// Returns `true` when the implementation supports the given property-value
-/// pair.  A full CSS parser is not available, so validation is conservative:
-/// only well-known properties with simple values are recognised; everything
-/// else reports `false`.
+/// pair. Complex image sizing and positioning values use the CSS parser.
 fn css_supports(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let arg = args.get(1).cloned().unwrap_or(JSValue::undefined());
     let text = match arg.as_string() {
@@ -105,6 +103,11 @@ fn css_supports(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
 
 /// `CSS.supports(conditionText)` — parses "property: value" and checks.
 fn supports_condition_text(text: &str) -> bool {
+    let text = text.trim();
+    let text = text
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(text);
     let mut parts = text.splitn(2, ':');
     let prop = parts.next().unwrap_or("").trim();
     let value = parts.next().unwrap_or("").trim();
@@ -120,6 +123,9 @@ fn supports_property_value(property: &str, value: &str) -> bool {
     let val = value.trim();
 
     match prop.as_str() {
+        "aspect-ratio" | "object-fit" | "object-position" => {
+            crate::engine::layouter::css_resolver::supports_declaration(&prop, val)
+        }
         "display" => matches!(
             val,
             "none"
@@ -444,4 +450,32 @@ fn is_css_number(value: &str) -> bool {
 fn is_css_integer(value: &str) -> bool {
     let v = value.trim();
     v.parse::<i64>().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_image_properties_with_the_same_grammar_as_stylesheets() {
+        for condition in [
+            "(aspect-ratio: auto 16 / 9)",
+            "aspect-ratio: 1.5",
+            "object-fit: scale-down",
+            "object-position: bottom 2em right 20%",
+        ] {
+            assert!(supports_condition_text(condition), "{condition}");
+        }
+        for condition in [
+            "aspect-ratio: 16 9",
+            "aspect-ratio: -1 / 2",
+            "aspect-ratio: 4px / 3",
+            "aspect-ratio: auto auto",
+            "object-fit: stretch",
+            "object-position: left right",
+            "object-position: top, left",
+        ] {
+            assert!(!supports_condition_text(condition), "{condition}");
+        }
+    }
 }

@@ -78,7 +78,9 @@ pub fn constrain_auto_grid_track_items(node: &mut LayoutNode) -> bool {
             .get(item_index)
             .is_some_and(|track| matches!(track, GridTrack::Breadth(LengthOrAuto::Auto)));
         item_index += 1;
-        if child.style().aspect_ratio.is_some() {
+        if child.style().aspect_ratio.is_some()
+            && matches!(child.children.as_slice(), [LayoutChild::Custom(_)])
+        {
             changed |= size_grid_image_row(child);
             continue;
         }
