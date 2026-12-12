@@ -189,23 +189,18 @@ impl BrowserToolbar {
 
     /// Returns the toolbar element under `(x, y)`, or `None` when the point is
     /// outside the chrome (i.e. over the page content).
-    fn hit_test(&self, x: f32, y: f32, width: f32) -> Option<ChromeHit> {
+    fn hit_test(&self, x: f32, y: f32, width: f32) -> Option<(ChromeHit, Rect)> {
         let rects = self.rects(width);
-        if rects.back.contains(x, y) {
-            Some(ChromeHit::Back)
-        } else if rects.reload.contains(x, y) {
-            Some(ChromeHit::Reload)
-        } else if rects.scripting.contains(x, y) {
-            Some(ChromeHit::Scripting)
-        } else if rects.devtools.contains(x, y) {
-            Some(ChromeHit::DevTools)
-        } else if rects.devtools_orientation.contains(x, y) {
-            Some(ChromeHit::DevToolsOrientation)
-        } else if rects.url_bar.contains(x, y) {
-            Some(ChromeHit::UrlBar)
-        } else {
-            None
-        }
+        [
+            (ChromeHit::Back, rects.back),
+            (ChromeHit::Reload, rects.reload),
+            (ChromeHit::Scripting, rects.scripting),
+            (ChromeHit::DevTools, rects.devtools),
+            (ChromeHit::DevToolsOrientation, rects.devtools_orientation),
+            (ChromeHit::UrlBar, rects.url_bar),
+        ]
+        .into_iter()
+        .find(|(_, rect)| rect.contains(x, y))
     }
 }
 
@@ -520,7 +515,7 @@ impl Chrome for BasicChrome {
             }
         };
 
-        let Some(hit) = self.toolbar.hit_test(x, y, width) else {
+        let Some((hit, rect)) = self.toolbar.hit_test(x, y, width) else {
             // Pointer over the page, the debug pane, or the divider:
             // clear any chrome hover.
             self.clear_hover();
@@ -643,7 +638,15 @@ impl Chrome for BasicChrome {
             self.debug_keyboard_focus = false;
         }
 
-        let handled = self.dispatch(hit, event);
+        // Custom nodes (including the URL bar) expect content-box coordinates.
+        let (x, y) = (x - rect.x, y - rect.y);
+        let local_event = match event {
+            PointerEvent::Down { .. } => PointerEvent::Down { x, y },
+            PointerEvent::Up { .. } => PointerEvent::Up { x, y },
+            PointerEvent::Move { .. } => PointerEvent::Move { x, y },
+            PointerEvent::Leave => PointerEvent::Leave,
+        };
+        let handled = self.dispatch(hit, local_event);
         let clicked = matches!(event, PointerEvent::Up { .. }) && handled;
 
         if matches!(event, PointerEvent::Move { .. })
@@ -915,6 +918,7 @@ mod tests {
         assert_eq!(result.action, ChromeAction::Back);
 
         // Pressing the URL bar requests OS-level IME.
+        chrome.sync_url(Some("https://example.com"));
         let result = chrome.pointer_event(
             800.0,
             600.0,
@@ -927,6 +931,7 @@ mod tests {
         assert!(result.consumed);
         assert_eq!(result.action, ChromeAction::EnableIme);
         assert!(chrome.accepts_text_input());
+        assert_eq!(chrome.toolbar.url_bar.state().caret, 0);
 
         // Below the toolbar is the page content area.
         let result = chrome.pointer_event(

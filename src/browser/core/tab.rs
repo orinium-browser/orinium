@@ -623,18 +623,10 @@ impl Tab {
 
         match state {
             ElementState::Pressed => {
-                let dismiss_path = path.clone();
                 let pointer_consumed = crate::engine::input::dispatch_pointer(
                     &path,
                     PointerEvent::Down { x: px, y: py },
                 );
-                // Only dismiss popups when the press was not consumed by an
-                // open popup. Presses inside a popup (or on its owner) are
-                // handled by dispatch_pointer via on_popup_pointer_event.
-                if !pointer_consumed {
-                    repaint |=
-                        crate::engine::input::dismiss_open_popups(info, &dismiss_path, px, py);
-                }
 
                 let input_target = path.iter().find_map(|hit| {
                     if let layouter::types::NodeKind::Custom { node, .. } = &hit.info.kind
@@ -648,6 +640,12 @@ impl Tab {
 
                 let input_focused =
                     crate::engine::input::focus_text_input(info, input_target.as_ref());
+
+                // Text inputs consume presses to position the caret, but
+                // clicking one must still dismiss another control's popup.
+                if !pointer_consumed || input_focused {
+                    repaint |= crate::engine::input::dismiss_open_popups(info, &path, px, py);
+                }
 
                 let href = path.iter().find_map(|hit| {
                     if let layouter::types::NodeKind::Container { role, .. } = &hit.info.kind
@@ -1153,6 +1151,50 @@ mod tests {
         // The release completes the click and clears the pending press.
         tab.handle_mouse_input(401.0, 13.0, ElementState::Released);
         assert!(!tab.has_pending_press());
+    }
+
+    #[test]
+    fn clicking_in_a_padded_input_places_the_caret_and_dismisses_a_popup() {
+        use crate::engine::input::hit_custom_node;
+        use crate::engine::ui::input_text_types::InputTextKey;
+
+        let mut tab = Tab::new(ColorScheme::default(), JsPolicy::Disabled);
+        tab.navigate(url("https://example.test/"));
+        tab.on_fetch_succeeded_html(
+            r#"<body style="margin:0">
+                <input style="display:block;padding-left:40px;height:30px" value="Wi">
+                <select style="display:block"><option>One</option></select>
+            </body>"#
+                .into(),
+        );
+        let mut commands = Vec::new();
+        tab.draw(&mut commands, 800.0, 600.0);
+        for _ in 0..500 {
+            tab.tick();
+            if tab.has_layout() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        tab.draw(&mut commands, 800.0, 600.0);
+        let input = Arc::clone(hit_custom_node(&tab.hit_test(45.0, 10.0)).unwrap());
+        let select = Arc::clone(hit_custom_node(&tab.hit_test(10.0, 40.0)).unwrap());
+        let popup_open = || {
+            select
+                .popup(&Default::default(), &Default::default())
+                .is_some()
+        };
+        tab.handle_mouse_input(10.0, 40.0, ElementState::Pressed);
+        tab.handle_mouse_input(10.0, 40.0, ElementState::Released);
+        assert!(popup_open());
+
+        // The left padding belongs to the input, before its first character.
+        tab.handle_mouse_input(35.0, 10.0, ElementState::Pressed);
+        tab.handle_mouse_input(35.0, 10.0, ElementState::Released);
+        assert!(!popup_open());
+        assert!(tab.dispatch_text_input(InputTextEvent::Key(InputTextKey::Right)));
+        assert!(tab.dispatch_text_input(InputTextEvent::Insert("!".into())));
+        assert_eq!(input.value().as_deref(), Some("W!i"));
     }
 
     #[test]

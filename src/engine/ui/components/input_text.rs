@@ -1,22 +1,23 @@
 //! Editable single-line text input with IME composition state.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use smol_str::SmolStr;
 use ui_layout::Style;
 
-use crate::engine::bridge::text::{self, TextMeasureRequest};
+use crate::engine::bridge::text::{self, GlyphCluster, TextMeasureRequest};
 use crate::engine::layouter::types::{Color, TextFlowStyle, TextStyle};
 use crate::engine::renderer_model::{Brush, DrawCommand, FillRule, Paint, rect_path};
 use crate::engine::ui::components::input_text_types::{
     InputTextEvent, InputTextKey, InputTextState,
 };
-use crate::engine::ui::custom_node::{ContentSize, CustomNode};
+use crate::engine::ui::custom_node::{ContentSize, CustomNode, PointerEvent};
 
 /// Caret blink interval in milliseconds.
-const CARET_BLINK_INTERVAL_MS: u64 = 500;
+const CARET_BLINK_INTERVAL_MS: u128 = 500;
 
 /// Callback invoked when the text input's value changes.
 pub type OnValueChange = dyn Fn(&str) + Send + Sync;
@@ -29,6 +30,99 @@ struct EditSnapshot {
     preedit: String,
 }
 
+/// The same byte offsets and advances drive painting, hit testing and IME geometry.
+struct CaretLayout {
+    request: TextMeasureRequest,
+    stops: Vec<(usize, f32)>,
+    height: f32,
+}
+
+impl CaretLayout {
+    fn set_style(&mut self, style: &TextStyle, flow_style: &TextFlowStyle, height: f32) {
+        self.height = height.max(0.0);
+        let attr = &mut self.request.attribute;
+        if attr.style != *style || attr.flow_style != *flow_style {
+            attr.style.clone_from(style);
+            attr.flow_style = *flow_style;
+            self.stops.clear();
+        }
+    }
+
+    fn update(&mut self, measurer: &dyn text::TextMeasurer, value: &str) {
+        if self.request.text == value && !self.stops.is_empty() {
+            return;
+        }
+        self.request.text.clear();
+        self.request.text.push_str(value);
+        self.stops.clear();
+        if value.is_empty() {
+            self.stops.push((0, 0.0));
+            return;
+        }
+        if let Ok(clusters) = measurer.measure_shaped(&self.request) {
+            self.stops = caret_stops(value, clusters);
+        }
+    }
+
+    fn x_at(&self, offset: usize) -> Option<f32> {
+        self.stops
+            .binary_search_by_key(&offset, |&(byte, _)| byte)
+            .ok()
+            .map(|i| self.stops[i].1)
+    }
+
+    fn nearest_offset(&self, x: f32) -> Option<usize> {
+        self.stops
+            .iter()
+            .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()))
+            .map(|&(byte, _)| byte)
+    }
+
+    fn preedit_bounds(&self, state: &InputTextState) -> Option<(f32, f32)> {
+        let start = self.x_at(state.caret)?;
+        let end = self.x_at(state.caret + state.preedit.len())?;
+        Some((start.min(end), (end - start).abs()))
+    }
+}
+
+/// Map UTF-8 character boundaries to positions in the shaped line. Multiple
+/// glyphs can share an offset, and a ligature can span several characters.
+fn caret_stops(value: &str, mut glyphs: Vec<GlyphCluster>) -> Vec<(usize, f32)> {
+    // The shaper reports visual order. A right-to-left run advances from
+    // the opposite edge when traversed in logical (byte offset) order.
+    let rtl = glyphs.is_sorted_by(|a, b| a.byte_offset >= b.byte_offset)
+        && glyphs.first().is_some_and(|g| g.byte_offset > 0);
+    glyphs.sort_by_key(|g| g.byte_offset);
+    let mut clusters = glyphs
+        .chunk_by(|a, b| a.byte_offset == b.byte_offset)
+        .peekable();
+    let mut stops = Vec::with_capacity(glyphs.len() + 1);
+    let mut x = 0.0;
+    while let Some(cluster) = clusters.next() {
+        let start = cluster[0].byte_offset;
+        let end = clusters
+            .peek()
+            .map_or(value.len(), |next| next[0].byte_offset);
+        let width: f32 = cluster.iter().map(|g| g.width).sum();
+        if let Some(span) = value.get(start..end) {
+            // Without font-specific ligature caret data, divide its advance
+            // by character count, never by UTF-8 byte count.
+            let count = span.chars().count() as f32;
+            for (i, (offset, _)) in span.char_indices().enumerate() {
+                stops.push((start + offset, x + width * i as f32 / count));
+            }
+        }
+        x += width;
+    }
+    stops.push((value.len(), x));
+    if rtl {
+        for (_, position) in &mut stops {
+            *position = x - *position;
+        }
+    }
+    stops
+}
+
 /// An HTML text input rendered by the engine.
 pub struct InputTextComponent {
     state: Mutex<InputTextState>,
@@ -37,8 +131,8 @@ pub struct InputTextComponent {
     undo_stack: Mutex<Vec<EditSnapshot>>,
     redo_stack: Mutex<Vec<EditSnapshot>>,
     dirty: AtomicBool,
-    blink_visible: AtomicBool,
-    blink_last_toggle: Mutex<Option<Instant>>,
+    blink_start: Mutex<Option<Instant>>,
+    caret_layout: Mutex<CaretLayout>,
     on_value_change: Option<Arc<OnValueChange>>,
     on_enter: Option<Arc<OnValueChange>>,
     on_copy: Option<Arc<OnValueChange>>,
@@ -77,8 +171,18 @@ impl InputTextComponent {
             undo_stack: Mutex::new(Vec::new()),
             redo_stack: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(true),
-            blink_visible: AtomicBool::new(true),
-            blink_last_toggle: Mutex::new(None),
+            blink_start: Mutex::new(None),
+            caret_layout: Mutex::new(CaretLayout {
+                request: TextMeasureRequest {
+                    text: String::new(),
+                    attribute: text::TextAttribute {
+                        style: TextStyle::default(),
+                        flow_style: TextFlowStyle::default(),
+                    },
+                },
+                stops: Vec::new(),
+                height: 28.0,
+            }),
             on_value_change: None,
             on_enter: None,
             on_copy: None,
@@ -268,75 +372,52 @@ impl CustomNode for InputTextComponent {
         size: ContentSize,
     ) {
         let state = self.state.lock().unwrap();
-        let mut style = text_style.clone();
-        let (display_text, placeholder) = if state.value.is_empty() && state.preedit.is_empty() {
-            (self.placeholder.as_str().to_owned(), true)
-        } else {
-            (
-                format!(
-                    "{}{}{}",
-                    &state.value[..state.caret],
-                    state.preedit,
-                    &state.value[state.caret..]
-                ),
-                false,
-            )
+        let value = display_value(&state);
+        let mut layout = self.caret_layout.lock().unwrap();
+        layout.set_style(text_style, text_flow_style, size.height);
+
+        let composing = !state.preedit.is_empty();
+        let show_caret = state.focused && {
+            let mut start = self.blink_start.lock().unwrap();
+            let elapsed = start.get_or_insert_with(Instant::now).elapsed().as_millis();
+            elapsed % (2 * CARET_BLINK_INTERVAL_MS) < CARET_BLINK_INTERVAL_MS
         };
-        if placeholder {
-            style.color = Color(128, 128, 128, 255);
+        if show_caret || composing {
+            layout.update(&*self.measurer, &value);
+            let paint = Paint {
+                brush: Brush::Solid(text_style.color),
+                opacity: 1.0,
+            };
+            if composing && let Some((x, width)) = layout.preedit_bounds(&state) {
+                cmd_buf.push(DrawCommand::Fill {
+                    path: rect_path(x, (layout.height - 1.0).max(0.0), width, 1.0),
+                    rule: FillRule::NonZero,
+                    paint: paint.clone(),
+                });
+            }
+            if show_caret && let Some(x) = layout.x_at(state.caret + state.preedit.len()) {
+                cmd_buf.push(DrawCommand::Fill {
+                    path: rect_path(x, 0.0, 1.0, layout.height),
+                    rule: FillRule::NonZero,
+                    paint,
+                });
+            }
         }
 
-        let preedit =
-            (!state.preedit.is_empty()).then_some((state.caret, state.caret + state.preedit.len()));
-        // Caret blink animation: toggle visibility every CARET_BLINK_INTERVAL_MS
-        // while focused. When unfocused the caret is hidden.
-        let caret = if state.focused {
-            let now = Instant::now();
-            let mut last_toggle = self.blink_last_toggle.lock().unwrap();
-            let should_toggle = match *last_toggle {
-                Some(last)
-                    if now.duration_since(last)
-                        >= Duration::from_millis(CARET_BLINK_INTERVAL_MS) =>
-                {
-                    *last_toggle = Some(now);
-                    true
-                }
-                None => {
-                    *last_toggle = Some(now);
-                    true
-                }
-                _ => false,
-            };
-            if should_toggle {
-                self.blink_visible.store(
-                    !self.blink_visible.load(Ordering::Relaxed),
-                    Ordering::Relaxed,
-                );
-            }
-            if self.blink_visible.load(Ordering::Relaxed) {
-                Some(state.caret + state.preedit.len())
-            } else {
-                None
-            }
+        let mut style = text_style.clone();
+        let text = if value.is_empty() {
+            style.color = Color(128, 128, 128, 255);
+            self.placeholder.as_str()
         } else {
-            None
+            &value
         };
-
-        draw_text_input(
-            &*self.measurer,
-            cmd_buf,
-            display_text,
-            0.0,
-            ((size.height - text_flow_style.font_size) * 0.5).max(0.0),
-            &style,
-            text_flow_style,
-            caret,
-            preedit,
-            text_style.color,
-            0.0,
-            size.height.max(0.0),
-            (size.height - 1.0).max(0.0),
-        );
+        cmd_buf.push(DrawCommand::DrawText {
+            text: text.into(),
+            x: 0.0,
+            y: ((size.height - text_flow_style.font_size) * 0.5).max(0.0),
+            style,
+            flow_style: *text_flow_style,
+        });
     }
 
     fn intrinsic_size(&self) -> ContentSize {
@@ -354,7 +435,9 @@ impl CustomNode for InputTextComponent {
         let mut state = self.state.lock().unwrap();
         state.focused = focused;
         self.dirty.store(true, Ordering::Relaxed);
-        if !focused {
+        if focused {
+            *self.blink_start.lock().unwrap() = None;
+        } else {
             state.preedit.clear();
         }
     }
@@ -363,7 +446,30 @@ impl CustomNode for InputTextComponent {
         self.state.lock().unwrap().focused
     }
 
+    fn on_pointer_event(&self, event: PointerEvent) -> bool {
+        let PointerEvent::Down { x, .. } = event else {
+            return false;
+        };
+        let mut state = self.state.lock().unwrap();
+        // The IME owns the insertion point until composition finishes.
+        if !state.preedit.is_empty() {
+            return false;
+        }
+        let mut layout = self.caret_layout.lock().unwrap();
+        layout.update(&*self.measurer, &state.value);
+        let Some(offset) = layout.nearest_offset(x) else {
+            return false;
+        };
+        state.caret = offset;
+        state.selection_start = None;
+        state.selection_end = None;
+        *self.blink_start.lock().unwrap() = None;
+        self.dirty.store(true, Ordering::Relaxed);
+        true
+    }
+
     fn handle_text_input(&self, event: InputTextEvent) -> bool {
+        *self.blink_start.lock().unwrap() = None;
         match event {
             InputTextEvent::Insert(text)
             | InputTextEvent::Commit(text)
@@ -549,42 +655,10 @@ impl CustomNode for InputTextComponent {
         if state.preedit.is_empty() {
             return None;
         }
-        let display_text = format!(
-            "{}{}{}",
-            &state.value[..state.caret],
-            state.preedit,
-            &state.value[state.caret..]
-        );
-        let style = TextStyle::default();
-        let Ok(fragments) = self.measurer.measure(&TextMeasureRequest {
-            text: display_text,
-            attribute: text::TextAttribute {
-                style,
-                flow_style: TextFlowStyle::default(),
-            },
-        }) else {
-            return None;
-        };
-        let mut byte_offset = 0;
-        let mut width = 0.0;
-        let mut start_x = None;
-        let mut preedit_width = 0.0;
-        let preedit_start = state.caret;
-        let preedit_end = state.caret + state.preedit.len();
-        for fragment in &fragments {
-            let frag_start = byte_offset;
-            let frag_end = byte_offset + fragment.text.len();
-            if start_x.is_none() && frag_start >= preedit_start {
-                start_x = Some(width);
-            }
-            if frag_end <= preedit_end && frag_start < preedit_end {
-                preedit_width += fragment.width;
-            }
-            byte_offset = frag_end;
-            width += fragment.width;
-        }
-        let start_x = start_x.unwrap_or(width);
-        Some((start_x, 0.0, preedit_width.max(0.0), 28.0_f32.max(0.0)))
+        let mut layout = self.caret_layout.lock().unwrap();
+        layout.update(&*self.measurer, &display_value(&state));
+        let (x, width) = layout.preedit_bounds(&state)?;
+        Some((x, 0.0, width, layout.height))
     }
 
     fn role(&self) -> Option<&'static str> {
@@ -600,107 +674,14 @@ impl CustomNode for InputTextComponent {
     }
 }
 
-/// Draw text input decorations such as caret and IME preedit underline.
-#[allow(clippy::too_many_arguments)]
-fn draw_text_input(
-    measurer: &dyn text::TextMeasurer,
-    cmd_buf: &mut Vec<DrawCommand>,
-    text: String,
-    x: f32,
-    y: f32,
-    style: &TextStyle,
-    flow_style: &TextFlowStyle,
-    caret: Option<usize>,
-    preedit: Option<(usize, usize)>,
-    decoration_color: Color,
-    caret_top: f32,
-    caret_height: f32,
-    underline_y: f32,
-) {
-    let Ok(fragments) = measurer.measure(&TextMeasureRequest {
-        text: text.clone(),
-        attribute: text::TextAttribute {
-            style: style.clone(),
-            flow_style: *flow_style,
-        },
-    }) else {
-        return;
-    };
-
-    let mut caret_x = None;
-    let mut preedit_start_x = None;
-    let mut preedit_end_x = None;
-
-    let mut byte_offset = 0;
-    let mut width = 0.0;
-
-    for fragment in &fragments {
-        if let Some(caret_pos) = caret
-            && caret_x.is_none()
-            && caret_pos <= byte_offset
-        {
-            caret_x = Some(width);
-        }
-
-        if let Some((start, end)) = preedit {
-            if preedit_start_x.is_none() && start <= byte_offset {
-                preedit_start_x = Some(width);
-            }
-
-            if preedit_end_x.is_none() && end <= byte_offset {
-                preedit_end_x = Some(width);
-            }
-        }
-
-        byte_offset += fragment.text.len();
-        width += fragment.width;
+/// Insert the preedit without making the placeholder part of the editable text.
+fn display_value(state: &InputTextState) -> Cow<'_, str> {
+    if state.preedit.is_empty() {
+        return Cow::Borrowed(&state.value);
     }
-
-    if let Some(caret_pos) = caret
-        && caret_x.is_none()
-        && caret_pos <= byte_offset
-    {
-        caret_x = Some(width);
-    }
-
-    if let Some((start, end)) = preedit {
-        if preedit_start_x.is_none() && start <= byte_offset {
-            preedit_start_x = Some(width);
-        }
-
-        if preedit_end_x.is_none() && end <= byte_offset {
-            preedit_end_x = Some(width);
-        }
-    }
-
-    let paint = Paint {
-        brush: Brush::Solid(decoration_color),
-        opacity: 1.0,
-    };
-
-    if let (Some(start_x), Some(end_x)) = (preedit_start_x, preedit_end_x) {
-        cmd_buf.push(DrawCommand::Fill {
-            path: rect_path(x + start_x, underline_y, (end_x - start_x).max(0.0), 1.0),
-            rule: FillRule::NonZero,
-            paint: paint.clone(),
-        });
-    }
-
-    if let Some(caret_x) = caret_x {
-        cmd_buf.push(DrawCommand::Fill {
-            path: rect_path(x + caret_x, caret_top, 1.0, caret_height),
-            rule: FillRule::NonZero,
-            paint,
-        });
-    }
-
-    cmd_buf.push(DrawCommand::DrawText {
-        x,
-        y,
-        text: text.into(),
-        style: style.clone(),
-        flow_style: *flow_style,
-    });
+    let mut value = state.value.clone();
+    value.insert_str(state.caret, &state.preedit);
+    Cow::Owned(value)
 }
 
 #[cfg(test)]
@@ -708,9 +689,97 @@ mod tests {
     use super::*;
 
     use crate::engine::bridge::text::FallbackTextMeasurer;
+    use crate::engine::renderer_model::Rect;
 
     fn make_component(value: &str, placeholder: &str) -> InputTextComponent {
         InputTextComponent::new(value, placeholder, Arc::new(FallbackTextMeasurer))
+    }
+
+    // At 10px the fallback measurer advances 6px per character, regardless
+    // of the character's UTF-8 length.
+    fn decorations(input: &InputTextComponent) -> Vec<Rect> {
+        let mut commands = Vec::new();
+        input.draw(
+            &mut commands,
+            &TextStyle::default(),
+            &TextFlowStyle {
+                font_size: 10.0,
+                ..Default::default()
+            },
+        );
+        commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Fill { path, .. } => path.bounding_box(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn caret_stops_use_cluster_advances_and_split_ligatures() {
+        let glyph = |byte_offset, width| GlyphCluster {
+            byte_offset,
+            width,
+            break_allowed: false,
+        };
+        // The first two glyphs share a cluster, then "fi" is one ligature.
+        assert_eq!(
+            caret_stops(
+                "日fi!",
+                vec![glyph(0, 9.0), glyph(0, 3.0), glyph(3, 10.0), glyph(5, 4.0)]
+            ),
+            [(0, 0.0), (3, 12.0), (4, 17.0), (5, 22.0), (6, 26.0)]
+        );
+        assert_eq!(
+            caret_stops("אב", vec![glyph(2, 7.0), glyph(0, 9.0)]),
+            [(0, 16.0), (2, 7.0), (4, 0.0)]
+        );
+    }
+
+    #[test]
+    fn arrow_keys_draw_the_caret_between_characters() {
+        let input = make_component("a日b", "");
+        input.set_focused(true);
+        for (key, x) in [
+            (InputTextKey::Left, 12.0),
+            (InputTextKey::Left, 6.0),
+            (InputTextKey::Home, 0.0),
+            (InputTextKey::Right, 6.0),
+            (InputTextKey::End, 18.0),
+        ] {
+            input.handle_text_input(InputTextEvent::Key(key));
+            assert_eq!(decorations(&input), [Rect::new(x, 0.0, 1.0, 28.0)]);
+        }
+    }
+
+    #[test]
+    fn click_places_caret_at_nearest_character_and_clears_selection() {
+        let input = make_component("a日b", "");
+        decorations(&input);
+        input.handle_text_input(InputTextEvent::SelectAll);
+        for (x, offset) in [(-1.0, 0), (8.0, 1), (40.0, 5), (10.0, 4)] {
+            input.on_pointer_event(PointerEvent::Down { x, y: 5.0 });
+            assert_eq!(input.state().caret, offset);
+        }
+        input.handle_text_input(InputTextEvent::Insert("!".into()));
+        assert_eq!(input.state().value, "a日!b");
+    }
+
+    #[test]
+    fn preedit_in_the_middle_uses_the_drawn_text_metrics() {
+        let input = make_component("ab", "");
+        input.set_focused(true);
+        input.handle_text_input(InputTextEvent::Key(InputTextKey::Left));
+        input.handle_text_input(InputTextEvent::Preedit("日本".into()));
+        assert_eq!(
+            decorations(&input),
+            [
+                Rect::new(6.0, 27.0, 12.0, 1.0),
+                Rect::new(18.0, 0.0, 1.0, 28.0),
+            ]
+        );
+        assert_eq!(input.composition_rect(), Some((6.0, 0.0, 12.0, 28.0)));
     }
 
     #[test]
