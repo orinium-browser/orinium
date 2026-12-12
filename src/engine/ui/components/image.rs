@@ -74,7 +74,7 @@ impl CustomNode for ImageComponent {
     }
 
     fn preserves_intrinsic_aspect_ratio(&self) -> bool {
-        true
+        matches!(self.image, Some(ImageElement::Image(_)))
     }
 
     fn role(&self) -> Option<&'static str> {

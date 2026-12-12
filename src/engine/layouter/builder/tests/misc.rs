@@ -383,6 +383,92 @@ fn img_keeps_its_aspect_ratio_in_inline_layout() {
 }
 
 #[test]
+fn img_uses_the_final_content_box_for_its_intrinsic_ratio() {
+    let image = crate::engine::renderer_model::Image::from_rgba(200, 100, vec![255; 200 * 100 * 4])
+        .unwrap();
+    let images = std::collections::HashMap::from([("x.png".to_string(), image)]);
+    let cases = [
+        ("width:120px", "max-width:50%", (60.0, 30.0)),
+        ("width:400px", "min-width:75%", (300.0, 150.0)),
+        ("height:120px", "max-height:50%", (120.0, 60.0)),
+        ("", "height:120px;max-height:60px", (120.0, 60.0)),
+        ("height:80px", "height:50%", (80.0, 40.0)),
+        ("width:400px", "width:50%;max-width:50%", (200.0, 100.0)),
+        (
+            "",
+            "width:100px;padding:10px;box-sizing:border-box",
+            (80.0, 40.0),
+        ),
+        (
+            "",
+            "max-width:60px;padding:10px;box-sizing:border-box",
+            (40.0, 20.0),
+        ),
+        (
+            "display:flex;width:120px;align-items:start",
+            "width:200px;min-width:0",
+            (120.0, 60.0),
+        ),
+        (
+            "display:flex;width:400px;align-items:start",
+            "flex-grow:1",
+            (400.0, 200.0),
+        ),
+        (
+            "display:grid;grid-template-columns:100px",
+            "width:100%",
+            (100.0, 50.0),
+        ),
+        (
+            "display:grid;grid-template-columns:300px",
+            "height:50px",
+            (100.0, 50.0),
+        ),
+        // Two explicit dimensions take precedence over the natural ratio.
+        ("", "width:120px;height:45px", (120.0, 45.0)),
+    ];
+    for display in ["inline-block", "block"] {
+        for (parent, style, expected) in cases {
+            let (mut layout, _) = layout_and_info_with_images(
+                r#"<div><img src="x.png"></div><p>end</p>"#,
+                &format!("div {{ {parent} }} img {{ display:{display}; {style} }}"),
+                &images,
+            );
+            ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+            let div = body_layout_children(&layout)[0].node().expect("div");
+            let img = div.children[0].node().expect("img");
+            let content = img.layout_box.iter().next().unwrap().content_box;
+            assert_eq!(content.size(), expected, "{parent} / {display} / {style}");
+        }
+    }
+}
+
+#[test]
+fn img_resizes_its_auto_grid_row_when_the_column_width_changes() {
+    let image = crate::engine::renderer_model::Image::from_rgba(200, 100, vec![255; 200 * 100 * 4])
+        .unwrap();
+    let images = std::collections::HashMap::from([("x.png".to_string(), image)]);
+    let (mut layout, _) = layout_and_info_with_images(
+        r#"<div><img src="x.png"></div><p>end</p>"#,
+        "body { margin:0 } div { display:grid; grid-template-columns:50% } img { width:100%; height:auto }",
+        &images,
+    );
+    for width in [600.0, 200.0, 800.0] {
+        for _ in 0..3 {
+            ui_layout::LayoutEngine::layout(&mut layout, width, 600.0);
+            if !constrain_auto_grid_track_items(&mut layout) {
+                break;
+            }
+        }
+        let grid = body_layout_children(&layout)[0].node().expect("div");
+        let img = grid.children[0].node().expect("img");
+        assert_eq!(img.layout_box.width_box(), width / 2.0);
+        assert_eq!(img.layout_box.height_box(), width / 4.0);
+        assert_eq!(grid.layout_box.height_box(), width / 4.0);
+    }
+}
+
+#[test]
 fn img_derives_the_auto_axis_from_the_definite_one() {
     let mut images = std::collections::HashMap::new();
     let image = crate::engine::renderer_model::Image::from_rgba(200, 100, vec![255; 200 * 100 * 4])

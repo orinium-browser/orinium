@@ -3958,6 +3958,42 @@ mod tests {
     }
 
     #[test]
+    fn img_uses_intrinsic_ratio_after_the_first_layout() {
+        let mut webview = WebView::default();
+        webview.tick();
+        webview.viewport = (800.0, 600.0);
+        webview.on_html_fetched(
+            r#"<img id="photo" src="photo.png" width="120">"#.to_string(),
+            Url::parse("https://example.test/").unwrap(),
+        );
+        webview.rebuild_styles_and_layout();
+        pump_until(
+            &mut webview,
+            |wv| wv.layout_and_info.is_some() && !wv.layout_pending,
+            "the placeholder layout",
+        );
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(4, 3)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        webview
+            .on_image_fetched("photo.png".into(), png.get_ref())
+            .unwrap();
+        pump_until(
+            &mut webview,
+            |wv| wv.images.contains_key("photo.png") && !wv.layout_pending,
+            "the decoded image layout",
+        );
+
+        let id = dom_id_for_attribute(&mut webview, "id", "photo");
+        let model = webview
+            .inspect("getBoxModel", &format!(r#"{{"domId":{id}}}"#))
+            .unwrap();
+        assert_eq!(model["model"]["content"], json!([120.0, 90.0]));
+    }
+
+    #[test]
     fn box_model_reports_rings_from_laid_out_geometry() {
         let mut webview = box_model_webview();
         let dom_id = dom_id_for_attribute(&mut webview, "id", "box");

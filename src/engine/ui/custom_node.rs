@@ -52,6 +52,12 @@ pub struct ContentSize {
 }
 
 impl ContentSize {
+    /// Returns the intrinsic width-to-height ratio for a nonempty box.
+    pub(crate) fn aspect_ratio(self) -> Option<f32> {
+        let ratio = self.width / self.height;
+        (self.width > 0.0 && self.height > 0.0 && ratio.is_finite()).then_some(ratio)
+    }
+
     /// A zero-sized content box.
     pub fn zero() -> Self {
         Self {

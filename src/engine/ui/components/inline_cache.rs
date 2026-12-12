@@ -62,9 +62,8 @@ fn vertical_padding_border(style: &Style) -> f32 {
 /// place.
 ///
 /// The content-box resolution itself is delegated to ui_layout's
-/// [`ui_layout::resolve_custom_box_size`]; the effective aspect ratio prefers
-/// the CSS `aspect-ratio` and falls back to the node's intrinsic ratio when
-/// [`CustomNode::preserves_intrinsic_aspect_ratio`] is set.
+/// [`ui_layout::resolve_custom_box_size`] with the node's intrinsic ratio
+/// when [`CustomNode::preserves_intrinsic_aspect_ratio`] is set.
 pub(crate) fn resolve_border_box_size(
     node: &dyn CustomNode,
     style: &Style,
@@ -74,15 +73,10 @@ pub(crate) fn resolve_border_box_size(
     viewport_height: f32,
 ) -> ContentSize {
     let intrinsic = node.intrinsic_size();
-    let aspect_ratio = {
-        if node.preserves_intrinsic_aspect_ratio()
-            && intrinsic.width > 0.0
-            && intrinsic.height > 0.0
-        {
-            Some(intrinsic.width / intrinsic.height)
-        } else {
-            None
-        }
+    let aspect_ratio = if node.preserves_intrinsic_aspect_ratio() {
+        intrinsic.aspect_ratio()
+    } else {
+        None
     };
 
     let (content_width, content_height) = ui_layout::resolve_custom_box_size(

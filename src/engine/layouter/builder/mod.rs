@@ -58,7 +58,7 @@ use crate::engine::layouter::types::WhiteSpace;
 use crate::engine::renderer_model::Image;
 use crate::engine::svg::{SvgContent, collect_svg};
 use crate::engine::tree::NodeRef;
-use crate::engine::ui::custom_node::CustomNode;
+use crate::engine::ui::custom_node::{ContentSize, CustomNode};
 use crate::engine::ui::custom_node_bridge::CustomNodeBridge;
 use crate::engine::ui::registry::{ComponentRegistry, CustomNodeContext, DomWriteBack};
 
@@ -1066,7 +1066,13 @@ pub fn build_layout_and_info_from_snapshot(
                                 .flatten()
                         })
                 });
-                let reused = existing_custom_nodes.get(&stack[top_idx].dom).cloned();
+                // An image captures the decoded resource available at creation.
+                // Reusing it would keep the placeholder (or a previous src)
+                // even after the image cache has changed.
+                let reused = existing_custom_nodes
+                    .get(&stack[top_idx].dom)
+                    .filter(|_| tag != "img")
+                    .cloned();
                 if let Some(node) = &reused {
                     let checked = snapshot.node(stack[top_idx].dom).checked;
                     node.set_checked(checked);
@@ -1093,10 +1099,7 @@ pub fn build_layout_and_info_from_snapshot(
                 });
 
                 if node.preserves_intrinsic_aspect_ratio() {
-                    // The box of a replaced element is its content box, so the
-                    // strut of its own flow must not inflate it: a 16px-wide
-                    // image would otherwise be stretched to the line height.
-                    style.line_height = ui_layout::Length::Px(0.0);
+                    apply_intrinsic_ratio(&mut style, &parent_style, node.intrinsic_size());
                 }
                 let bridge = CustomNodeBridge::new_content(Arc::clone(&node), &style);
                 let container_opacity = container_style.opacity;
@@ -2322,6 +2325,92 @@ fn compute_whitespace_keep(
             ChildSlot::Element(_) => true,
         })
         .collect()
+}
+
+/// The image supplies a content size. A border-box preferred size must also
+/// include the edges, which may depend on the containing block.
+fn natural_image_length(value: f32, sizing: BoxSizing, edges: [&Length; 4]) -> LengthOrAuto {
+    let mut length = Length::Px(value);
+    if sizing == BoxSizing::BorderBox {
+        for edge in edges {
+            if *edge != Length::Px(0.0) {
+                length = Length::Add(Box::new(length), Box::new(edge.clone()));
+            }
+        }
+    }
+    LengthOrAuto::Length(length)
+}
+
+/// Resolve the auto axis on the element itself, where the final content box
+/// reflects CSS constraints, padding and any size assigned by flex or grid.
+fn apply_intrinsic_ratio(style: &mut Style, parent: &Style, intrinsic: ContentSize) {
+    let Some(ratio) = intrinsic.aspect_ratio() else {
+        return;
+    };
+    // A short image must not grow to the height of its own line strut.
+    style.line_height = Length::Px(0.0);
+    let size = &mut style.size;
+    let parent_display = parent.display.inner();
+    let is_item = matches!(
+        parent_display,
+        Some(InnerDisplay::Flex | InnerDisplay::Grid)
+    ) && !style.position.kind.is_out_of_flow();
+    if size.width == LengthOrAuto::Auto && size.height == LengthOrAuto::Auto {
+        let constrain_width =
+            size.min_width != LengthOrAuto::Auto || size.max_width != LengthOrAuto::Auto;
+        let constrain_height =
+            size.min_height != LengthOrAuto::Auto || size.max_height != LengthOrAuto::Auto;
+        // Clamp the natural size on the constrained axis first. Otherwise,
+        // let the bridge measure an auto-sized image in normal flow: setting
+        // a ratio alone would stretch it to the containing block's width.
+        let s = &style.spacing;
+        match (constrain_width, constrain_height) {
+            (true, false) => {
+                let edges = [
+                    &s.padding_left,
+                    &s.padding_right,
+                    &s.border_left,
+                    &s.border_right,
+                ];
+                size.width = natural_image_length(intrinsic.width, style.box_sizing, edges);
+            }
+            (false, true) => {
+                let edges = [
+                    &s.padding_top,
+                    &s.padding_bottom,
+                    &s.border_top,
+                    &s.border_bottom,
+                ];
+                size.height = natural_image_length(intrinsic.height, style.box_sizing, edges);
+            }
+            _ if !is_item => return,
+            _ => {}
+        }
+    }
+
+    // ui_layout enforces a fixed pixel height again after block layout.
+    // Keep its maximum in the preferred height so the clamp survives.
+    if let (LengthOrAuto::Length(height @ Length::Px(_)), LengthOrAuto::Length(max)) =
+        (&size.height, &size.max_height)
+    {
+        size.height =
+            LengthOrAuto::Length(Length::Min(Box::new(height.clone()), Box::new(max.clone())));
+    }
+    style.aspect_ratio = Some(ui_layout::AspectRatio::new(ratio));
+    size.auto_behavior = AutoSizeBehavior::Fill;
+
+    // Grid's default alignment for items with an intrinsic ratio is start.
+    if is_item && parent_display == Some(InnerDisplay::Grid) {
+        if parent.align_items == AlignItems::Stretch {
+            style.item_style.align_self.get_or_insert(AlignItems::Start);
+        }
+        if parent.justify_items == JustifyItems::Stretch {
+            style
+                .item_style
+                .justify_self
+                .get_or_insert(JustifyItems::Start);
+        }
+    }
 }
 
 // ── Grid layout helpers ─────────────────────────────────────────────────────

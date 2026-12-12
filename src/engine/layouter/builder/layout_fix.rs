@@ -78,6 +78,10 @@ pub fn constrain_auto_grid_track_items(node: &mut LayoutNode) -> bool {
             .get(item_index)
             .is_some_and(|track| matches!(track, GridTrack::Breadth(LengthOrAuto::Auto)));
         item_index += 1;
+        if child.style().aspect_ratio.is_some() {
+            changed |= size_grid_image_row(child);
+            continue;
+        }
         let self_aligned = child.style().spacing.margin_left == LengthOrAuto::Auto
             || child.style().spacing.margin_right == LengthOrAuto::Auto;
         if (!auto_track && !self_aligned) || child.style().size.width != LengthOrAuto::Auto {
@@ -95,6 +99,44 @@ pub fn constrain_auto_grid_track_items(node: &mut LayoutNode) -> bool {
     }
 
     changed
+}
+
+/// Grid measures the row before percentage widths can resolve against their
+/// columns. Feed the height from the placed image back into track sizing.
+/// The content child retains the original auto height across viewport changes.
+fn size_grid_image_row(image: &mut LayoutNode) -> bool {
+    let [LayoutChild::Custom(content)] = image.children.as_slice() else {
+        return false;
+    };
+    let style = content.style();
+    let Some(ratio) = style.aspect_ratio else {
+        return false;
+    };
+    let size = &style.size;
+    let depends_on_column = [&size.width, &size.min_width, &size.max_width].into_iter().any(|value| {
+        matches!(value, LengthOrAuto::Length(length) if length.resolve_with(None, 0.0, 0.0).is_none())
+    });
+    if !depends_on_column
+        || size.height != LengthOrAuto::Auto
+        || size.min_height != LengthOrAuto::Auto
+        || size.max_height != LengthOrAuto::Auto
+        || style.item_style.align_self == Some(ui_layout::AlignItems::Stretch)
+    {
+        return false;
+    }
+    let Some(model) = image.layout_box.iter().next() else {
+        return false;
+    };
+    let mut height = model.content_box.width / ratio.get();
+    if style.box_sizing == ui_layout::BoxSizing::BorderBox {
+        height += model.border_box.height - model.content_box.height;
+    }
+    let height = LengthOrAuto::Length(Length::Px(height));
+    if image.style().size.height == height {
+        return false;
+    }
+    image.style_mut().size.height = height;
+    true
 }
 
 /// **Supplement:** constrained grid items, implicit rows
