@@ -245,26 +245,18 @@ pub(crate) fn make_array_buffer_from_value(value: &JSValue) -> JSValue {
     make_array_buffer(value_bytes(value))
 }
 
+// Each byte is stored as an indexed JS property. Bound direct allocations
+// to the largest buffer our typed array constructors can create.
+const MAX_TYPED_ARRAY_LENGTH: usize = 1 << 20;
+const MAX_ARRAY_BUFFER_BYTES: usize = MAX_TYPED_ARRAY_LENGTH * size_of::<f64>();
+
 fn array_buffer_constructor(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    // ToIndex: `new ArrayBuffer()` and `new ArrayBuffer(undefined)` are empty
-    // buffers, fractional lengths truncate, and only negative or non-finite
-    // lengths are a RangeError.
-    let length = match args.get(1) {
-        Some(value) => {
-            let length = value.to_number();
-            if length.is_nan() {
-                0
-            } else if !length.is_finite() || length < 0.0 {
-                return Err(JSError::RangeError(
-                    "Invalid ArrayBuffer length".to_string(),
-                ));
-            } else {
-                length.trunc() as usize
-            }
-        }
-        None => 0,
-    };
-    Ok(make_array_buffer(vec![0; length]))
+    // ToIndex truncates before checking the sign and maps NaN to zero.
+    let length = args.get(1).map_or(0.0, JSValue::to_number).trunc();
+    if length < 0.0 || length > MAX_ARRAY_BUFFER_BYTES as f64 {
+        return Err(JSError::RangeError("Invalid ArrayBuffer length".into()));
+    }
+    Ok(make_array_buffer(vec![0; length as usize]))
 }
 
 // --- Typed arrays -----------------------------------------------------------
@@ -502,7 +494,6 @@ fn typed_array_source(
                 "Invalid typed array length".to_string(),
             ));
         }
-        const MAX_TYPED_ARRAY_LENGTH: usize = 1 << 20;
         if length.trunc() as usize > MAX_TYPED_ARRAY_LENGTH {
             return Err(JSError::RangeError(
                 "Invalid typed array length".to_string(),

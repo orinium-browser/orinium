@@ -6674,6 +6674,12 @@ mod tests {
             out.push("undefined:" + new ArrayBuffer(undefined).byteLength);
             out.push("nan:" + new ArrayBuffer(NaN).byteLength);
             out.push("trunc:" + new ArrayBuffer(2.9).byteLength);
+            out.push("negative-zero:" + new ArrayBuffer(-0.5).byteLength);
+            try {
+                new ArrayBuffer(9007199254740992);
+            } catch (e) {
+                out.push("huge:" + e.name);
+            }
             try {
                 new ArrayBuffer(-1);
                 out.push("negative:no-throw");
@@ -6687,7 +6693,9 @@ mod tests {
         let r = dom.get_element_by_id("r").unwrap();
         assert_eq!(
             r.borrow().value.get_attr("data-out"),
-            Some("empty:0;undefined:0;nan:0;trunc:2;negative:RangeError")
+            Some(
+                "empty:0;undefined:0;nan:0;trunc:2;negative-zero:0;huge:RangeError;negative:RangeError"
+            )
         );
     }
 
