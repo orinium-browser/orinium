@@ -923,13 +923,125 @@ pub(crate) fn class_selector(value: &JSValue) -> String {
         .collect()
 }
 
-fn document_get_elements_by_class_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let selector = class_selector(args.get(1).unwrap_or(&JSValue::undefined()));
-    if selector.is_empty() {
-        return Ok(vm.array_from_values(Vec::new()));
+/// Keep the query root and tokens rather than a snapshot of matching nodes.
+/// Re-evaluating on access also covers mutations performed outside JS.
+pub(crate) fn document_get_elements_by_class_name(
+    _vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
+    use pixi_byte::value::jsobject::HOST_GET_PROPERTY;
+    let mut list = JSObject::new();
+    let scope = args.first().cloned().unwrap_or(JSValue::undefined());
+    let tokens = args.get(1).map(JSValue::to_string).unwrap_or_default();
+    list.define_property("__root".into(), Property::read_only(scope));
+    list.define_property(
+        "__tokens".into(),
+        Property::read_only(JSValue::from_string(tokens)),
+    );
+    list.define_property(
+        "length".into(),
+        read_only_accessor_property(class_list_length),
+    );
+    list.set(
+        HOST_GET_PROPERTY.into(),
+        JSValue::from_native_function(class_list_index),
+    );
+    list.set(
+        "item".into(),
+        JSValue::from_native_function(class_list_item),
+    );
+    list.set(
+        "@@iterator".into(),
+        JSValue::from_native_function(class_list_iterator),
+    );
+    Ok(JSValue::from_object(Rc::new(RefCell::new(list))))
+}
+
+fn class_matches(vm: &VM, list: &JSValue) -> Vec<NodeRef<HtmlNodeType>> {
+    let Some(obj) = list.as_object() else {
+        return vec![];
+    };
+    let scope = obj.borrow().get("__root");
+    let tokens = obj.borrow().get("__tokens").to_string();
+    let mut required = tokens.split_ascii_whitespace();
+    let Some(first) = required.next() else {
+        return vec![];
+    };
+    let tree = document_tree(vm, &scope);
+    let mut nodes = tree.get_elements_by_class_name(first);
+    nodes.retain(|node| {
+        !Rc::ptr_eq(node, &tree.root)
+            && required.clone().all(|token| {
+                node.borrow()
+                    .value
+                    .get_attr("class")
+                    .is_some_and(|v| v.split_ascii_whitespace().any(|c| c == token))
+            })
+    });
+    nodes
+}
+
+fn class_list_length(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(JSValue::from_number(
+        class_matches(vm, &args[0]).len() as f64
+    ))
+}
+
+fn class_list_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let key = args[1].to_string();
+    let Ok(index) = key.parse::<usize>() else {
+        return Ok(JSValue::undefined());
+    };
+    if index.to_string() != key {
+        return Ok(JSValue::undefined());
     }
-    let tree = document_tree(vm, args.first().unwrap_or(&JSValue::undefined()));
-    Ok(expose_node_list(vm, tree.query_selector_all(&selector)))
+    Ok(class_matches(vm, &args[0])
+        .into_iter()
+        .nth(index)
+        .and_then(|node| expose_node(vm, node))
+        .unwrap_or(JSValue::undefined()))
+}
+
+fn class_list_item(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let index = args
+        .get(1)
+        .map(JSValue::to_number)
+        .unwrap_or_default()
+        .trunc()
+        .rem_euclid(4294967296.0) as usize;
+    Ok(class_matches(vm, &args[0])
+        .into_iter()
+        .nth(index)
+        .and_then(|node| expose_node(vm, node))
+        .unwrap_or(JSValue::null()))
+}
+
+fn class_list_iterator(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let mut iter = JSObject::new();
+    iter.set("list".into(), args[0].clone());
+    iter.set("index".into(), JSValue::from_number(0.0));
+    iter.set(
+        "next".into(),
+        JSValue::from_native_function(class_list_next),
+    );
+    Ok(JSValue::from_object(Rc::new(RefCell::new(iter))))
+}
+
+fn class_list_next(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let iter = args[0]
+        .as_object()
+        .ok_or_else(|| JSError::TypeError("Invalid iterator".into()))?;
+    let index = iter.borrow().get("index");
+    let list = iter.borrow().get("list");
+    let value = class_list_index(vm, vec![list, index.clone()])?;
+    iter.borrow_mut().set(
+        "index".into(),
+        JSValue::from_number(index.to_number() + 1.0),
+    );
+    let mut result = JSObject::new();
+    result.set("done".into(), JSValue::from_bool(value.is_undefined()));
+    result.set("value".into(), value);
+    Ok(JSValue::from_object(Rc::new(RefCell::new(result))))
 }
 
 /// `document.scripts` — every `<script>` element in document order.

@@ -9,8 +9,8 @@ use crate::engine::js::web_apis::dom::custom_elements::{
     fire_attribute_changed_callback, notify_subtree_connected, notify_subtree_disconnected,
 };
 use crate::engine::js::web_apis::dom::document::{
-    class_selector, create_text_node, expose_detached_node, expose_node, expose_node_list,
-    make_iframe_document,
+    create_text_node, document_get_elements_by_class_name, expose_detached_node, expose_node,
+    expose_node_list, make_iframe_document,
 };
 use crate::engine::js::web_apis::dom::dom_exception::throw_dom_exception;
 use crate::engine::js::web_apis::dom::events::event_flag;
@@ -634,7 +634,7 @@ pub(crate) fn make_element(
     );
     obj.set(
         "getElementsByClassName".to_string(),
-        JSValue::from_native_function(element_get_elements_by_class_name),
+        JSValue::from_native_function(document_get_elements_by_class_name),
     );
     obj.set(
         "dispatchEvent".to_string(),
@@ -2002,18 +2002,6 @@ fn element_get_elements_by_tag_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult
     } else {
         tag_name.to_ascii_lowercase()
     };
-    let nodes = DomTree::query_selector_all_within(&scope, &selector);
-    Ok(expose_node_list(vm, nodes))
-}
-
-fn element_get_elements_by_class_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(scope) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(vm.array_from_values(Vec::new()));
-    };
-    let selector = class_selector(args.get(1).unwrap_or(&UNDEFINED));
-    if selector.is_empty() {
-        return Ok(vm.array_from_values(Vec::new()));
-    }
     let nodes = DomTree::query_selector_all_within(&scope, &selector);
     Ok(expose_node_list(vm, nodes))
 }

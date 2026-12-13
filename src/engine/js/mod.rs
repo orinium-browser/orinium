@@ -5191,6 +5191,33 @@ mod tests {
     }
 
     #[test]
+    fn class_collections_follow_mutations_within_their_scope() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"<html><body><div id="result"></div><section><p class="a b" id="first"></p><p class="a" id="next"></p></section><p class="a b"></p></body></html>"#,
+        );
+        runtime.run_script(
+            r#"
+            let scope = document.querySelector("section");
+            let list = scope.getElementsByClassName("a b");
+            let all = document.getElementsByClassName("b");
+            let before = list[0].id;
+            list.item(0).remove();
+            document.getElementById("next").setAttribute("class", "b a");
+            let ids = "";
+            for (let el of list) ids += el.id;
+            let value = [before, list.length, list[0].id, all.length, ids, list.item(1) === null].join(",");
+            document.getElementById("result").setAttribute("data-value", String(value));
+            "#,
+            None,
+        );
+        let node = dom.get_element_by_id("result").unwrap();
+        assert_eq!(
+            node.borrow().value.get_attr("data-value"),
+            Some("first,1,next,2,next,true")
+        );
+    }
+
+    #[test]
     fn custom_elements_define_and_connect() {
         let (mut runtime, dom) =
             runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);
