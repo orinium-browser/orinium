@@ -1,6 +1,24 @@
 use pixi_byte::JSEngine;
 
 #[test]
+fn construct_reads_bound_new_target_prototype_before_call() {
+    let mut engine = JSEngine::new();
+    let value = engine
+        .eval(
+            r#"
+        let order = '';
+        function Target() { order += 'call'; }
+        let Bound = Target.bind(null);
+        Object.defineProperty(Bound, 'prototype', {get() { order += 'get'; throw 42; }});
+        try { Reflect.construct(Target, [], Bound); } catch (e) { order += e; }
+        order
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value.to_string(), "get42");
+}
+
+#[test]
 fn direct_eval_shares_parameter_bindings_but_respects_shadowing() {
     let mut engine = JSEngine::new();
     let value = engine

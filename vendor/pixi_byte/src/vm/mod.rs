@@ -432,11 +432,9 @@ impl VM {
                 } else {
                     format!("bound {target_name}")
                 };
-                (
-                    !bound.target.is_arrow_function(),
-                    bound_len,
-                    Some(bound_name),
-                )
+                // Bound functions inherit constructibility, but have no own
+                // prototype until one is explicitly defined.
+                (false, bound_len, Some(bound_name))
             }
             _ => return None,
         };
@@ -2827,15 +2825,9 @@ impl VM {
         let new_target_prototype = explicit_new_target
             .as_ref()
             .filter(|nt| !nt.strict_equals(&constructor))
-            .and_then(|nt| match nt.kind() {
-                JsValueKind::Function => self
-                    .user_function_object(nt)
-                    .and_then(|properties| properties.borrow().get("prototype").as_object()),
-                JsValueKind::Object => nt
-                    .as_object()
-                    .and_then(|object| object.borrow().get("prototype").as_object()),
-                _ => None,
-            });
+            .map(|nt| self.resolve_method_property(nt, "prototype"))
+            .transpose()?
+            .and_then(|proto| proto.as_object());
         let callable_prototype = self
             .user_function_object(&callable)
             .and_then(|properties| properties.borrow().get("prototype").as_object());
