@@ -4542,19 +4542,15 @@ pub(crate) fn set_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     }
     node.borrow_mut().clear_children();
 
+    // `innerHTML` is fragment parsing, not document parsing: parsing as a
+    // document wrapped the markup in implied html/head/body and dropped
+    // whitespace-only text nodes, which shifted Svelte's counted
+    // `nextSibling` steps between comment anchors onto the wrong nodes.
     let mut parser = HtmlParser::new(&html);
-    let fragment = parser.parse();
-    if let Some(head) = fragment.get_elements_by_tag_name("head").into_iter().next() {
-        let children = head.borrow().children().to_vec();
-        for child in children {
-            TreeNode::append_child(&node, child);
-        }
-    }
-    if let Some(body) = fragment.get_elements_by_tag_name("body").into_iter().next() {
-        let children = body.borrow().children().to_vec();
-        for child in children {
-            TreeNode::append_child(&node, child);
-        }
+    let fragment = parser.parse_fragment();
+    let children = fragment.root.borrow().children().to_vec();
+    for child in children {
+        TreeNode::append_child(&node, child);
     }
     // `innerHTML` markup is parsed into elements that have no class yet; on a
     // connected element they are upgraded and connected here, like the parser's

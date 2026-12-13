@@ -2421,8 +2421,10 @@ fn document_write(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         return Ok(JSValue::undefined());
     }
 
-    // Reuse existing HTML parser
-    let parsed = HtmlParser::new(&text).parse();
+    // `document.write` into an existing document inserts at the current
+    // insertion point; here that is approximated by appending fragment
+    // children to `<body>`, preserving whitespace text nodes.
+    let parsed = HtmlParser::new(&text).parse_fragment();
 
     // Find insertion target: prefer existing <body>
     let target = with_host(vm, |host| host.dom.query_selector("body")).flatten();
@@ -2432,14 +2434,7 @@ fn document_write(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         return Ok(JSValue::undefined());
     };
 
-    // Extract children from the parsed body, not the root.
-    // Parser::new(text).parse() produces Document -> html -> body -> content,
-    // so we must drill into the parsed body to avoid inserting a nested <html>.
-    let source = parsed
-        .query_selector("body")
-        .unwrap_or_else(|| Rc::clone(&parsed.root));
-
-    let children: Vec<_> = source.borrow().children().to_vec();
+    let children: Vec<_> = parsed.root.borrow().children().to_vec();
     for child in children {
         TreeNode::append_child(&target, Rc::clone(&child));
         notify_subtree_connected(vm, &child);
@@ -2815,20 +2810,18 @@ fn iframe_document_write(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if text.is_empty() {
         return Ok(JSValue::undefined());
     }
-    let parsed = HtmlParser::new(&text).parse();
     let root = Rc::clone(&tree.root);
     let constructing = root.borrow().children().is_empty();
     let (target, children) = if constructing {
+        let parsed = HtmlParser::new(&text).parse();
         let children: Vec<NodeRef<HtmlNodeType>> = parsed.root.borrow().children().to_vec();
         (root, children)
     } else {
         let Some(body) = tree.query_selector("body") else {
             return Ok(JSValue::undefined());
         };
-        let source = parsed
-            .query_selector("body")
-            .unwrap_or_else(|| Rc::clone(&parsed.root));
-        let children: Vec<NodeRef<HtmlNodeType>> = source.borrow().children().to_vec();
+        let parsed = HtmlParser::new(&text).parse_fragment();
+        let children: Vec<NodeRef<HtmlNodeType>> = parsed.root.borrow().children().to_vec();
         (body, children)
     };
     for child in children {

@@ -855,7 +855,30 @@ impl<'a> Parser<'a> {
         self
     }
 
+    /// Parses `input` as a fragment (the `innerHTML` algorithm), not as a
+    /// whole document. The returned tree's root is a `DocumentFragment`
+    /// holding the fragment's children in order, whitespace text nodes
+    /// included: no implied `<html>`/`<head>`/`<body>` is wrapped around
+    /// them and [`split_head_and_body`] never drops a whitespace-only node.
+    /// Templates in the fragment still own their content fragment.
+    ///
+    /// This matters beyond fidelity: template-driven frameworks (Svelte 5)
+    /// count siblings between comment anchors (`nextSibling` steps), and a
+    /// dropped space shifts every anchor after it onto the wrong node.
+    pub fn parse_fragment(&mut self) -> DomTree {
+        self.parse_inner(true)
+    }
+
     pub fn parse(&mut self) -> DomTree {
+        self.parse_inner(false)
+    }
+
+    fn parse_inner(&mut self, fragment: bool) -> DomTree {
+        if fragment {
+            let root = Tree::new(HtmlNodeType::DocumentFragment);
+            self.stack = vec![Rc::clone(&root.root)];
+            self.tree = root;
+        }
         loop {
             let token = {
                 let mut tokenizer = std::mem::take(&mut self.tokenizer);
@@ -876,6 +899,9 @@ impl<'a> Parser<'a> {
                 Token::Comment(_) => self.handle_comment(token),
                 Token::Text(_) => self.handle_text(token),
             }
+        }
+        if fragment {
+            return DomTree::from_root(Rc::clone(&self.tree.root));
         }
         self.autofill_elements();
         apply_suspense_replacements(&self.tree);
@@ -1567,7 +1593,11 @@ fn split_head_and_body(nodes: Vec<NodeRef<HtmlNodeType>>) -> HeadBodySplit {
                 Slot::HeadContent
             }
             HtmlNodeType::Text(text) if text.trim().is_empty() => Slot::Drop,
-            HtmlNodeType::Comment(_) => Slot::Drop,
+            // Comments are meaningful anchors (Svelte keeps them in template
+            // fragments), so they must survive the head/body split. They do not
+            // start the body, so a following <meta> still stays in the head.
+            HtmlNodeType::Comment(_) if body_started => Slot::BodyContent,
+            HtmlNodeType::Comment(_) => Slot::HeadContent,
             _ => Slot::BodyContent,
         };
         if matches!(slot, Slot::Body | Slot::BodyContent) {
@@ -1790,5 +1820,33 @@ mod tests {
         // The <title> is inert template content: unreachable from the document.
         assert!(tree.query_selector("title").is_none());
         assert_eq!(DomTree::inner_text(&find_first_fragment(&template)), "t");
+    }
+
+    #[test]
+    fn fragment_keeps_whitespace_text_nodes_between_anchors() {
+        let tree = Parser::new("<!----> <!----> <!----> <main><div><!----></div></main> <!---->")
+            .parse_fragment();
+        assert!(matches!(
+            tree.root.borrow().value,
+            HtmlNodeType::DocumentFragment
+        ));
+        let kids = children_of(&tree.root);
+        assert_eq!(kids.len(), 9);
+        let shape: Vec<String> = kids
+            .iter()
+            .map(|k| match &k.borrow().value {
+                HtmlNodeType::Comment(_) => "#comment".to_string(),
+                HtmlNodeType::Text(t) => format!("#text:{t}"),
+                HtmlNodeType::Element { tag_name, .. } => tag_name.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                "#comment", "#text: ", "#comment", "#text: ", "#comment", "#text: ", "main",
+                "#text: ", "#comment"
+            ]
+        );
     }
 }
