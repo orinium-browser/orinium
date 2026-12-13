@@ -87,6 +87,16 @@ fn css_supports(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         None => return Ok(JSValue::from_bool(false)),
     };
 
+    if let Some(selector) = text
+        .trim()
+        .strip_prefix("selector(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let supported = crate::engine::css::selector_text::parse_selector_text(selector)
+            .is_some_and(|s| s.supported);
+        return Ok(JSValue::from_bool(supported));
+    }
+
     // `CSS.supports("display: flex")` — single condition-text form.
     if text.contains(':') {
         return Ok(JSValue::from_bool(supports_condition_text(text)));
