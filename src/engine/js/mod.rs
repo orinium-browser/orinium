@@ -5142,6 +5142,34 @@ mod tests {
     }
 
     #[test]
+    fn custom_elements_failed_construction_stops_reactions() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"<html><body><div id="result"></div><bad-element></bad-element></body></html>"#,
+        );
+        runtime.run_script(
+            r#"
+            let calls = 0;
+            class Invalid extends HTMLElement {
+                constructor() { super(); calls++; return {}; }
+                connectedCallback() { calls++; }
+            }
+            customElements.define("bad-element", Invalid);
+            let el = document.querySelector("bad-element");
+            el.remove();
+            document.body.appendChild(el);
+            let value = [el instanceof HTMLUnknownElement, el instanceof HTMLElement, el instanceof Invalid, calls].join(",");
+            document.getElementById("result").setAttribute("data-value", String(value));
+            "#,
+            None,
+        );
+        let node = dom.get_element_by_id("result").unwrap();
+        assert_eq!(
+            node.borrow().value.get_attr("data-value"),
+            Some("true,true,false,1")
+        );
+    }
+
+    #[test]
     fn custom_elements_define_and_connect() {
         let (mut runtime, dom) =
             runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);

@@ -40,6 +40,7 @@ thread_local! {
 }
 
 /// Wrapper property recording that the custom element constructor has run.
+const CE_FAILED_FLAG: &str = "__orinium_ce_failed";
 const CE_CONSTRUCTED_FLAG: &str = "__orinium_ce_constructed";
 /// Wrapper property recording that `connectedCallback` was delivered and has not
 /// been undone by a removal since.
@@ -358,6 +359,10 @@ pub(crate) fn upgrade_custom_element(
         return;
     };
 
+    if custom_element_flag(vm, dom_id, CE_FAILED_FLAG) {
+        return;
+    }
+
     if let Some(class_proto) = custom_element_class_prototype(vm, definition)
         && let Some(element) = with_host(vm, |host| host.objects.get(&dom_id).cloned()).flatten()
     {
@@ -380,13 +385,30 @@ pub(crate) fn upgrade_custom_element(
         .unwrap_or(false);
 
     if should_construct {
-        if let Err(err) = vm.call_with_new_target(
+        let result = vm.call_with_new_target(
             definition.constructor.clone(),
-            element_val,
+            element_val.clone(),
             vec![],
             definition.constructor.clone(),
-        ) {
-            log::info!("JS error in custom element constructor: {}", err);
+        );
+        if !matches!(&result, Ok(value) if value.strict_equals(&element_val)) {
+            if let Err(err) = result {
+                log::info!("JS error in custom element constructor: {}", err);
+            }
+            // The parser keeps the node in the tree, but a failed construction
+            // must not expose the class or enqueue further custom reactions.
+            set_custom_element_flag(vm, dom_id, CE_FAILED_FLAG, true);
+            let constructor = vm.global_object.borrow().get("HTMLUnknownElement");
+            if let Some(element) = element_val.as_object()
+                && let Some(ctor) = constructor.as_object()
+                && let Some(proto) = ctor.borrow().get("prototype").as_object()
+            {
+                element.borrow_mut().set_prototype(Some(proto));
+                element
+                    .borrow_mut()
+                    .set("constructor".to_string(), constructor);
+            }
+            return;
         }
 
         // Per the Custom Elements spec, upgrading reports every observed
@@ -693,7 +715,9 @@ fn is_custom_element_constructed(vm: &VM, node: &NodeRef<HtmlNodeType>) -> bool 
 
 /// Delivers `connectedCallback` for one connection, at most once.
 fn fire_connected_once(vm: &mut VM, dom_id: u64) {
-    if custom_element_flag(vm, dom_id, CE_CONNECTED_FLAG) {
+    if custom_element_flag(vm, dom_id, CE_FAILED_FLAG)
+        || custom_element_flag(vm, dom_id, CE_CONNECTED_FLAG)
+    {
         return;
     }
     set_custom_element_flag(vm, dom_id, CE_CONNECTED_FLAG, true);
@@ -904,6 +928,9 @@ fn dispatch_attribute_changed(
     new_value: Option<&str>,
     sync: bool,
 ) {
+    if custom_element_flag(vm, dom_id, CE_FAILED_FLAG) {
+        return;
+    }
     let tag_name = with_host(vm, |host| {
         host.refs
             .get(&dom_id)
