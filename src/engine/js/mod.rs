@@ -5170,6 +5170,27 @@ mod tests {
     }
 
     #[test]
+    fn thrown_dom_exceptions_keep_the_realm_prototype() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"<html><body><div id="result"></div><table></table></body></html>"#,
+        );
+        runtime.run_script(
+            r#"
+            let value;
+            try { document.querySelector("table").deleteRow(0); }
+            catch (e) { value = [e.name, e.code, e.constructor === DOMException, e instanceof DOMException, e instanceof Error].join(","); }
+            document.getElementById("result").setAttribute("data-value", String(value));
+            "#,
+            None,
+        );
+        let node = dom.get_element_by_id("result").unwrap();
+        assert_eq!(
+            node.borrow().value.get_attr("data-value"),
+            Some("IndexSizeError,1,true,true,true")
+        );
+    }
+
+    #[test]
     fn custom_elements_define_and_connect() {
         let (mut runtime, dom) =
             runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);

@@ -71,7 +71,13 @@ pub(crate) fn make_dom_exception_constructor() -> Rc<RefCell<JSObject>> {
     // Static constants on the constructor itself
     define_exception_constants(&mut constructor);
 
-    Rc::new(RefCell::new(constructor))
+    let constructor = Rc::new(RefCell::new(constructor));
+    let mut descriptor = Property::data(JSValue::from_object(Rc::clone(&constructor)));
+    descriptor.enumerable = false;
+    prototype
+        .borrow_mut()
+        .define_property("constructor".to_string(), descriptor);
+    constructor
 }
 
 /// Defines the legacy `DOMException` numeric code constants on an object so
@@ -171,11 +177,15 @@ fn dom_exception_to_string(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
 /// Builds a DOMException error object and returns a `JSError::Thrown` for use
 /// in native function implementations that need to throw a DOMException.
 ///
-/// This constructs the object directly (without calling the JS constructor) so
-/// it can be used from Rust code without a VM reference for the constructor
-/// lookup.
-pub(crate) fn throw_dom_exception(message: &str, name: &str) -> JSError {
-    let mut obj = JSObject::new();
+/// Resolve the prototype in the throwing realm without calling user code.
+pub(crate) fn throw_dom_exception(vm: &VM, message: &str, name: &str) -> JSError {
+    let prototype = vm
+        .global_object
+        .borrow()
+        .get("DOMException")
+        .as_object()
+        .and_then(|ctor| ctor.borrow().get("prototype").as_object());
+    let mut obj = JSObject::with_prototype(prototype);
     define_exception_constants(&mut obj);
     obj.define_property(
         "name".to_string(),

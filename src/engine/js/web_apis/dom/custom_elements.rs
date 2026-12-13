@@ -170,7 +170,7 @@ fn custom_elements_define(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
         return if name.is_empty() {
             Err(JSError::TypeError(msg))
         } else {
-            Err(throw_dom_exception(&msg, "NotSupportedError"))
+            Err(throw_dom_exception(vm, &msg, "NotSupportedError"))
         };
     }
     let Some(constructor) = args.get(2).cloned() else {
@@ -189,6 +189,7 @@ fn custom_elements_define(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
         with_host(vm, |host| host.custom_elements.contains_key(&name)).unwrap_or(false);
     if already_defined {
         return Err(throw_dom_exception(
+            vm,
             &format!(
                 "Failed to execute 'define' on 'CustomElementRegistry': the name '{name}' has already been used with this registry"
             ),
@@ -209,6 +210,7 @@ fn custom_elements_define(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     .unwrap_or(false);
     if constructor_used {
         return Err(throw_dom_exception(
+            vm,
             "Failed to execute 'define' on 'CustomElementRegistry': this constructor has already been used with this registry",
             "NotSupportedError",
         ));

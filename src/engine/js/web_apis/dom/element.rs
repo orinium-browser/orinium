@@ -1130,6 +1130,7 @@ pub(crate) fn append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
 
     if TreeNode::is_inclusive_ancestor(&child, &parent) {
         return Err(throw_dom_exception(
+            vm,
             "The new child element is an ancestor of the parent element",
             "HierarchyRequestError",
         ));
@@ -1139,6 +1140,7 @@ pub(crate) fn append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
     // fragment's contents spliced in directly.
     if is_document && matches!(child.borrow().value, HtmlNodeType::DocumentFragment) {
         return Err(throw_dom_exception(
+            vm,
             "Cannot append a DocumentFragment to a Document",
             "HierarchyRequestError",
         ));
@@ -3607,6 +3609,7 @@ fn delete_row(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         i if i >= 0 && (i as usize) < rows.len() => rows.get(i as usize),
         _ => {
             return Err(throw_dom_exception(
+                vm,
                 "Row index out of bounds",
                 "IndexSizeError",
             ));
@@ -5201,6 +5204,7 @@ fn get_element_offset_top(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
 pub(crate) fn element_get_animations(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if dom_node(vm, args.first().unwrap_or(&UNDEFINED)).is_none() {
         return Err(throw_dom_exception(
+            vm,
             "getAnimations called on incompatible receiver",
             "TypeMismatchError",
         ));
@@ -5214,6 +5218,7 @@ pub(crate) fn element_get_animations(vm: &mut VM, args: Vec<JSValue>) -> JSResul
 pub(crate) fn element_request_fullscreen(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if dom_node(vm, args.first().unwrap_or(&UNDEFINED)).is_none() {
         return Err(throw_dom_exception(
+            vm,
             "requestFullscreen called on incompatible receiver",
             "TypeMismatchError",
         ));
@@ -5230,6 +5235,7 @@ pub(crate) fn element_request_fullscreen(vm: &mut VM, args: Vec<JSValue>) -> JSR
 pub(crate) fn element_scroll_into_view(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if dom_node(vm, args.first().unwrap_or(&UNDEFINED)).is_none() {
         return Err(throw_dom_exception(
+            vm,
             "scrollIntoView called on incompatible receiver",
             "TypeMismatchError",
         ));
@@ -5246,6 +5252,7 @@ pub(crate) fn element_scroll_into_view(vm: &mut VM, args: Vec<JSValue>) -> JSRes
 pub(crate) fn element_scroll_to(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if dom_node(vm, args.first().unwrap_or(&UNDEFINED)).is_none() {
         return Err(throw_dom_exception(
+            vm,
             "scrollTo called on incompatible receiver",
             "TypeMismatchError",
         ));

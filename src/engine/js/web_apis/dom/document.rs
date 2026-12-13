@@ -1098,6 +1098,7 @@ fn adopt_owner_document(this: &JSValue, node: &NodeRef<HtmlNodeType>) {
 pub(crate) fn create_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(tag_name) = args.get(1).and_then(JSValue::as_string) else {
         return Err(throw_dom_exception(
+            vm,
             "Must provide a tag name",
             "SyntaxError",
         ));
@@ -1105,6 +1106,7 @@ pub(crate) fn create_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     let tag_name = tag_name.trim().to_ascii_lowercase();
     if !is_valid_element_name(&tag_name) {
         return Err(throw_dom_exception(
+            vm,
             &format!("The tag name provided ('{tag_name}') is not a valid name"),
             "InvalidCharacterError",
         ));
@@ -1132,6 +1134,7 @@ fn create_element_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     };
     let Some(qualified_name) = args.get(2).and_then(JSValue::as_string) else {
         return Err(throw_dom_exception(
+            vm,
             "Must provide a qualified name",
             "SyntaxError",
         ));
@@ -1143,6 +1146,7 @@ fn create_element_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         Ok(parts) => parts,
         Err(code) => {
             return Err(throw_dom_exception(
+                vm,
                 "The qualified name provided is not a valid name",
                 exception_name_for_code(code),
             ));
@@ -1150,6 +1154,7 @@ fn create_element_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     };
     validate_namespace(&prefix, &local_name, &namespace).map_err(|code| {
         throw_dom_exception(
+            vm,
             "The qualified name and namespace provided are not valid",
             exception_name_for_code(code),
         )
@@ -1238,6 +1243,7 @@ fn create_processing_instruction(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JS
         .unwrap_or_default();
     if target.is_empty() {
         return Err(throw_dom_exception(
+            vm,
             "Processing instruction target must not be empty",
             "SyntaxError",
         ));
@@ -1465,6 +1471,7 @@ fn dom_implementation_has_feature(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult
 fn dom_implementation_create_document_type(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(qualified_name) = args.get(1).and_then(JSValue::as_string) else {
         return Err(throw_dom_exception(
+            vm,
             "Must provide a qualified name",
             "SyntaxError",
         ));
@@ -1472,6 +1479,7 @@ fn dom_implementation_create_document_type(vm: &mut VM, args: Vec<JSValue>) -> J
     let qualified_name = qualified_name.trim();
     if validate_qualified_name(qualified_name).is_err() {
         return Err(throw_dom_exception(
+            vm,
             "The qualified name provided is not a valid name",
             "NamespaceError",
         ));
@@ -1479,6 +1487,7 @@ fn dom_implementation_create_document_type(vm: &mut VM, args: Vec<JSValue>) -> J
     if qualified_name.contains(':') {
         // A qualified name for a DocumentType must not contain a prefix.
         return Err(throw_dom_exception(
+            vm,
             "A DocumentType qualified name must not have a prefix",
             "NamespaceError",
         ));
@@ -1531,12 +1540,14 @@ fn dom_implementation_create_document(vm: &mut VM, args: Vec<JSValue>) -> JSResu
     if !qualified_name.is_empty() {
         let (prefix, local_name) = validate_qualified_name(&qualified_name).map_err(|code| {
             throw_dom_exception(
+                vm,
                 "The qualified name provided is not a valid name",
                 exception_name_for_code(code),
             )
         })?;
         validate_namespace(&prefix, &local_name, &namespace).map_err(|code| {
             throw_dom_exception(
+                vm,
                 "The qualified name and namespace provided are not valid",
                 exception_name_for_code(code),
             )
@@ -1767,6 +1778,7 @@ fn document_element_from_point(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVa
     let y = args.get(2).map(JSValue::to_number).unwrap_or(f64::NAN);
     if !x.is_finite() || !y.is_finite() {
         return Err(throw_dom_exception(
+            vm,
             "elementFromPoint: coordinates must be finite numbers",
             "TypeError",
         ));
@@ -1783,6 +1795,7 @@ fn document_elements_from_point(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSV
     let y = args.get(2).map(JSValue::to_number).unwrap_or(f64::NAN);
     if !x.is_finite() || !y.is_finite() {
         return Err(throw_dom_exception(
+            vm,
             "elementsFromPoint: coordinates must be finite numbers",
             "TypeError",
         ));
