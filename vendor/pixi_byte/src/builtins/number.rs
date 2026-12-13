@@ -421,6 +421,10 @@ pub fn install(global: &Rc<RefCell<JSObject>>) {
 
     let mut constructor = JSObject::new();
     constructor.set(
+        "__construct__".into(),
+        JSValue::from_native_function(number_constructor),
+    );
+    constructor.set(
         "__call__".to_string(),
         JSValue::from_native_function(number_constructor),
     );

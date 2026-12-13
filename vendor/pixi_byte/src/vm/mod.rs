@@ -1098,6 +1098,11 @@ impl VM {
             }
 
             Opcode::LoadThis => {
+                if !self.current_frame().this_initialized {
+                    return Err(JSError::ReferenceError(
+                        "Cannot access this before super()".into(),
+                    ));
+                }
                 let value = self.current_frame().this.clone();
                 self.stack.push(value);
             }
@@ -1918,6 +1923,29 @@ impl VM {
                     }
                 }
             }
+            Opcode::CallSuper => {
+                let arguments = self.pop()?.as_object().unwrap();
+                let values = arguments.borrow();
+                let args = (0..values.get("length").to_number() as usize)
+                    .map(|i| values.get_index(i))
+                    .collect();
+                let base = self.pop()?;
+                let frame = self.current_frame();
+                let result = self.construct_inner(
+                    base,
+                    args,
+                    Some(frame.new_target.clone()),
+                    None,
+                    Some(frame.this.clone()),
+                )?;
+                let frame = self.current_frame_mut();
+                if frame.this_initialized {
+                    return Err(JSError::ReferenceError("super() was already called".into()));
+                }
+                frame.this = result.clone();
+                frame.this_initialized = true;
+                self.stack.push(result);
+            }
             Opcode::ClassHeritage => {
                 let parent = self.pop()?;
                 let constructor = self.pop()?;
@@ -2512,10 +2540,26 @@ impl VM {
         let old_stack = std::mem::take(&mut self.stack);
         self.frames
             .push(CallFrame::new(env, this, new_target, function_name));
+        self.current_frame_mut().this_initialized = !func.derived_constructor;
         // 各関数呼び出しは自身のバイトコード先頭から実行を開始するため、
         // 呼び出し元の execute ループで残っていた current_pc をリセットする。
         self.current_pc = 0;
-        let result = self.execute(&func, None);
+        let result = self.execute(&func, None).and_then(|value| {
+            let frame = self.current_frame();
+            if !func.derived_constructor || value.is_object() || value.is_callable() {
+                Ok(value)
+            } else if !value.is_undefined() {
+                Err(JSError::TypeError(
+                    "Derived constructor returned a primitive".into(),
+                ))
+            } else if !frame.this_initialized {
+                Err(JSError::ReferenceError(
+                    "Derived constructor must call super()".into(),
+                ))
+            } else {
+                Ok(frame.this.clone())
+            }
+        });
 
         if let Some(frame) = self.frames.pop() {
             let env = frame.env.clone();
@@ -2763,9 +2807,26 @@ impl VM {
     pub(crate) fn construct_with_new_target(
         &mut self,
         constructor: JSValue,
+        args: Vec<JSValue>,
+        explicit_new_target: Option<JSValue>,
+        constructor_name: Option<&str>,
+    ) -> JSResult<JSValue> {
+        self.construct_inner(
+            constructor,
+            args,
+            explicit_new_target,
+            constructor_name,
+            None,
+        )
+    }
+
+    fn construct_inner(
+        &mut self,
+        constructor: JSValue,
         mut args: Vec<JSValue>,
         explicit_new_target: Option<JSValue>,
         constructor_name: Option<&str>,
+        receiver: Option<JSValue>,
     ) -> JSResult<JSValue> {
         let new_target = explicit_new_target
             .as_ref()
@@ -2861,7 +2922,9 @@ impl VM {
             .or(callable_prototype)
             .or(direct_prototype)
             .or_else(|| Some(Rc::clone(&self.object_prototype)));
-        let this = JSValue::from_object(Rc::new(RefCell::new(JSObject::with_prototype(prototype))));
+        let this = receiver.unwrap_or_else(|| {
+            JSValue::from_object(Rc::new(RefCell::new(JSObject::with_prototype(prototype))))
+        });
         let previous_new_target =
             std::mem::replace(&mut self.construct_new_target, new_target.clone());
         let result = self.call_with_new_target(callable, this.clone(), args, new_target);
@@ -2957,6 +3020,9 @@ impl VM {
                     name,
                     identity: _,
                 } = callee.as_function().unwrap();
+                if chunk.class_constructor && new_target.is_undefined() {
+                    return Err(JSError::TypeError("Class constructor requires new".into()));
+                }
                 // 関数名は String 化せず、インターニングテーブル + ID のまま保持し
                 // スタックトレース整形時にのみ解決する（呼び出しごとのアロケーションを排除）
                 let func_name = name.map(|id| FunctionName::new(Rc::clone(&chunk.intern), id));

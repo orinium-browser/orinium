@@ -380,7 +380,12 @@ pub(crate) fn upgrade_custom_element(
         .unwrap_or(false);
 
     if should_construct {
-        if let Err(err) = vm.call(definition.constructor.clone(), element_val, vec![]) {
+        if let Err(err) = vm.call_with_new_target(
+            definition.constructor.clone(),
+            element_val,
+            vec![],
+            definition.constructor.clone(),
+        ) {
             log::info!("JS error in custom element constructor: {}", err);
         }
 

@@ -1,6 +1,32 @@
 use pixi_byte::JSEngine;
 
 #[test]
+fn derived_construction_binds_super_result_and_checks_this() {
+    let mut engine = JSEngine::new();
+    let value = engine.eval(r#"
+        class Base { constructor(a) { return {a}; } }
+        class Derived extends Base {
+          constructor() {
+            let before;
+            try { this.x = 1; } catch (e) { before = e.name; }
+            super(4);
+            this.before = before;
+            try { super(5); } catch (e) { this.after = e.name; }
+          }
+        }
+        const d = new Derived();
+        const errors = [];
+        try { Base(); } catch(e) { errors.push(e.name); }
+        try { new (class extends Base { constructor(){ return undefined; } })(); } catch(e) { errors.push(e.name); }
+        [d.a,d.before,d.after,errors.join('/')].join(',')
+    "#).unwrap();
+    assert_eq!(
+        value.to_string(),
+        "4,ReferenceError,ReferenceError,TypeError/ReferenceError"
+    );
+}
+
+#[test]
 fn class_heritage_preserves_callable_identity_and_null_prototypes() {
     let mut engine = JSEngine::new();
     let value = engine.eval(r#"

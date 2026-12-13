@@ -109,6 +109,7 @@ pub enum Opcode {
     CallFunction(usize),   // 呼び出し（引数個数） - スタックから argN..arg1, func を使う
     CallFunctionNamed(usize, String),
     ClassHeritage,
+    CallSuper,
     CallFunctionArray, // 呼び出し（展開済み引数配列） - スタック: ..., func, args
     CallMethod(usize), // メソッド呼び出し（arg count） - スタック: ..., object, property, arg1..argN
     CallMethodArray,
@@ -222,6 +223,8 @@ pub struct BytecodeChunk {
     /// `false` なら呼び出し時に未使用の `arguments` 配列を生成しない。
     /// 安全側のためにデフォルトは `true`（不明な場合は `arguments` を生成する）。
     pub uses_arguments: bool,
+    pub(crate) class_constructor: bool,
+    pub(crate) derived_constructor: bool,
     /// `code` を最適化した命令列のキャッシュ。
     ///
     /// チャンクは実行中不変なので、初回の `execute` で 1 度だけ構築する。
@@ -256,6 +259,8 @@ impl BytecodeChunk {
             constants: Vec::new(),
             constants_seen: std::collections::HashSet::new(),
             uses_arguments: true,
+            class_constructor: false,
+            derived_constructor: false,
             optimized: std::cell::OnceCell::new(),
             intern,
         }
@@ -327,6 +332,8 @@ impl Clone for BytecodeChunk {
             constants: self.constants.clone(),
             constants_seen: self.constants_seen.clone(),
             uses_arguments: self.uses_arguments,
+            class_constructor: self.class_constructor,
+            derived_constructor: self.derived_constructor,
             optimized: std::cell::OnceCell::new(),
             intern: Rc::clone(&self.intern),
         }
@@ -622,7 +629,14 @@ impl Compiler {
                 body,
                 is_generator,
             } => {
-                self.emit_function_value(Some(name.clone()), params, body, None, is_generator)?;
+                self.emit_function_value(
+                    Some(name.clone()),
+                    params,
+                    body,
+                    None,
+                    is_generator,
+                    false,
+                )?;
                 let name = self.intern_name(&name)?;
                 self.chunk.emit(Opcode::DefineVar(name));
             }
@@ -1702,7 +1716,7 @@ impl Compiler {
                 body,
                 is_generator,
             } => {
-                self.emit_function_value(name, params, body, None, is_generator)?;
+                self.emit_function_value(name, params, body, None, is_generator, false)?;
             }
             Expression::ArrowFunction { params, body } => {
                 let mut param_ids = Vec::with_capacity(params.len());
@@ -1736,34 +1750,20 @@ impl Compiler {
                     })?;
                     let name = self.intern_name(&binding)?;
                     self.chunk.emit(Opcode::LoadVar(name));
-                    let call = self
-                        .chunk
-                        .add_constant(JSValue::from_string("call".to_string()));
-                    self.chunk.emit(Opcode::LoadConst(call));
-                    if args.iter().any(|arg| matches!(arg, Expression::Spread(_))) {
-                        self.chunk.emit(Opcode::NewArray(0));
-                        self.chunk.emit(Opcode::LoadThis);
-                        self.chunk.emit(Opcode::ArrayAppend);
-                        for arg in args {
-                            match arg {
-                                Expression::Spread(value) => {
-                                    self.compile_expression(*value)?;
-                                    self.chunk.emit(Opcode::ArrayExtend);
-                                }
-                                value => {
-                                    self.compile_expression(value)?;
-                                    self.chunk.emit(Opcode::ArrayAppend);
-                                }
+                    self.chunk.emit(Opcode::NewArray(0));
+                    for arg in args {
+                        match arg {
+                            Expression::Spread(value) => {
+                                self.compile_expression(*value)?;
+                                self.chunk.emit(Opcode::ArrayExtend);
+                            }
+                            value => {
+                                self.compile_expression(value)?;
+                                self.chunk.emit(Opcode::ArrayAppend);
                             }
                         }
-                        self.chunk.emit(Opcode::CallMethodArray);
-                    } else {
-                        self.chunk.emit(Opcode::LoadThis);
-                        for arg in &args {
-                            self.compile_expression(arg.clone())?;
-                        }
-                        self.chunk.emit(Opcode::CallMethod(args.len() + 1));
                     }
+                    self.chunk.emit(Opcode::CallSuper);
                     return Ok(());
                 }
                 if let Expression::MemberAccess {
@@ -2027,6 +2027,7 @@ impl Compiler {
         body: Vec<Statement>,
         super_binding: Option<String>,
         is_generator: bool,
+        class_constructor: bool,
     ) -> JSResult<()> {
         let mut param_ids = Vec::with_capacity(params.len());
         for param in &params {
@@ -2041,6 +2042,8 @@ impl Compiler {
             None => None,
         };
         let mut compiler = Compiler::with_intern(Rc::clone(&self.intern), super_binding);
+        compiler.chunk.class_constructor = class_constructor;
+        compiler.chunk.derived_constructor = class_constructor && compiler.super_binding.is_some();
         if is_generator {
             compiler.generator_output = Some("__pixi_generator_values".to_string());
         }
@@ -2242,45 +2245,35 @@ impl Compiler {
         let (params, body) = match constructor {
             Some(method) => {
                 let mut body = method.body;
-                if super_binding.is_some() && body.is_empty() {
-                    // An explicit empty derived constructor has no super()
-                    // and no object return. Fail when invoked, not when the
-                    // class is defined. Instance fields never run here.
-                    body.push(Statement::Throw(Expression::New {
-                        callee: Box::new(Expression::Identifier("ReferenceError".into())),
-                        args: vec![Expression::Literal(Literal::String(
-                            "Derived constructor must call super()".into(),
-                        ))],
-                    }));
-                } else if super_binding.is_some() {
-                    // Derived classes: instance fields run right after `super()`,
-                    // which is (in practice) the first statement of the body.
-                    body.splice(1..1, field_inits);
-                } else {
+                if super_binding.is_none() {
                     body.splice(0..0, field_inits);
+                } else if let Some(pos) = body.iter().position(|s| matches!(s,
+                    Statement::Expression(Expression::Call { callee, .. }) if matches!(**callee, Expression::Super)
+                )) {
+                    body.splice(pos + 1..pos + 1, field_inits);
                 }
                 (method.params, body)
             }
             None if super_binding.is_some() => {
                 let mut body = vec![Statement::Expression(Expression::Call {
-                    callee: Box::new(Expression::MemberAccess {
-                        object: Box::new(Expression::Super),
-                        property: Box::new(Expression::Literal(Literal::String(
-                            "apply".to_string(),
-                        ))),
-                        computed: false,
-                    }),
-                    args: vec![
-                        Expression::This,
-                        Expression::Identifier("arguments".to_string()),
-                    ],
+                    callee: Box::new(Expression::Super),
+                    args: vec![Expression::Spread(Box::new(Expression::Identifier(
+                        "arguments".into(),
+                    )))],
                 })];
-                body.splice(1..1, field_inits);
+                body.extend(field_inits);
                 (Vec::new(), body)
             }
             None => (Vec::new(), field_inits),
         };
-        self.emit_function_value(name.clone(), params, body, super_binding.clone(), false)?;
+        self.emit_function_value(
+            name.clone(),
+            params,
+            body,
+            super_binding.clone(),
+            false,
+            true,
+        )?;
         let class_binding_name = self.intern_name(&class_binding)?;
         self.chunk.emit(Opcode::DefineVar(class_binding_name));
 
@@ -2319,6 +2312,7 @@ impl Compiler {
                     method.body.clone(),
                     super_binding.clone(),
                     method.is_generator,
+                    false,
                 )?;
             }
             if let Some(computed_name) = method.computed_name {
@@ -2338,6 +2332,7 @@ impl Compiler {
                     method.body,
                     super_binding.clone(),
                     method.is_generator,
+                    false,
                 )?;
                 self.chunk.emit(Opcode::SetProperty);
             }

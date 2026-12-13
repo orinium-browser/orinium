@@ -29,6 +29,7 @@ impl FunctionName {
 pub struct CallFrame {
     pub env: Rc<RefCell<Environment>>,
     pub this: JSValue,
+    pub this_initialized: bool,
     pub new_target: JSValue,
     pub function_name: Option<FunctionName>,
 }
@@ -43,6 +44,7 @@ impl CallFrame {
         CallFrame {
             env: Rc::new(RefCell::new(env)),
             this,
+            this_initialized: true,
             new_target,
             function_name,
         }
