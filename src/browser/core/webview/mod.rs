@@ -365,6 +365,7 @@ pub struct WebView {
     pending_iframe_fetches: Vec<JsIframeFetchRequest>,
     /// Classic scripts in document order. Execution starts after CSS is applied.
     pub classic_scripts: Vec<ClassicScript>,
+    scripts_awaiting_layout: Vec<JsTask>,
     next_script_index: usize,
     pending_script_fetches: HashMap<usize, ClassicScriptExecution>,
     non_blocking_scripts_scheduled: bool,
@@ -599,6 +600,7 @@ impl WebView {
             pending_navigations: Vec::new(),
             pending_iframe_fetches: Vec::new(),
             classic_scripts: Vec::new(),
+            scripts_awaiting_layout: Vec::new(),
             next_script_index: 0,
             pending_script_fetches: HashMap::new(),
             non_blocking_scripts_scheduled: false,
@@ -764,6 +766,7 @@ impl WebView {
         self.classic_scripts.clear();
         self.next_script_index = 0;
         self.pending_script_fetches.clear();
+        self.scripts_awaiting_layout.clear();
         self.non_blocking_scripts_scheduled = false;
         self.deferred_script_results.clear();
         self.next_deferred_script_index = 0;
@@ -865,11 +868,7 @@ impl WebView {
             }
 
             PagePhase::CssApplied => {
-                // A script can read geometry immediately. Queue the styled
-                // metrics before any parser-blocking script runs.
-                if !self.layout_pending {
-                    self.advance_classic_scripts(&mut tasks);
-                }
+                self.advance_classic_scripts(&mut tasks);
             }
 
             PagePhase::ScriptApplied => {
@@ -897,6 +896,9 @@ impl WebView {
         self.run_due_js_timers();
         self.try_apply_layout_results();
         if !self.layout_pending {
+            for task in std::mem::take(&mut self.scripts_awaiting_layout) {
+                self.queue_script_task(task);
+            }
             for source in std::mem::take(&mut self.decoded_image_events) {
                 self.finish_image(source, true);
             }
@@ -939,6 +941,7 @@ impl WebView {
         self.classic_scripts = parsed.scripts;
         self.next_script_index = 0;
         self.pending_script_fetches.clear();
+        self.scripts_awaiting_layout.clear();
         self.non_blocking_scripts_scheduled = false;
         self.deferred_script_results.clear();
         self.next_deferred_script_index = 0;
@@ -1608,12 +1611,22 @@ impl WebView {
 
     /// Sends a script to the JS thread for ordered execution.
     fn send_script(&mut self, source: &str, label: Option<&str>) {
+        self.queue_script_task(JsTask::RunScript {
+            source: source.to_string(),
+            label: label.map(str::to_string),
+        });
+    }
+
+    // Fetch scripts as soon as the parser discovers them. Only execution
+    // and DOMContentLoaded need to wait for the styled geometry.
+    fn queue_script_task(&mut self, task: JsTask) {
         if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::RunScript {
-                source: source.to_string(),
-                label: label.map(str::to_string),
-            });
-            self.pending_js_tasks += 1;
+            if self.layout_pending {
+                self.scripts_awaiting_layout.push(task);
+            } else {
+                processor.send(task);
+                self.pending_js_tasks += 1;
+            }
         }
     }
 
@@ -1628,10 +1641,7 @@ impl WebView {
     }
 
     fn dispatch_dom_content_loaded(&mut self) {
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::DispatchDomContentLoaded);
-            self.pending_js_tasks += 1;
-        }
+        self.queue_script_task(JsTask::DispatchDomContentLoaded);
     }
 
     fn dispatch_window_load(&mut self) {
@@ -2497,6 +2507,7 @@ impl WebView {
         self.classic_scripts.clear();
         self.next_script_index = 0;
         self.pending_script_fetches.clear();
+        self.scripts_awaiting_layout.clear();
         self.non_blocking_scripts_scheduled = false;
         self.deferred_script_results.clear();
         self.next_deferred_script_index = 0;
