@@ -3584,16 +3584,19 @@ fn delete_row(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     };
     let index = args.get(1).and_then(JSValue::as_number).unwrap_or(-1.0) as isize;
     let rows = collect_table_rows(&table);
-    let pos = if index < 0 {
-        rows.len() as isize - 1
-    } else {
-        index
-    };
-    if pos >= 0 && (pos as usize) < rows.len() {
-        let row = &rows[pos as usize];
-        if let Some(parent) = row.borrow().parent() {
-            TreeNode::remove_child(&parent, row);
+    let row = match index {
+        -1 => rows.last(),
+        i if i >= 0 && (i as usize) < rows.len() => rows.get(i as usize),
+        _ => {
+            return Err(throw_dom_exception(
+                "Row index out of bounds",
+                "IndexSizeError",
+            ));
         }
+    };
+    if let Some(row) = row
+        && TreeNode::detach(row)
+    {
         mark_dom_dirty(vm);
     }
     Ok(JSValue::undefined())

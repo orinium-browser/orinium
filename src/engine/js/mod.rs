@@ -4066,6 +4066,27 @@ mod tests {
     }
 
     #[test]
+    fn table_delete_row_detaches_from_its_section() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"<table><tbody><tr id="first"></tr><tr id="last"></tr></tbody></table>"#,
+        );
+        let removed = dom.get_element_by_id("last").unwrap();
+        runtime.run_script(
+            r#"
+            const table = document.querySelector('table');
+            try { table.deleteRow(-2); } catch (e) { table.id = e.name; }
+            table.deleteRow(-1);
+            "#,
+            None,
+        );
+        assert!(dom.get_element_by_id("IndexSizeError").is_some());
+        assert!(removed.borrow().parent().is_none());
+        assert!(dom.get_element_by_id("first").is_some());
+        assert!(dom.get_element_by_id("last").is_none());
+        assert!(runtime.needs_redraw());
+    }
+
+    #[test]
     fn remove_detaches_node_but_keeps_it_available_for_reappend() {
         let (mut runtime, dom) = runtime_from_html(
             r#"<div id="first"><span id="moving">move</span></div><div id="second"></div>"#,
