@@ -44,7 +44,7 @@ image = "0.25.10"
 ipc-channel = "0.23.0"
 log = "0.4.32"
 lru = "0.19"
-pixi_byte = { git = "https://github.com/orinium-browser/pixi_byte", rev = "e0e99e3720284cd32010eb9fa7413908b0ab6b47" }
+pixi_byte = { git = "https://github.com/orinium-browser/pixi_byte", rev = "0ef92d38d89aaa5e0a7d961bb2dabe222300e987" }
 pollster = "1.0"
 rustls = { version = "0.23.40", default-features = false, features = ["tls12"] }
 rustls-native-certs = "0.8.4"
