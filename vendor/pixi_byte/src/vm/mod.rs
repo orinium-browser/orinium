@@ -1918,6 +1918,32 @@ impl VM {
                     }
                 }
             }
+            Opcode::ClassHeritage => {
+                let parent = self.pop()?;
+                let constructor = self.pop()?;
+                let class = self.user_function_object(&constructor).unwrap();
+                let prototype = class.borrow().get("prototype").as_object().unwrap();
+                if parent.is_null() {
+                    prototype.borrow_mut().set_prototype(None);
+                } else {
+                    let base = match parent.kind() {
+                        JsValueKind::Function | JsValueKind::BoundFunction => {
+                            self.user_function_object(&parent)
+                        }
+                        JsValueKind::Object => parent
+                            .as_object()
+                            .filter(|o| !o.borrow().get("__construct__").is_undefined()),
+                        _ => None,
+                    }
+                    .ok_or_else(|| JSError::TypeError("Class extends a non-constructor".into()))?;
+                    let base_proto = self.resolve_method_property(&parent, "prototype")?;
+                    if !base_proto.is_null() && !base_proto.is_object() {
+                        return Err(JSError::TypeError("Invalid superclass prototype".into()));
+                    }
+                    class.borrow_mut().set_prototype(Some(base));
+                    prototype.borrow_mut().set_prototype(base_proto.as_object());
+                }
+            }
             Opcode::CallFunction(arg_count) => {
                 // スタック: [..., arg1, arg2, ..., func]
                 let mut args = Vec::with_capacity(*arg_count);

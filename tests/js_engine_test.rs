@@ -1,6 +1,21 @@
 use pixi_byte::JSEngine;
 
 #[test]
+fn class_heritage_preserves_callable_identity_and_null_prototypes() {
+    let mut engine = JSEngine::new();
+    let value = engine.eval(r#"
+        class Parent {}
+        class Child extends Parent {}
+        class Bare extends null {}
+        let invalid;
+        try { class Bad extends (() => 1) {} } catch(e) { invalid = e.name; }
+        [Object.getPrototypeOf(Child) === Parent, Object.getPrototypeOf(Child.prototype) === Parent.prototype,
+         Object.getPrototypeOf(Bare) === Function.prototype, Object.getPrototypeOf(Bare.prototype) === null, invalid].join(',')
+    "#).unwrap();
+    assert_eq!(value.to_string(), "true,true,true,true,TypeError");
+}
+
+#[test]
 fn construct_reads_bound_new_target_prototype_before_call() {
     let mut engine = JSEngine::new();
     let value = engine

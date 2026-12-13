@@ -168,6 +168,16 @@ fn object_get_prototype_of(vm: &mut crate::vm::VM, args: Vec<JSValue>) -> JSResu
                 .user_function_object(&obj)
                 .and_then(|object| object.borrow().get_prototype())
                 .unwrap_or_else(|| vm.function_prototype.clone());
+            // Function properties live in a separate object. Return the
+            // original function when that exact object is the prototype.
+            let callable = prototype.borrow().get("__call__");
+            if callable.is_function()
+                && vm
+                    .user_function_object(&callable)
+                    .is_some_and(|obj| Rc::ptr_eq(&obj, &prototype))
+            {
+                return Ok(callable);
+            }
             Ok(JSValue::from_object(prototype))
         }
         JsValueKind::NativeFunction | JsValueKind::BoundFunction => {

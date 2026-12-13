@@ -108,6 +108,7 @@ pub enum Opcode {
     CreateFunction(usize), // 定数プール内の関数オブジェクトを生成してプッシュ（func chunk idx）
     CallFunction(usize),   // 呼び出し（引数個数） - スタックから argN..arg1, func を使う
     CallFunctionNamed(usize, String),
+    ClassHeritage,
     CallFunctionArray, // 呼び出し（展開済み引数配列） - スタック: ..., func, args
     CallMethod(usize), // メソッド呼び出し（arg count） - スタック: ..., object, property, arg1..argN
     CallMethodArray,
@@ -2289,8 +2290,10 @@ impl Compiler {
         }
 
         if let Some(super_binding) = super_binding.as_ref() {
-            self.emit_set_prototype(&class_binding, super_binding, false)?;
-            self.emit_set_prototype(&class_binding, super_binding, true)?;
+            let parent = self.intern_name(super_binding)?;
+            self.chunk.emit(Opcode::LoadVar(class_binding_name));
+            self.chunk.emit(Opcode::LoadVar(parent));
+            self.chunk.emit(Opcode::ClassHeritage);
         }
 
         for method in methods {
@@ -2384,42 +2387,6 @@ impl Compiler {
                     .unwrap_or(Expression::Literal(Literal::Undefined)),
             ),
         })
-    }
-
-    fn emit_set_prototype(
-        &mut self,
-        class_binding: &str,
-        super_binding: &str,
-        prototype: bool,
-    ) -> JSResult<()> {
-        let name = self.intern_name("Object")?;
-        let class_binding_name = self.intern_name(class_binding)?;
-        let super_binding_name = self.intern_name(super_binding)?;
-        self.chunk.emit(Opcode::LoadVar(name));
-        let method = self
-            .chunk
-            .add_constant(JSValue::from_string("setPrototypeOf".to_string()));
-        self.chunk.emit(Opcode::LoadConst(method));
-        if prototype {
-            self.chunk.emit(Opcode::LoadVar(class_binding_name));
-            let property = self
-                .chunk
-                .add_constant(JSValue::from_string("prototype".to_string()));
-            self.chunk.emit(Opcode::LoadConst(property));
-            self.chunk.emit(Opcode::GetProperty);
-            self.chunk.emit(Opcode::LoadVar(super_binding_name));
-            let property = self
-                .chunk
-                .add_constant(JSValue::from_string("prototype".to_string()));
-            self.chunk.emit(Opcode::LoadConst(property));
-            self.chunk.emit(Opcode::GetProperty);
-        } else {
-            self.chunk.emit(Opcode::LoadVar(class_binding_name));
-            self.chunk.emit(Opcode::LoadVar(super_binding_name));
-        }
-        self.chunk.emit(Opcode::CallMethod(2));
-        self.chunk.emit(Opcode::Pop);
-        Ok(())
     }
 }
 
