@@ -863,7 +863,11 @@ impl WebView {
             }
 
             PagePhase::CssApplied => {
-                self.advance_classic_scripts(&mut tasks);
+                // A script can read geometry immediately. Queue the styled
+                // metrics before any parser-blocking script runs.
+                if !self.layout_pending {
+                    self.advance_classic_scripts(&mut tasks);
+                }
             }
 
             PagePhase::ScriptApplied => {
@@ -903,6 +907,8 @@ impl WebView {
         if !self.window_load_dispatched
             && self.phase == PagePhase::ScriptApplied
             && self.pending_js_tasks == 0
+            && !self.layout_pending
+            && self.pending_image_decodes == 0
             && !self.has_pending_subresource_work()
         {
             self.dispatch_window_load();
@@ -2101,7 +2107,7 @@ impl WebView {
             // The fresh tree has no geometry yet (positioning normally happens
             // during draws). Position it right away so input events arriving
             // before the next redraw still hit-test against real boxes.
-            self.position_layout_if_needed();
+            self.relayout(self.viewport);
         }
     }
 
@@ -5616,6 +5622,26 @@ mod tests {
             .unwrap();
         assert_eq!(result.borrow().value.get_attr("data-ready"), Some("yes"));
         assert_eq!(webview.phase, PagePhase::ScriptApplied);
+    }
+
+    #[test]
+    fn scripts_and_load_handlers_see_the_styled_layout() {
+        let mut view = WebView::default();
+        view.viewport = (800.0, 600.0);
+        view.on_html_fetched(r#"<style>#box {width:137px; height:56px}</style>
+        <div id="box"></div><script>
+            let box = document.getElementById("box");
+            let width = box.offsetWidth;
+            window.onload = function() { box.setAttribute("sizes",width + "," + box.offsetHeight); };
+        </script>"#.into(),Url::parse("https://example.test/").unwrap());
+        pump_until(&mut view, |v| v.is_ready_for_snapshot(), "load dimensions");
+        let node = view
+            .document_info()
+            .unwrap()
+            .dom
+            .get_element_by_id("box")
+            .unwrap();
+        assert_eq!(node.borrow().value.get_attr("sizes"), Some("137,56"));
     }
 
     #[test]
