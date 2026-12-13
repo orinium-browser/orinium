@@ -112,7 +112,6 @@ pub(crate) struct JsDynamicStyleRequest {
 
 /// An image element created or populated after the initial HTML parse.
 #[derive(Debug)]
-// TODO: Track the owning image node so src changes can cancel/reload and dispatch load/error.
 pub(crate) struct JsDynamicImageRequest {
     pub(crate) source: String,
 }
@@ -249,7 +248,8 @@ pub struct JsHost {
     pub(crate) dynamic_style_requests: Vec<JsDynamicStyleRequest>,
     pub(crate) queued_dynamic_styles: HashSet<u64>,
     pub(crate) dynamic_image_requests: Vec<JsDynamicImageRequest>,
-    pub(crate) queued_dynamic_images: HashSet<u64>,
+    pub(crate) queued_dynamic_images: HashMap<u64, String>,
+    pub(crate) finished_image_sources: HashSet<String>,
     pub(crate) fetch_capabilities: HashMap<u64, JsFetchCapability>,
     pub(crate) fetch_urls: HashMap<u64, String>,
     /// `AbortSignal` objects registered by in-flight fetches, keyed by request
@@ -390,7 +390,8 @@ impl JsRuntime {
             dynamic_style_requests: Vec::new(),
             queued_dynamic_styles: HashSet::new(),
             dynamic_image_requests: Vec::new(),
-            queued_dynamic_images: HashSet::new(),
+            queued_dynamic_images: HashMap::new(),
+            finished_image_sources: HashSet::new(),
             fetch_capabilities: HashMap::new(),
             fetch_urls: HashMap::new(),
             fetch_signals: HashMap::new(),
@@ -1217,6 +1218,36 @@ impl JsRuntime {
             std::mem::take(&mut host.dynamic_image_requests)
         })
         .unwrap_or_default()
+    }
+
+    /// A single decode may satisfy multiple elements. Ignore stale results
+    /// after a src change, and invoke listeners outside the host borrow.
+    pub(crate) fn finish_image(&mut self, source: String, success: bool) {
+        let targets = with_host_mut(self.engine.vm(), |host| {
+            let first = host.finished_image_sources.insert(source.clone());
+            let mut targets = Vec::new();
+            for &id in host.objects.keys() {
+                if !first && !host.queued_dynamic_images.contains_key(&id) {
+                    continue;
+                }
+                let Some(node) = host.refs.get(&id).and_then(|weak| weak.upgrade()) else {
+                    continue;
+                };
+                let node = node.borrow();
+                if node.value.tag_name() == Some("img")
+                    && node.value.get_attr("src").map(str::trim) == Some(source.as_str())
+                {
+                    host.queued_dynamic_images.remove(&id);
+                    targets.push(id);
+                }
+            }
+            targets.sort_unstable();
+            targets
+        })
+        .unwrap_or_default();
+        for id in targets {
+            self.dispatch_element_event(id, if success { "load" } else { "error" });
+        }
     }
 
     /// Dispatches a non-bubbling event to a dynamically inserted element.
@@ -2904,6 +2935,33 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert!(requests[0].node_id > 0);
         assert_eq!(requests[0].url, "/static/css/editor.css");
+    }
+
+    #[test]
+    fn image_completion_tracks_current_source_and_shared_decodes() {
+        let (mut runtime, _) = runtime_from_html("<img id='a'><img id='b' src='shared.png'>");
+        runtime.run_script(
+            r#"
+            const a = document.getElementById('a'), b = document.getElementById('b');
+            let log = [a.complete, b.complete];
+            a.addEventListener('load', () => log.push('old'));
+            a.addEventListener('error', () => log.push('error'));
+            b.addEventListener('load', () => log.push('load'));
+            a.src = 'shared.png';
+            a.src = 'missing.png';
+        "#,
+            None,
+        );
+        runtime.finish_image("shared.png".into(), true);
+        runtime.finish_image("shared.png".into(), true);
+        runtime.run_script("log.push(a.complete, b.complete)", None);
+        runtime.finish_image("missing.png".into(), false);
+        assert_eq!(
+            runtime
+                .eval_value("log.concat(a.complete).join(',')")
+                .to_string(),
+            "true,false,load,false,true,error,true"
+        );
     }
 
     #[test]

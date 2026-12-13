@@ -388,7 +388,13 @@ impl Tab {
                 }
             },
             Err(err) => match kind {
-                FetchKind::Image { .. } | FetchKind::Audio { .. } => {
+                FetchKind::Image { source } => {
+                    log::warn!("Image fetch failed without aborting page load: {url}");
+                    if let Some(wv) = self.webview.as_mut() {
+                        wv.finish_image(source, false);
+                    }
+                }
+                FetchKind::Audio { .. } => {
                     log::warn!("Media fetch failed without aborting page load: {url}");
                 }
                 FetchKind::Iframe { dom_id } => {

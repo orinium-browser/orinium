@@ -376,6 +376,12 @@ pub(crate) fn make_element(
         );
     }
     match tag_name.to_ascii_lowercase().as_str() {
+        "img" => {
+            obj.define_property(
+                "complete".to_string(),
+                read_only_accessor_property(get_image_complete),
+            );
+        }
         "template" => {
             obj.define_property(
                 "content".to_string(),
@@ -1371,6 +1377,17 @@ fn queue_dynamic_stylesheet(vm: &mut VM, value: &JSValue) {
     });
 }
 
+fn get_image_complete(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::undefined());
+    };
+    let node = node.borrow();
+    let source = node.value.get_attr("src").unwrap_or_default().trim();
+    let complete = source.is_empty()
+        || with_host(vm, |host| host.finished_image_sources.contains(source)).unwrap_or(false);
+    Ok(JSValue::from_bool(complete))
+}
+
 fn queue_dynamic_image(vm: &mut VM, value: &JSValue) {
     let Some(node_id) = node_dom_id(value) else {
         return;
@@ -1392,7 +1409,8 @@ fn queue_dynamic_image(vm: &mut VM, value: &JSValue) {
         source.to_string()
     };
     let _ = with_host_mut(vm, |host| {
-        if host.queued_dynamic_images.insert(node_id) {
+        if host.queued_dynamic_images.get(&node_id) != Some(&source) {
+            host.queued_dynamic_images.insert(node_id, source.clone());
             host.dynamic_image_requests
                 .push(JsDynamicImageRequest { source });
         }

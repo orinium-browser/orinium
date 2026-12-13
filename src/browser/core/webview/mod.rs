@@ -1827,7 +1827,10 @@ impl WebView {
                         },
                     });
                 }
-                Err(error) => log::warn!("Failed to resolve dynamic image URL: {error}"),
+                Err(error) => {
+                    log::warn!("Failed to resolve dynamic image URL: {error}");
+                    self.finish_image(request.source, false);
+                }
             }
         }
     }
@@ -2040,16 +2043,25 @@ impl WebView {
         out
     }
 
+    pub(super) fn finish_image(&mut self, source: String, success: bool) {
+        if let Some(processor) = self.js_processor.as_ref() {
+            processor.send(JsTask::FinishImage { source, success });
+            self.pending_js_tasks += 1;
+        }
+    }
+
     /// Takes decoded images from the background thread and triggers a relayout.
     fn try_apply_decoded_images(&mut self) {
         while let Some((source, result)) = self.image_decoder.try_receive() {
             match result {
                 Ok(image) => {
-                    self.images.insert(source, image);
+                    self.images.insert(source.clone(), image);
                     self.update_layout();
+                    self.finish_image(source, true);
                 }
                 Err(error) => {
                     log::warn!("Image decode failed: {error:#}");
+                    self.finish_image(source, false);
                 }
             }
         }

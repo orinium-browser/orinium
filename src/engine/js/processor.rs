@@ -64,6 +64,8 @@ pub enum JsTask {
     Scroll { dom_id: u64 },
     /// Dispatch an event on the element with the given JS-facing dom id.
     DispatchElementEvent { dom_id: u64, event_type: String },
+    /// Complete image requests after fetching and decoding their resource.
+    FinishImage { source: String, success: bool },
     /// Resolve a pending JavaScript `fetch()` with a network response.
     ResolveFetch { id: u64, response: JsFetchResponse },
     /// Reject a pending JavaScript `fetch()` after a network failure.
@@ -327,6 +329,10 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
         JsTask::Scroll { dom_id } => runtime.scroll_dom_id(dom_id),
         JsTask::DispatchElementEvent { dom_id, event_type } => {
             runtime.dispatch_element_event(dom_id, &event_type);
+            true
+        }
+        JsTask::FinishImage { source, success } => {
+            runtime.finish_image(source, success);
             true
         }
         JsTask::ResolveFetch { id, response } => {
