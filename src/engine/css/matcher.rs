@@ -73,6 +73,17 @@ struct ChainLink {
     summary: OnceLock<Box<ChainSummary>>,
 }
 
+impl Drop for ChainLink {
+    fn drop(&mut self) {
+        // The last sibling can own a chain of every previous sibling.
+        // Stop at the first link still shared by another selector cursor.
+        let mut next = self.next.take();
+        while let Some(mut link) = next.and_then(Arc::into_inner) {
+            next = link.next.take();
+        }
+    }
+}
+
 /// Tag/id/class strings appearing anywhere along a chain, used to reject
 /// descendant and sibling walks without traversing them.
 #[derive(Debug, Default, Clone)]
@@ -1228,6 +1239,15 @@ mod tests {
         let mut untyped = input_element("text", false);
         untyped.checked = true;
         assert!(!parse_selector(":checked").matches(&chain([untyped])));
+    }
+
+    #[test]
+    fn long_sibling_chains_release_without_recursing() {
+        let row = element("tr", &[], 1, 1, 1, 1);
+        let siblings = ElementChain::from_document_order(std::iter::repeat_n(row, 65_534));
+        let shared = siblings.clone();
+        drop(siblings);
+        assert!(shared.first().is_some());
     }
 
     #[test]
