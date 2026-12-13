@@ -3261,10 +3261,7 @@ fn run_hit_test_audit(
 
     let total = points.len();
     println!("\nsampled points: {total}");
-    println!(
-        "{:<22} {:>8} {:>8}  meaning",
-        "class", "points", "share"
-    );
+    println!("{:<22} {:>8} {:>8}  meaning", "class", "points", "share");
     for class in AuditClass::ALL {
         let count = *counts.get(class.name()).unwrap_or(&0);
         let meaning = match class {

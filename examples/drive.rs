@@ -488,9 +488,10 @@ impl Probe {
                     headers: Vec::new(),
                     body: Vec::new(),
                 }) {
-                    Ok(r) => self
-                        .wv
-                        .on_module_fetched(request_id, String::from_utf8_lossy(&r.body).to_string()),
+                    Ok(r) => self.wv.on_module_fetched(
+                        request_id,
+                        String::from_utf8_lossy(&r.body).to_string(),
+                    ),
                     Err(e) => self.wv.on_module_fetch_failed(request_id, e.to_string()),
                 }
             }
