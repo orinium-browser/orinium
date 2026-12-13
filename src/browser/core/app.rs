@@ -586,6 +586,9 @@ fn configure_winit_backend_for_wslg() {
 }
 
 #[cfg(test)]
+mod security_scenarios;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::assert_send;

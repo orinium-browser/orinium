@@ -75,6 +75,16 @@ impl Default for NetworkCore {
 }
 
 impl NetworkCore {
+    /// Connect a headless test to the same IPC interface without spawning the
+    /// Rust test executable as a browser subprocess.
+    #[cfg(test)]
+    pub(crate) fn test_channels() -> (Self, IpcReceiver<NetworkCommand>, IpcSender<NetworkMessage>)
+    {
+        let (cmd_tx, cmd_rx) = ipc_channel::ipc::channel().unwrap();
+        let (msg_tx, msg_rx) = ipc_channel::ipc::channel().unwrap();
+        (Self { cmd_tx, msg_rx }, cmd_rx, msg_tx)
+    }
+
     pub fn new() -> Result<Self, io::Error> {
         let (server, server_name) =
             IpcOneShotServer::<ParentChannels<NetworkCommand, NetworkMessage>>::new()?;

@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<div id="result"></div>
+<script>
+    const report = value => document.getElementById("result").setAttribute("data-audit", value);
+    const url = FETCH_URL;
+    if (USE_XHR) {
+        const xhr = new XMLHttpRequest();
+        xhr.open("GET", url);
+        xhr.onload = () => report("read:" + xhr.responseText);
+        xhr.onerror = reason => report("rejected:" + reason + "|" + xhr.status + "|" + xhr.responseText);
+        xhr.send();
+    } else {
+        fetch(url).then(response => {
+            const visible = response.headers.get("X-Visible");
+            const hidden = response.headers.get("X-Hidden");
+            const cookie = response.headers.get("Set-Cookie");
+            const suffix = visible === null && hidden === null && cookie === null
+                ? "" : "|" + visible + "|" + hidden + "|" + cookie;
+            const prefix = response.redirected ? "redirected:" : "read:";
+            response.text().then(text => report(prefix + text + suffix));
+        }, reason => report("rejected:" + reason));
+    }
+</script>
