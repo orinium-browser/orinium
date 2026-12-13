@@ -393,10 +393,8 @@ pub(crate) fn upgrade_custom_element(
             vec![],
             definition.constructor.clone(),
         );
-        if !matches!(&result, Ok(value) if value.strict_equals(&element_val)) {
-            if let Err(err) = result {
-                log::info!("JS error in custom element constructor: {}", err);
-            }
+        if let Err(err) = result {
+            log::info!("JS error in custom element constructor: {}", err);
             // The parser keeps the node in the tree, but a failed construction
             // must not expose the class or enqueue further custom reactions.
             set_custom_element_flag(vm, dom_id, CE_FAILED_FLAG, true);
