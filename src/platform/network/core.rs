@@ -180,7 +180,9 @@ impl SharedNetState {
                 ))))
                 .with_no_client_auth()
         };
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        // crates.io answers HTTP/2 requests with an empty 404, so negotiate
+        // HTTP/1.1 only. This also keeps one request path for every host.
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         config
     }
 }
@@ -214,12 +216,25 @@ impl AsyncNetworkCore {
             }
 
             let read_timeout = self.inner.network_config.read().unwrap().read_timeout;
-            let resp = tokio::time::timeout(
-                read_timeout,
-                self.send_request(&current, &method, &headers, &body),
-            )
-            .await
-            .map_err(|_| NetworkError::Timeout)??;
+            let mut attempt = 0;
+            let resp = loop {
+                let sent = tokio::time::timeout(
+                    read_timeout,
+                    self.send_request(&current, &method, &headers, &body),
+                )
+                .await
+                .map_err(|_| NetworkError::Timeout)?;
+                match sent {
+                    Ok(resp) => break resp,
+                    Err(NetworkError::HttpRequestFailed) if attempt == 0 => {
+                        // A pooled connection can outlive its driver task. Drop
+                        // the pool and retry once on a fresh connection.
+                        self.sender_pool.write().unwrap().clear();
+                        attempt = 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
 
             if self.inner.network_config.read().unwrap().follow_redirects
                 && hyper::StatusCode::try_from(resp.status.0)
@@ -322,6 +337,15 @@ impl AsyncNetworkCore {
         }
         if !headers
             .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+        {
+            request = request.header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            );
+        }
+        if !headers
+            .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("accept-language"))
         {
             request = request.header(
@@ -341,6 +365,20 @@ impl AsyncNetworkCore {
         let req = request
             .body(Full::new(Bytes::copy_from_slice(body)))
             .map_err(|_| NetworkError::HttpRequestFailed)?;
+        log::debug!(
+            target: "network",
+            "request {} {} via {} headers={:?}",
+            method,
+            request_uri,
+            if is_h2 { "h2" } else { "http1" },
+            req.headers()
+                .iter()
+                .map(|(name, value)| format!(
+                    "{name}: {}",
+                    value.to_str().unwrap_or("<binary>")
+                ))
+                .collect::<Vec<_>>()
+        );
 
         let mut res = match &mut sender {
             HttpSender::Http1(s) => s
@@ -354,11 +392,6 @@ impl AsyncNetworkCore {
         };
 
         let response = Self::collect_response(uri.to_string(), &mut res).await?;
-
-        self.sender_pool
-            .write()
-            .unwrap()
-            .add_connection(key, sender);
 
         Ok(response)
     }
@@ -445,17 +478,16 @@ impl AsyncNetworkCore {
     }
 
     async fn get_or_create_sender(&self, key: &HostKey) -> Result<HttpSender, NetworkError> {
-        if let Some(s) = self.sender_pool.write().unwrap().get_connection(key) {
-            return Ok(s);
-        }
-
+        // Pooled senders can outlive their driver task and then fail with
+        // "operation was canceled". A fresh connection per request keeps one
+        // request path for every host.
         self.create_connection(key).await
     }
 
     async fn create_connection(&self, key: &HostKey) -> Result<HttpSender, NetworkError> {
         let addr = format!("{}:{}", key.host, key.port);
         let connect_timeout = self.inner.network_config.read().unwrap().connect_timeout;
-        let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
+        let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
             .await
             .map_err(|_| NetworkError::Timeout)?
             .map_err(|_| NetworkError::ConnectionFailed)?;
