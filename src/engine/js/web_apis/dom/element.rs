@@ -288,6 +288,18 @@ pub(crate) fn make_node_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSObje
         JSValue::from_native_function(clone_node),
     );
     prototype.set(
+        "before".to_string(),
+        JSValue::from_native_function(node_before),
+    );
+    prototype.set(
+        "after".to_string(),
+        JSValue::from_native_function(node_after),
+    );
+    prototype.set(
+        "replaceWith".to_string(),
+        JSValue::from_native_function(node_replace_with),
+    );
+    prototype.set(
         "dispatchEvent".to_string(),
         JSValue::from_native_function(element_dispatch_event),
     );
@@ -1264,14 +1276,133 @@ pub(crate) fn append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
 
 fn element_append(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let receiver = args.first().cloned().unwrap_or(JSValue::undefined());
-    for value in args.into_iter().skip(1) {
-        let child = if dom_node(vm, &value).is_some() {
-            value
-        } else {
-            create_text_node(vm, vec![JSValue::undefined(), value])?
-        };
-        append_child(vm, vec![receiver.clone(), child])?;
+    insert_nodes(vm, &receiver, None, args.into_iter().skip(1))
+}
+
+/// Converts a `Node` or a string to a node. Strings become text nodes.
+pub(crate) fn to_node(vm: &mut VM, value: JSValue) -> JSResult<JSValue> {
+    if dom_node(vm, &value).is_some() {
+        Ok(value)
+    } else {
+        create_text_node(vm, vec![JSValue::undefined(), value])
     }
+}
+
+/// The single insertion routine behind `append`, `prepend`, `before`, `after`
+/// and `replaceWith`.
+///
+/// `before` is the node to insert in front of, or `None` to append. Strings in
+/// `nodes` are converted with [`to_node`].
+pub(crate) fn insert_nodes(
+    vm: &mut VM,
+    parent: &JSValue,
+    before: Option<&JSValue>,
+    nodes: impl IntoIterator<Item = JSValue>,
+) -> JSResult<JSValue> {
+    if dom_node(vm, parent).is_none() {
+        return Ok(JSValue::undefined());
+    }
+    for value in nodes {
+        // A DocumentFragment is not inserted itself: its children move in
+        // order and the fragment is left empty. Svelte 5 inserts whole
+        // fragments with `before()`/`append()`, so missing this left the
+        // rendered content inside a detached fragment.
+        if let Some(fragment) = dom_node(vm, &value)
+            .filter(|node| matches!(node.borrow().value, HtmlNodeType::DocumentFragment))
+        {
+            let children: Vec<_> = fragment.borrow().children().to_vec();
+            for child in children {
+                let Some(child_value) = expose_node(vm, Rc::clone(&child)) else {
+                    continue;
+                };
+                let mut args = vec![parent.clone(), child_value];
+                if let Some(before) = before {
+                    args.push(before.clone());
+                } else {
+                    args.push(JSValue::null());
+                }
+                insert_before(vm, args)?;
+            }
+            continue;
+        }
+        let child = to_node(vm, value)?;
+        let mut args = vec![parent.clone(), child];
+        if let Some(before) = before {
+            args.push(before.clone());
+        } else {
+            args.push(JSValue::null());
+        }
+        insert_before(vm, args)?;
+    }
+    Ok(JSValue::undefined())
+}
+
+/// `node.before(...nodes)` — inserts nodes before this node.
+fn node_before(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let Some(node) = dom_node(vm, &this) else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(parent) = node.borrow().parent() else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(parent_value) = expose_node(vm, parent) else {
+        return Ok(JSValue::undefined());
+    };
+    insert_nodes(vm, &parent_value, Some(&this), args.into_iter().skip(1))
+}
+
+/// `node.after(...nodes)` — inserts nodes after this node.
+fn node_after(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let Some(node) = dom_node(vm, &this) else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(parent) = node.borrow().parent() else {
+        return Ok(JSValue::undefined());
+    };
+    // The reference is the next sibling; multiple nodes insert before it in
+    // argument order, which places them all after `this`.
+    let reference = {
+        let children = parent.borrow().children().to_vec();
+        children
+            .iter()
+            .position(|child| Rc::ptr_eq(child, &node))
+            .and_then(|index| children.get(index + 1).cloned())
+    };
+    let Some(parent_value) = expose_node(vm, parent) else {
+        return Ok(JSValue::undefined());
+    };
+    match reference {
+        Some(reference) => {
+            let Some(reference_value) = expose_node(vm, reference) else {
+                return Ok(JSValue::undefined());
+            };
+            insert_nodes(
+                vm,
+                &parent_value,
+                Some(&reference_value),
+                args.into_iter().skip(1),
+            )
+        }
+        None => insert_nodes(vm, &parent_value, None, args.into_iter().skip(1)),
+    }
+}
+
+/// `node.replaceWith(...nodes)` — inserts nodes before this node, then removes it.
+fn node_replace_with(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let Some(node) = dom_node(vm, &this) else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(parent) = node.borrow().parent() else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(parent_value) = expose_node(vm, parent) else {
+        return Ok(JSValue::undefined());
+    };
+    insert_nodes(vm, &parent_value, Some(&this), args.into_iter().skip(1))?;
+    remove_child(vm, vec![parent_value, this])?;
     Ok(JSValue::undefined())
 }
 
