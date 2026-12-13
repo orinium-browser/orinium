@@ -1,6 +1,17 @@
 use pixi_byte::JSEngine;
 
 #[test]
+fn native_and_script_errors_expose_their_constructor() {
+    let mut engine = JSEngine::new();
+    let result = engine.eval(r#"
+        let ok = false;
+        try { new Array(-1); } catch (e) { ok = e.constructor === RangeError; }
+        ok && new ReferenceError().constructor === ReferenceError && new Error().constructor === Error
+    "#).unwrap();
+    assert_eq!(result.to_string(), "true");
+}
+
+#[test]
 fn empty_derived_constructor_compiles_without_a_super_call() {
     let mut engine = JSEngine::new();
     engine

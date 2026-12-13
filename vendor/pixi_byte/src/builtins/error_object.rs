@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::error::{JSError, JSResult};
 use crate::value::JSValue;
-use crate::value::jsobject::JSObject;
+use crate::value::jsobject::{JSObject, Property};
 use crate::vm::VM;
 
 fn error_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -113,6 +113,27 @@ fn error_to_string(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     }))
 }
 
+fn install_constructor(
+    global: &Rc<RefCell<JSObject>>,
+    name: &str,
+    mut constructor: JSObject,
+    prototype: &Rc<RefCell<JSObject>>,
+) {
+    constructor.set(
+        "prototype".into(),
+        JSValue::from_object(Rc::clone(prototype)),
+    );
+    let value = JSValue::from_object(Rc::new(RefCell::new(constructor)));
+    prototype.borrow_mut().define_property(
+        "constructor".into(),
+        Property {
+            enumerable: false,
+            ..Property::data(value.clone())
+        },
+    );
+    global.borrow_mut().set(name.into(), value);
+}
+
 /// Installs the global Error constructor.
 pub fn install(global: &Rc<RefCell<JSObject>>) {
     let mut prototype = JSObject::new();
@@ -136,14 +157,7 @@ pub fn install(global: &Rc<RefCell<JSObject>>) {
         JSValue::from_native_function(error_constructor),
     );
     let error_prototype = Rc::new(RefCell::new(prototype));
-    constructor.set(
-        "prototype".to_string(),
-        JSValue::from_object(Rc::clone(&error_prototype)),
-    );
-    global.borrow_mut().set(
-        "Error".to_string(),
-        JSValue::from_object(Rc::new(RefCell::new(constructor))),
-    );
+    install_constructor(global, "Error", constructor, &error_prototype);
 
     let subtypes: [(&str, crate::NativeFunctionType); 6] = [
         ("EvalError", eval_error_constructor),
@@ -166,13 +180,11 @@ pub fn install(global: &Rc<RefCell<JSObject>>) {
             "__construct__".to_string(),
             JSValue::from_native_function(native),
         );
-        subtype_constructor.set(
-            "prototype".to_string(),
-            JSValue::from_object(Rc::new(RefCell::new(subtype_prototype))),
-        );
-        global.borrow_mut().set(
-            name.to_string(),
-            JSValue::from_object(Rc::new(RefCell::new(subtype_constructor))),
+        install_constructor(
+            global,
+            name,
+            subtype_constructor,
+            &Rc::new(RefCell::new(subtype_prototype)),
         );
     }
 }
