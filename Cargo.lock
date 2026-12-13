@@ -3164,7 +3164,6 @@ dependencies = [
 [[package]]
 name = "pixi_byte"
 version = "0.1.0"
-source = "git+https://github.com/orinium-browser/pixi_byte?rev=74c37d3#74c37d3db6fa5bdce882e9b547762fa1f4f52311"
 dependencies = [
  "fancy-regex",
  "num-bigint 0.5.1",
