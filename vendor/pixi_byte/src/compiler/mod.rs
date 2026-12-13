@@ -95,6 +95,9 @@ pub enum Opcode {
         excluded: Vec<NameId>,
         dynamic: usize,
     },
+    ClassDefineMethod,
+    ClassDefineGetter,
+    ClassDefineSetter,
     ObjectDefineGetter, // object literal getter; object remains on the stack
     ObjectDefineSetter, // object literal setter; object remains on the stack
     Enumerate,          // for-in用の列挙可能なプロパティ名配列を生成
@@ -2306,21 +2309,11 @@ impl Compiler {
                 self.chunk.emit(Opcode::LoadConst(prototype));
                 self.chunk.emit(Opcode::GetProperty);
             }
-            let accessor_opcode = match method.kind {
-                ClassMethodKind::Method => None,
-                ClassMethodKind::Getter => Some(Opcode::ObjectDefineGetter),
-                ClassMethodKind::Setter => Some(Opcode::ObjectDefineSetter),
+            let opcode = match method.kind {
+                ClassMethodKind::Method => Opcode::ClassDefineMethod,
+                ClassMethodKind::Getter => Opcode::ClassDefineGetter,
+                ClassMethodKind::Setter => Opcode::ClassDefineSetter,
             };
-            if accessor_opcode.is_some() {
-                self.emit_function_value(
-                    Some(method.name.clone()),
-                    method.params.clone(),
-                    method.body.clone(),
-                    super_binding.clone(),
-                    method.is_generator,
-                    false,
-                )?;
-            }
             if let Some(computed_name) = method.computed_name {
                 self.compile_expression(*computed_name)?;
             } else {
@@ -2329,19 +2322,15 @@ impl Compiler {
                     .add_constant(JSValue::from_string(method.name.clone()));
                 self.chunk.emit(Opcode::LoadConst(key));
             }
-            if let Some(opcode) = accessor_opcode {
-                self.chunk.emit(opcode);
-            } else {
-                self.emit_function_value(
-                    Some(method.name.clone()),
-                    method.params,
-                    method.body,
-                    super_binding.clone(),
-                    method.is_generator,
-                    false,
-                )?;
-                self.chunk.emit(Opcode::SetProperty);
-            }
+            self.emit_function_value(
+                Some(method.name),
+                method.params,
+                method.body,
+                super_binding.clone(),
+                method.is_generator,
+                false,
+            )?;
+            self.chunk.emit(opcode);
             self.chunk.emit(Opcode::Pop);
         }
 

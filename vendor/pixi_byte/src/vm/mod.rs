@@ -1854,10 +1854,22 @@ impl VM {
                 self.stack
                     .push(JSValue::from_object(Rc::new(RefCell::new(result))));
             }
-            Opcode::ObjectDefineGetter | Opcode::ObjectDefineSetter => {
-                let key_value = self.pop()?;
+            Opcode::ClassDefineMethod
+            | Opcode::ClassDefineGetter
+            | Opcode::ClassDefineSetter
+            | Opcode::ObjectDefineGetter
+            | Opcode::ObjectDefineSetter => {
+                let class_member = !matches!(
+                    opcode,
+                    Opcode::ObjectDefineGetter | Opcode::ObjectDefineSetter
+                );
+                let (key_value, accessor) = if class_member {
+                    let method = self.pop()?;
+                    (self.pop()?, method)
+                } else {
+                    (self.pop()?, self.pop()?)
+                };
                 let key = key_str(&key_value, key_scratch);
-                let accessor = self.pop()?;
                 let target = self.stack.last().cloned().ok_or_else(|| {
                     JSError::TypeError("Object accessor target is missing".to_string())
                 })?;
@@ -1873,13 +1885,24 @@ impl VM {
                         "Object accessor target is not an object".to_string(),
                     ));
                 };
-                let is_getter = matches!(opcode, Opcode::ObjectDefineGetter);
+                if matches!(opcode, Opcode::ClassDefineMethod) {
+                    let mut property = crate::value::jsobject::Property::data(accessor);
+                    property.enumerable = false;
+                    object
+                        .borrow_mut()
+                        .define_property(key.to_string(), property);
+                    return Ok(ControlFlow::Continue);
+                }
+                let is_getter = matches!(
+                    opcode,
+                    Opcode::ObjectDefineGetter | Opcode::ClassDefineGetter
+                );
                 let existing = object.borrow().get_property_descriptor(key);
                 object.borrow_mut().define_property(
                     key.to_string(),
                     crate::value::jsobject::Property {
                         value: JSValue::undefined(),
-                        enumerable: true,
+                        enumerable: !class_member,
                         writable: false,
                         configurable: true,
                         getter: if is_getter {

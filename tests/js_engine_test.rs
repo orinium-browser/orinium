@@ -1,6 +1,21 @@
 use pixi_byte::JSEngine;
 
 #[test]
+fn class_members_replace_configurable_function_properties() {
+    let mut engine = JSEngine::new();
+    let value = engine
+        .eval(
+            r#"
+        class C { static name() { return 7; } get x() { return 4; } set x(v) {} }
+        const d = Object.getOwnPropertyDescriptor(C.prototype, "x");
+        [C.name(), Object.keys(C).length, d.enumerable, typeof d.get, typeof d.set].join(",")
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value.to_string(), "7,0,false,function,function");
+}
+
+#[test]
 fn callable_instances_use_the_function_prototype() {
     let mut engine = JSEngine::new();
     let value = engine.eval(r#"
