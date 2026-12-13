@@ -3185,6 +3185,7 @@ dependencies = [
 [[package]]
 name = "pixi_byte"
 version = "0.1.0"
+source = "git+https://github.com/orinium-browser/pixi_byte?rev=e0e99e3720284cd32010eb9fa7413908b0ab6b47#e0e99e3720284cd32010eb9fa7413908b0ab6b47"
 dependencies = [
  "fancy-regex",
  "num-bigint 0.5.1",
@@ -4634,7 +4635,7 @@ dependencies = [
 [[package]]
 name = "ui_layout"
 version = "0.13.4"
-source = "git+https://github.com/098orin/ui_layout-rs.git?rev=c9243cc7bdc2353debb05258dbe18d905e32251a#c9243cc7bdc2353debb05258dbe18d905e32251a"
+source = "git+https://github.com/098orin/ui_layout-rs.git?rev=1d87b5a08c37bc14b1740670fbf5eb2651327e7f#1d87b5a08c37bc14b1740670fbf5eb2651327e7f"
 
 [[package]]
 name = "unicode-bidi"
