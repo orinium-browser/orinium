@@ -129,6 +129,9 @@ pub trait Chrome: std::fmt::Debug {
     /// Dispatches a key event while the chrome owns text input.
     fn key_event(&mut self, event: &KeyEvent, ctrl: bool) -> ChromeAction;
 
+    /// Pastes `text` into the chrome's focused text field (e.g. address bar).
+    fn paste(&mut self, text: &str) -> ChromeAction;
+
     /// Dispatches an IME event while the chrome owns text input.
     fn ime_event(&mut self, event: &Ime) -> ChromeAction;
 

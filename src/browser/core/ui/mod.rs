@@ -138,6 +138,10 @@ pub struct BrowserUi {
 
     /// ToDo: add set color scheme event
     system_color_scheme: ColorScheme,
+
+    /// Reads the system clipboard text when Ctrl+V is pressed.
+    /// Set by the OS shell after the window is created.
+    clipboard_reader: Option<Box<dyn Fn() -> Option<String>>>,
 }
 
 impl Default for BrowserUi {
@@ -212,10 +216,9 @@ impl BrowserUi {
                 Default::default()
             }),
             pending_cursor: None,
+            clipboard_reader: None,
         }
     }
-
-    /// Creates a UI with one tab, a custom chrome and a custom context menu.
     pub fn with_tab_and_menu(
         mut tab: Tab,
         chrome: Box<dyn Chrome>,
@@ -241,6 +244,7 @@ impl BrowserUi {
             input: InputState::default(),
             system_color_scheme,
             pending_cursor: None,
+            clipboard_reader: None,
         }
     }
 
@@ -286,6 +290,11 @@ impl BrowserUi {
     pub fn set_window(&mut self, window_size: (u32, u32), scale_factor: f64, window_title: String) {
         self.renderer
             .set_window(window_size, scale_factor, window_title);
+    }
+
+    /// Sets the clipboard reader callback. Invoked when Ctrl+V is pressed.
+    pub fn set_clipboard_reader(&mut self, reader: Box<dyn Fn() -> Option<String>>) {
+        self.clipboard_reader = Some(reader);
     }
 
     /// Returns the window size in physical pixels.
@@ -499,6 +508,29 @@ impl BrowserUi {
         let Some(tab_id) = &self.active_tab_id() else {
             return BrowserCommand::None;
         };
+
+        // Ctrl+V: paste from the system clipboard into the focused text field.
+        if ctrl {
+            if let winit::keyboard::Key::Character(ch) = &event.logical_key {
+                if ch == "v" || ch == "V" {
+                    if let Some(text) = self.clipboard_reader.as_ref().and_then(|r| r()) {
+                        if self.renderer.chrome.accepts_text_input() {
+                            return match self.renderer.chrome.paste(&text) {
+                                ChromeAction::Repaint => BrowserCommand::RequestRedraw,
+                                _ => BrowserCommand::None,
+                            };
+                        }
+                        let Some(tab) = self.tab(tab_id) else {
+                            return BrowserCommand::None;
+                        };
+                        if tab.dispatch_text_input(InputTextEvent::Paste(text)) {
+                            return BrowserCommand::RequestRedraw;
+                        }
+                    }
+                    return BrowserCommand::None;
+                }
+            }
+        }
 
         // While the chrome owns text input (e.g. the address bar is focused),
         // keyboard input drives the chrome instead of the page.

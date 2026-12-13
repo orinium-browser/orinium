@@ -65,6 +65,12 @@ impl App {
         let scale_factor = window.scale_factor();
         let gpu_renderer = pollster::block_on(GpuRenderer::new(Arc::clone(&window), None)).unwrap();
 
+        let clipboard_reader: Box<dyn Fn() -> Option<String>> = Box::new(|| {
+            arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut c| c.get_text().ok())
+        });
+
         self.host.open_window(
             window_id,
             WindowGeometry {
@@ -72,6 +78,7 @@ impl App {
                 title,
                 scale_factor,
             },
+            clipboard_reader,
         );
 
         let mut state = WindowState {

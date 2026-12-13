@@ -61,6 +61,7 @@ ui_layout = { git = "https://github.com/098orin/ui_layout-rs.git", rev = "1d87b5
 url = "2.5"
 wgpu = "31.0.1"
 winit = "0.30.13"
+arboard = "2.1"
 
 [dev-dependencies]
 colored = "3.1.1"  # コマンドラインハイライト用
