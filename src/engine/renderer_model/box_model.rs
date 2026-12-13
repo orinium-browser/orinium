@@ -1716,6 +1716,121 @@ fn generate_draw_commands_inner(
                 flow_style,
                 ..
             } => {
+                // TEMPORARY hit-test audit hook: record this text child's
+                // own paint event. The text's page-space geometry comes from
+                // the layout engine's written-back custom-object result for
+                // this child (spans and box model), which is the same geometry
+                // `draw_text` paints from. The thread-local text cache is not
+                // used here: `TextFlowLayouter::Drop` removes its entry when
+                // the layouter is dropped, and dropped/rebuilt layouters make
+                // the cache unreliable for audit purposes.
+                if trace::enabled() {
+                    // The corresponding layout child is already consumed by
+                    // matching branches below for container/custom children.
+                    // For text children the parallel layout iterator is
+                    // advanced once at the end of this arm; peek by index
+                    // instead: `layout_iter` is positioned at this child.
+                    let layout_child = layout.children.get(child_order);
+                    let spans: Vec<ui_layout::LineSpan> = match layout_child {
+                        Some(ui_layout::LayoutChild::Custom(custom)) => custom
+                            .result()
+                            .map(|r| {
+                                if r.spans.is_empty() {
+                                    vec![ui_layout::LineSpan {
+                                        x_range: r.box_model.border_box.x
+                                            ..r.box_model.border_box.x
+                                                + r.box_model.border_box.width,
+                                        line_pos: (
+                                            r.box_model.border_box.x,
+                                            r.box_model.border_box.y,
+                                        ),
+                                        line_index: 0,
+                                    }]
+                                } else {
+                                    r.spans.clone()
+                                }
+                            })
+                            .unwrap_or_default(),
+                        Some(ui_layout::LayoutChild::Node(_node)) => layout
+                            .layout_box
+                            .iter()
+                            .next()
+                            .map(|bm| {
+                                vec![ui_layout::LineSpan {
+                                    x_range: bm.content_box.x
+                                        ..bm.content_box.x + bm.content_box.width,
+                                    line_pos: (bm.content_box.x, bm.content_box.y),
+                                    line_index: 0,
+                                }]
+                            })
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    if !spans.is_empty() {
+                        let line_height = match flow_style.line_height {
+                            crate::engine::layouter::types::LineHeight::Number(factor) => {
+                                flow_style.font_size * factor
+                            }
+                            crate::engine::layouter::types::LineHeight::Normal => {
+                                flow_style.font_size * 1.2
+                            }
+                            crate::engine::layouter::types::LineHeight::Px(px) => px,
+                        }
+                        .max(1.0);
+                        let span_rect = |span: &ui_layout::LineSpan| {
+                            crate::engine::renderer_model::geom::Rect {
+                                x: span.line_pos.0,
+                                y: span.line_pos.1,
+                                width: (span.x_range.end - span.x_range.start).max(0.0),
+                                height: line_height,
+                            }
+                        };
+                        let first = span_rect(&spans[0]);
+                        let mut x0 = first.x;
+                        let mut y0 = first.y;
+                        let mut x1 = first.x + first.width;
+                        let mut y1 = first.y + first.height;
+                        for span in &spans[1..] {
+                            let r = span_rect(span);
+                            x0 = x0.min(r.x);
+                            y0 = y0.min(r.y);
+                            x1 = x1.max(r.x + r.width);
+                            y1 = y1.max(r.y + r.height);
+                        }
+                        let text_border_box = crate::engine::renderer_model::geom::Rect {
+                            x: origin.0 + x0,
+                            y: origin.1 + y0,
+                            width: (x1 - x0).max(0.0),
+                            height: (y1 - y0).max(0.0),
+                        };
+                        let clip = child_paint_window.map(|window| {
+                            crate::engine::renderer_model::geom::Rect {
+                                x: origin.0 + window.x,
+                                y: origin.1 + window.y,
+                                width: window.width,
+                                height: window.height,
+                            }
+                        });
+                        let hidden = self_hidden || subtree_culled || effective_opacity <= 0.0;
+                        let ink = if hidden {
+                            PaintInk::default()
+                        } else {
+                            trace::own_ink(
+                                child_info,
+                                &ui_layout::Style::default(),
+                                text_border_box,
+                                text_border_box,
+                            )
+                        };
+                        trace::record(PaintEvent {
+                            node: child_info as *const InfoNode,
+                            border_box: text_border_box,
+                            clip,
+                            ink,
+                            hidden,
+                        });
+                    }
+                }
                 // Text belongs to its parent box, so a hidden parent hides it.
                 if !self_hidden && !subtree_culled {
                     // Content is always drawn relative to the established box
