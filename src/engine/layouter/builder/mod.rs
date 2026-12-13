@@ -997,6 +997,7 @@ pub fn build_layout_and_info_from_snapshot(
                 if matches!(style.size.height, LengthOrAuto::Auto) {
                     style.size.height = LengthOrAuto::Length(Length::Px(150.0));
                 }
+                clamp_replaced_height(&mut style.size);
             }
 
             // ── Inline SVG ──
@@ -2357,6 +2358,17 @@ fn natural_image_length(value: f32, sizing: BoxSizing, edges: [&Length; 4]) -> L
     LengthOrAuto::Length(length)
 }
 
+// The backend reapplies fixed heights after block layout. Keep the
+// maximum in the preferred height so that final step respects it.
+fn clamp_replaced_height(size: &mut ui_layout::SizeStyle) {
+    if let (LengthOrAuto::Length(height @ Length::Px(_)), LengthOrAuto::Length(max)) =
+        (&size.height, &size.max_height)
+    {
+        size.height =
+            LengthOrAuto::Length(Length::Min(Box::new(height.clone()), Box::new(max.clone())));
+    }
+}
+
 /// Resolve the auto axis on the element itself, where the final content box
 /// reflects CSS constraints, padding and any size assigned by flex or grid.
 fn apply_intrinsic_ratio(style: &mut Style, parent: &Style, intrinsic: ContentSize) {
@@ -2404,14 +2416,7 @@ fn apply_intrinsic_ratio(style: &mut Style, parent: &Style, intrinsic: ContentSi
         }
     }
 
-    // ui_layout enforces a fixed pixel height again after block layout.
-    // Keep its maximum in the preferred height so the clamp survives.
-    if let (LengthOrAuto::Length(height @ Length::Px(_)), LengthOrAuto::Length(max)) =
-        (&size.height, &size.max_height)
-    {
-        size.height =
-            LengthOrAuto::Length(Length::Min(Box::new(height.clone()), Box::new(max.clone())));
-    }
+    clamp_replaced_height(size);
     style
         .aspect_ratio
         .get_or_insert(ui_layout::AspectRatio::new(ratio));
