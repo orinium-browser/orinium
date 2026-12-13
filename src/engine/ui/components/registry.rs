@@ -190,7 +190,7 @@ impl CustomNodeFactory for ImageFactory {
 
     fn create(&self, _tag: &str, ctx: &CustomNodeContext) -> Option<Arc<dyn CustomNode>> {
         let image = (ctx.get_attr)("src")
-            .and_then(|source| ctx.images.get(&source))
+            .and_then(|source| ctx.images.get(source.trim()))
             .cloned()
             .map(ImageElement::Image);
         Some(Arc::new(ImageComponent {
