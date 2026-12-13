@@ -1,0 +1,17 @@
+[package]
+name = "orinium-security-audit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep the auditor and its dependencies out of the browser's lockfile.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+rustsec = "0.34.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev]
+debug = 0

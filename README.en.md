@@ -70,6 +70,12 @@ cargo run --example tests parse_dom https://example.com
 cargo run --example tests simple_render https://example.com
 ```
 
+### Security audit
+
+Run `cargo security-audit` from the repository root to check the browser lockfile against [RustSec](https://rustsec.org/), run regression tests, and load local test pages in headless Orinium. The first run needs network access to build the tool and cache the advisory database.
+
+Use `cargo security-audit --dynamic-only` to check what page scripts can read through Fetch and XMLHttpRequest over loopback HTTP. `--browser-only` includes these scenarios and the regression tests. Use `--dependencies-only` to check the lockfile, `--offline` for cached data, and `--json` for machine-readable output. The CLI exits with `0` on success, `1` on vulnerabilities or test failures, and `2` on incomplete checks or invalid arguments.
+
 ### Web Platform Tests
 
 The WPT runner loads the full official manifest in `.local/wpt` by default. See the [runner notes](./tests/wpt/README.md) for setup and coverage.

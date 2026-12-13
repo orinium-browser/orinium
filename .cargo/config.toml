@@ -1,0 +1,2 @@
+[alias]
+security-audit = "run --quiet --locked --manifest-path tools/security-audit/Cargo.toml --"
