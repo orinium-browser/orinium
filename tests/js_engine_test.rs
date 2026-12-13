@@ -1,6 +1,16 @@
 use pixi_byte::JSEngine;
 
 #[test]
+fn callable_instances_use_the_function_prototype() {
+    let mut engine = JSEngine::new();
+    let value = engine.eval(r#"
+        class Action extends Function {}
+        [(new Action()) instanceof Function, (() => 0) instanceof Function, 3 instanceof Function].join(',')
+    "#).unwrap();
+    assert_eq!(value.to_string(), "true,true,false");
+}
+
+#[test]
 fn new_resolves_constructor_before_argument_expressions() {
     let mut engine = JSEngine::new();
     let value = engine

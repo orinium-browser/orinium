@@ -1276,7 +1276,10 @@ impl VM {
                         "constructor has a non-object prototype (own properties: {keys:?}, JS stack: {stack})"
                     )));
                 };
-                let Some(object) = value.as_object() else {
+                let Some(object) = value
+                    .as_object()
+                    .or_else(|| self.user_function_object(&value))
+                else {
                     self.stack.push(JSValue::from_bool(false));
                     return Ok(ControlFlow::Continue);
                 };
