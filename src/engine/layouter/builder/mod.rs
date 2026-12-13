@@ -1263,7 +1263,9 @@ pub fn build_layout_and_info_from_snapshot(
                 Some("table") => ContainerRole::Table,
                 Some("thead" | "tbody" | "tfoot") => ContainerRole::TableRowGroup,
                 Some("tr") => ContainerRole::TableRow,
-                Some("td" | "th") => ContainerRole::TableCell,
+                Some("td" | "th") => ContainerRole::TableCell {
+                    colspan: html_node.cell_span("colspan"),
+                },
                 Some("caption") => ContainerRole::TableCaption,
                 _ if is_link => ContainerRole::Link {
                     href: html_node.get_attr("href").unwrap().to_string(),

@@ -24,20 +24,24 @@ pub fn align_table_columns(layout: &mut LayoutNode, info: &InfoNode) {
 
 fn align_one_table(layout: &mut LayoutNode, info: &InfoNode) {
     let mut widths: Vec<f32> = Vec::new();
+    let mut spanning = Vec::new();
     visit_rows(layout, info, &mut |row, row_info| {
         let mut column = 0;
         for (cell, cell_info) in row.children.iter().zip(&row_info.children) {
-            if container_role(cell_info) != Some(&ContainerRole::TableCell) {
-                continue;
-            }
-            let Some(cell) = cell.node() else {
+            let Some(ContainerRole::TableCell { colspan }) = container_role(cell_info) else {
                 continue;
             };
-            if widths.len() <= column {
-                widths.resize(column + 1, 0.0);
+            let Some(cell) = cell.node() else { continue };
+            let end = column + colspan;
+            if widths.len() < end {
+                widths.resize(end, 0.0);
             }
-            widths[column] = widths[column].max(cell.layout_box.width_box());
-            column += 1;
+            if *colspan == 1 {
+                widths[column] = widths[column].max(cell.layout_box.width_box());
+            } else {
+                spanning.push((*colspan, column, cell.layout_box.width_box()));
+            }
+            column = end;
         }
     });
 
@@ -45,7 +49,24 @@ fn align_one_table(layout: &mut LayoutNode, info: &InfoNode) {
         return;
     }
 
-    let table_width = widths.iter().sum();
+    // Fit shorter spans first, distributing only missing space over the
+    // covered columns. Use common boundaries to avoid accumulating roundoff
+    // differently in rows with different spans.
+    spanning.sort_by_key(|&(span, _, _)| span);
+    for (span, column, width) in spanning {
+        let cells = &mut widths[column..column + span];
+        let extra = (width as f64 - cells.iter().map(|w| f64::from(*w)).sum::<f64>()).max(0.0)
+            / span as f64;
+        for cell in cells {
+            *cell += extra as f32;
+        }
+    }
+    let mut table_width = 0.0f64;
+    for width in &mut widths {
+        table_width += f64::from(*width);
+        *width = table_width as f32;
+    }
+    let table_width = table_width as f32;
     visit_rows_mut(layout, info, table_width, &widths);
     grow_box_width(&mut layout.layout_box, table_width);
 }
@@ -89,7 +110,10 @@ fn align_row(row: &mut LayoutNode, info: &InfoNode, widths: &[f32]) {
         .iter()
         .zip(&info.children)
         .find_map(|(cell, cell_info)| {
-            if container_role(cell_info) != Some(&ContainerRole::TableCell) {
+            if !matches!(
+                container_role(cell_info),
+                Some(ContainerRole::TableCell { .. })
+            ) {
                 return None;
             }
             Some(cell.node()?.layout_box.iter().next()?.border_box.x)
@@ -99,19 +123,19 @@ fn align_row(row: &mut LayoutNode, info: &InfoNode, widths: &[f32]) {
     let mut column = 0;
     let mut x = start_x;
     for (cell, cell_info) in row.children.iter_mut().zip(&info.children) {
-        if container_role(cell_info) != Some(&ContainerRole::TableCell) {
+        let Some(ContainerRole::TableCell { colspan }) = container_role(cell_info) else {
             continue;
-        }
+        };
         let Some(cell) = cell.node_mut() else {
             continue;
         };
-        let Some(width) = widths.get(column).copied() else {
+        column += colspan;
+        let Some(end) = widths.get(column - 1) else {
             break;
         };
         move_box_x(&mut cell.layout_box, x);
-        grow_box_width(&mut cell.layout_box, width);
-        x += width;
-        column += 1;
+        grow_box_width(&mut cell.layout_box, start_x + end - x);
+        x = start_x + end;
     }
     grow_box_width(&mut row.layout_box, x - start_x);
 }
@@ -160,6 +184,35 @@ mod tests {
     }
 
     #[test]
+    fn spanning_cells_share_the_last_column_boundary() {
+        let cell = |colspan| info(ContainerRole::TableCell { colspan }, vec![]);
+        let tree = info(
+            ContainerRole::Table,
+            vec![
+                info(ContainerRole::TableRow, vec![cell(500), cell(500)]),
+                info(ContainerRole::TableRow, vec![cell(1000)]),
+            ],
+        );
+        let mut table = box_node(
+            0.0,
+            100.0,
+            vec![
+                box_node(
+                    0.0,
+                    100.0,
+                    vec![box_node(0.0, 50.0, vec![]), box_node(50.0, 50.0, vec![])],
+                ),
+                box_node(0.0, 50.0, vec![box_node(0.0, 50.0, vec![])]),
+            ],
+        );
+        align_table_columns(&mut table, &tree);
+        let bottom = table.children[1].node().unwrap().children[0]
+            .node()
+            .unwrap();
+        assert_eq!(bottom.layout_box.width_box(), 100.0);
+    }
+
+    #[test]
     fn shares_column_widths_across_row_groups() {
         let header = box_node(
             0.0,
@@ -183,8 +236,8 @@ mod tests {
             info(
                 ContainerRole::TableRow,
                 vec![
-                    info(ContainerRole::TableCell, vec![]),
-                    info(ContainerRole::TableCell, vec![]),
+                    info(ContainerRole::TableCell { colspan: 1 }, vec![]),
+                    info(ContainerRole::TableCell { colspan: 1 }, vec![]),
                 ],
             )
         };

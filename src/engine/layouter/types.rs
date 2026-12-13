@@ -29,7 +29,7 @@ pub enum ContainerRole {
     Table,
     TableRowGroup,
     TableRow,
-    TableCell,
+    TableCell { colspan: usize },
     TableCaption,
 }
 
