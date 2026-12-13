@@ -160,7 +160,8 @@ fn supervise(mut cmd: Command, timeout: Duration) -> Result<Outcome> {
 }
 
 fn run(args: &[String]) -> Result<bool> {
-    if args.iter().any(|s| s == "-h" || s == "--help") {
+    if args.iter().any(|s| s == "-h" || s == "--help") || args.first().is_some_and(|s| s == "help")
+    {
         println!("{HELP}");
         return Ok(true);
     }
@@ -261,6 +262,7 @@ fn main() -> ExitCode {
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("wpt: {e:#}");
+            eprintln!("\nUse `help` or `--help` for usage information.");
             ExitCode::from(2)
         }
     }
