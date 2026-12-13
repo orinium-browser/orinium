@@ -1,6 +1,30 @@
 use pixi_byte::JSEngine;
 
 #[test]
+fn super_uses_method_kind_and_current_receiver() {
+    let mut engine = JSEngine::new();
+    let value = engine
+        .eval(
+            r#"
+        class A {
+            static get x() { return this.n; }
+            static f() { return this.n + 1; }
+            get x() { return this.n + 2; }
+        }
+        class B extends A {
+            static read() { return super.x + super["f"](); }
+            read() { return super.x; }
+        }
+        B.n = 3;
+        let b = new B(); b.n = 10;
+        B.read() + b.read()
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value.to_string(), "19");
+}
+
+#[test]
 fn class_members_replace_configurable_function_properties() {
     let mut engine = JSEngine::new();
     let value = engine

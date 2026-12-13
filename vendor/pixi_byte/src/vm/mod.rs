@@ -1376,6 +1376,37 @@ impl VM {
                 self.stack
                     .push(crate::builtins::regexp::create(pattern, flags));
             }
+            Opcode::GetSuperProperty { is_static } => {
+                let key_value = self.pop()?;
+                let parent = self.pop()?;
+                if !self.current_frame().this_initialized {
+                    return Err(JSError::ReferenceError(
+                        "Must call super() before accessing this".into(),
+                    ));
+                }
+                let base = if *is_static {
+                    parent
+                } else {
+                    self.resolve_method_property(&parent, "prototype")?
+                };
+                let object = base
+                    .as_object()
+                    .or_else(|| self.user_function_object(&base))
+                    .ok_or_else(|| JSError::TypeError("Invalid super property base".into()))?;
+                let property = object
+                    .borrow()
+                    .lookup_property_descriptor(key_str(&key_value, key_scratch));
+                let value = match property {
+                    Some(property) => match property.getter {
+                        Some(getter) => {
+                            self.call(getter, self.current_frame().this.clone(), Vec::new())?
+                        }
+                        None => property.value,
+                    },
+                    None => JSValue::undefined(),
+                };
+                self.stack.push(value);
+            }
             Opcode::GetProperty => {
                 let key = self.pop()?;
                 let obj = self.pop()?;
