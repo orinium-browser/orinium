@@ -174,7 +174,10 @@ fn run(args: &[String]) -> Result<bool> {
         return Ok(true);
     }
     let opt = Options::parse(args)?;
-    let suite = Suite::new(&opt.root).context("Set up .local/wpt as described in tests/wpt/README.md or use --root tests/wpt for the sample")?;
+    let suite = Suite::new(&opt.root)
+        .context("
+            WPT checkout not found. Set up .local/wpt as described in tests/wpt/README.md, or use --root tests/wpt to run the bundled sample
+        ")?;
     let tests = catalog::discover(&suite, &opt)?;
     println!("{} tests in {}", tests.len(), opt.root.display());
     let mut report = Report::default();
