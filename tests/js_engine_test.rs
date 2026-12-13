@@ -1,6 +1,22 @@
 use pixi_byte::JSEngine;
 
 #[test]
+fn direct_eval_shares_parameter_bindings_but_respects_shadowing() {
+    let mut engine = JSEngine::new();
+    let value = engine
+        .eval(
+            r#"
+        var x = "outer";
+        function probe(a = () => x, ...[b = eval('var x = "inner"')]) { return a(); }
+        function local(eval) { return eval('hi'); }
+        [probe(), x, local(s => s), eval(12)].join(',')
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value.to_string(), "inner,outer,hi,12");
+}
+
+#[test]
 fn native_and_script_errors_expose_their_constructor() {
     let mut engine = JSEngine::new();
     let result = engine.eval(r#"

@@ -239,6 +239,10 @@ impl VM {
         let global_rc = Rc::new(RefCell::new(global_obj));
         // builtins を初期化してグローバルに組み込みを登録
         let function_prototype = crate::builtins::Builtins::new().init(&global_rc);
+        global_rc.borrow_mut().set(
+            "eval".into(),
+            JSValue::from_native_function(Self::indirect_eval),
+        );
         let object_constructor = global_rc.borrow().get("Object");
         let object_prototype = if let Some(constructor) = object_constructor.as_object() {
             constructor
@@ -929,6 +933,47 @@ impl VM {
     ) -> JSResult<ControlFlow> {
         self.execute_opcode(&Opcode::LoadVar(name), chunk, key_scratch)?;
         self.execute_opcode(&Opcode::GetIndex, chunk, key_scratch)
+    }
+
+    fn indirect_eval(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+        vm.eval_source(args.get(1), None)
+    }
+
+    fn eval_source(
+        &mut self,
+        input: Option<&JSValue>,
+        caller: Option<&BytecodeChunk>,
+    ) -> JSResult<JSValue> {
+        let Some(source) = input.and_then(JSValue::as_string) else {
+            return Ok(input.cloned().unwrap_or_else(JSValue::undefined));
+        };
+        if self.frames.len() >= 256 {
+            return Err(JSError::RangeError(
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
+        let source = crate::async_lowering::lower_async_await(source);
+        let ast = crate::Parser::new(crate::Lexer::new(&source))?.parse()?;
+        let (compiler, env, this, target) = if let Some(chunk) = caller {
+            let frame = self.current_frame();
+            // Name ids are table-local. Direct eval must share both the
+            // caller's intern table and its live variable bindings.
+            (
+                crate::Compiler::with_shared_intern(Rc::clone(&chunk.intern)),
+                frame.env.borrow().clone(),
+                frame.this.clone(),
+                frame.new_target.clone(),
+            )
+        } else {
+            (
+                crate::Compiler::new(),
+                Environment::new(),
+                JSValue::from_object(Rc::clone(&self.global_object)),
+                JSValue::undefined(),
+            )
+        };
+        let code = compiler.compile(ast)?;
+        self.with_call_frame(env, this, target, Rc::new(code), None)
     }
 
     fn execute_opcode(
@@ -1898,6 +1943,15 @@ impl VM {
                 }
                 args.reverse();
                 let func = self.pop()?;
+                if name == "eval"
+                    && func.as_native_function().is_some_and(|f| {
+                        std::ptr::fn_addr_eq(f, Self::indirect_eval as crate::NativeFunctionType)
+                    })
+                {
+                    let result = self.eval_source(args.first(), Some(chunk))?;
+                    self.stack.push(result);
+                    return Ok(ControlFlow::Continue);
+                }
                 if func.is_undefined() || func.is_null() {
                     return Err(JSError::TypeError(format!(
                         "function '{name}' is not callable (found {})",
