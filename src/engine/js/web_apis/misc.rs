@@ -155,43 +155,15 @@ fn install_reflect(engine: &mut pixi_byte::JSEngine) {
                 }
             }
         }
-        // `Reflect.get` / `Reflect.has` / `Reflect.ownKeys` / `Reflect.apply`
-        // have no `Object` static counterpart implemented in the engine, so
-        // they are native here while preserving engine-provided `Reflect.construct`.
-        if reflect_mut.get("get").is_undefined() {
-            reflect_mut.set(
-                "get".to_string(),
-                JSValue::from_native_function(reflect_get),
-            );
-        }
-        if reflect_mut.get("has").is_undefined() {
-            reflect_mut.set(
-                "has".to_string(),
-                JSValue::from_native_function(reflect_has),
-            );
-        }
-        if reflect_mut.get("ownKeys").is_undefined() {
-            reflect_mut.set(
-                "ownKeys".to_string(),
-                JSValue::from_native_function(reflect_own_keys),
-            );
-        }
+        // `Reflect.get` / `Reflect.set` / `Reflect.has` /
+        // `Reflect.deleteProperty` / `Reflect.ownKeys` are engine-provided
+        // (they need VM property resolution with an explicit receiver, which
+        // the host layer cannot do); `Reflect.apply` has no engine
+        // counterpart and stays native here.
         if reflect_mut.get("apply").is_undefined() {
             reflect_mut.set(
                 "apply".to_string(),
                 JSValue::from_native_function(reflect_apply),
-            );
-        }
-        if reflect_mut.get("set").is_undefined() {
-            reflect_mut.set(
-                "set".to_string(),
-                JSValue::from_native_function(reflect_set),
-            );
-        }
-        if reflect_mut.get("deleteProperty").is_undefined() {
-            reflect_mut.set(
-                "deleteProperty".to_string(),
-                JSValue::from_native_function(reflect_delete_property),
             );
         }
     }
@@ -201,65 +173,6 @@ fn install_reflect(engine: &mut pixi_byte::JSEngine) {
         .set("Reflect".to_string(), JSValue::from_object(reflect));
 }
 
-fn first_object_arg(args: &[JSValue]) -> Option<Rc<RefCell<JSObject>>> {
-    args.get(1).and_then(JSValue::as_object)
-}
-
-fn reflect_get(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let object = first_object_arg(&args)
-        .ok_or_else(|| JSError::TypeError("Reflect.get: target must be an object".to_string()))?;
-    let key = args.get(2).unwrap_or(&JSValue::undefined()).to_string();
-    Ok(object.borrow().get(&key))
-}
-
-fn reflect_has(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let object = first_object_arg(&args)
-        .ok_or_else(|| JSError::TypeError("Reflect.has: target must be an object".to_string()))?;
-    let key = args.get(2).unwrap_or(&JSValue::undefined()).to_string();
-    Ok(JSValue::from_bool(object.borrow().has_property(&key)))
-}
-
-/// `Reflect.set(target, key, value[, receiver])`.
-///
-/// Vue's reactive `set` trap ends with `Reflect.set(...)`, so a missing entry
-/// aborts every render (`property 'set' is not callable`). Writes go through the
-/// engine's own [[Set]] on the target: proxies and plain objects in this engine
-/// share the target's storage, so a distinct receiver does not change the slot.
-fn reflect_set(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let target = args.get(1).cloned().unwrap_or_else(JSValue::undefined);
-    if target.as_object().is_none() && !target.is_callable() {
-        return Err(JSError::TypeError(
-            "Reflect.set: target must be an object".to_string(),
-        ));
-    }
-    let key = args.get(2).cloned().unwrap_or_else(JSValue::undefined);
-    let value = args.get(3).cloned().unwrap_or_else(JSValue::undefined);
-    vm.set_property(&target, key, value)?;
-    Ok(JSValue::from_bool(true))
-}
-
-/// `Reflect.deleteProperty(target, key)`.
-fn reflect_delete_property(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let object = first_object_arg(&args).ok_or_else(|| {
-        JSError::TypeError("Reflect.deleteProperty: target must be an object".to_string())
-    })?;
-    let key = args.get(2).unwrap_or(&JSValue::undefined()).to_string();
-    Ok(JSValue::from_bool(object.borrow_mut().delete(&key)))
-}
-
-fn reflect_own_keys(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let object = first_object_arg(&args).ok_or_else(|| {
-        JSError::TypeError("Reflect.ownKeys: target must be an object".to_string())
-    })?;
-    let names = object.borrow().own_property_names();
-    Ok(vm.array_from_values(
-        names
-            .into_iter()
-            .filter(|name| !name.starts_with("__orinium") && !name.starts_with("__proxy"))
-            .map(JSValue::from_string)
-            .collect(),
-    ))
-}
 fn reflect_apply(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     // Native functions receive `this` at `args[0]` (here the `Reflect`
     // namespace object), so the spec arguments start at index 1:
