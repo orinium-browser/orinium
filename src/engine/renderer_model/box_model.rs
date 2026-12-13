@@ -1756,26 +1756,17 @@ fn generate_draw_commands_inner(
                     };
                     let child_transform_origin = child_transform_origin(node, origin, inherited);
                     let z_index = child_info.kind.z_index();
-                    if z_index > 0 {
-                        let mut child_commands = Vec::new();
-                        generate_draw_commands_inner(
-                            &mut child_commands,
-                            node,
-                            child_info,
-                            child_scroll,
-                            child_viewport,
-                            child_containing,
-                            child_origin,
-                            child_transform_origin,
-                            popups,
-                            effective_opacity,
-                            false,
-                            child_paint_window,
-                        );
-                        positive_stacking_children.push((z_index, child_order, child_commands));
+                    // The paint walk retains the parent's clip, scroll and
+                    // stacking state. Grow only when nearing the stack limit.
+                    let mut child_commands = Vec::new();
+                    let target = if z_index > 0 {
+                        &mut child_commands
                     } else {
+                        &mut *cmd_buf
+                    };
+                    stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
                         generate_draw_commands_inner(
-                            cmd_buf,
+                            target,
                             node,
                             child_info,
                             child_scroll,
@@ -1788,6 +1779,9 @@ fn generate_draw_commands_inner(
                             false,
                             child_paint_window,
                         );
+                    });
+                    if z_index > 0 {
+                        positive_stacking_children.push((z_index, child_order, child_commands));
                     }
                 }
             }

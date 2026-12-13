@@ -1922,8 +1922,10 @@ pub fn build_layout_and_info_from_snapshot(
     let (mut layout, mut info_node) = results
         .remove(&root)
         .expect("root must have been processed");
-    layout_fix::stretch_single_implicit_grid_column(&mut layout);
-    flatten_display_contents(&mut layout, &mut info_node);
+    snapshot.with_layout_stack(|| {
+        layout_fix::stretch_single_implicit_grid_column(&mut layout);
+        flatten_display_contents(&mut layout, &mut info_node);
+    });
     (layout, info_node, animation_inputs)
 }
 

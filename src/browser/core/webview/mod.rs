@@ -2507,16 +2507,23 @@ impl WebView {
             return;
         };
 
-        for _ in 0..3 {
-            ui_layout::LayoutEngine::layout(layout, viewport.0, viewport.1);
-            if !layouter::constrain_auto_grid_track_items(layout) {
-                break;
+        let mut position = || {
+            for _ in 0..3 {
+                ui_layout::LayoutEngine::layout(layout, viewport.0, viewport.1);
+                if !layouter::constrain_auto_grid_track_items(layout) {
+                    break;
+                }
             }
+            layouter::correct_atomic_inline_spacing_with_info(layout, info);
+            layouter::align_table_columns(layout, info);
+            layouter::refresh_missing_text_layout_results(layout, info, viewport);
+            layouter::resolve_anchor_positioning(layout, info);
+        };
+        if let Some(cache) = &self.snapshot_cache {
+            cache.snapshot.with_layout_stack(position);
+        } else {
+            position();
         }
-        layouter::correct_atomic_inline_spacing_with_info(layout, info);
-        layouter::align_table_columns(layout, info);
-        layouter::refresh_missing_text_layout_results(layout, info, viewport);
-        layouter::resolve_anchor_positioning(layout, info);
 
         self.positioned_layout = Some((self.layout_applied_version, viewport));
     }
@@ -5054,6 +5061,24 @@ mod tests {
     /// Viewport culling must drop what the scroller hides and keep what it
     /// reveals: the draw list is regenerated per frame, so a culling mistake
     /// shows up as text that disappears (or fails to appear) on scroll.
+    #[test]
+    fn deep_layout_paints_the_innermost_text() {
+        let mut webview = WebView::default();
+        webview.tick();
+        let html = format!(
+            "<html><body>{}deep{}</body></html>",
+            "<div>".repeat(256),
+            "</div>".repeat(256)
+        );
+        webview.on_html_fetched(html, Url::parse("https://example.test/deep").unwrap());
+        pump_until(
+            &mut webview,
+            |wv| wv.layout_and_info.is_some() && !wv.layout_pending,
+            "the deeply nested layout",
+        );
+        assert!(paint_text(&webview).contains("deep"));
+    }
+
     #[test]
     fn draw_commands_cull_text_outside_the_scrollport() {
         let mut webview = WebView::default();

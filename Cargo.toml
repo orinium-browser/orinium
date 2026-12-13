@@ -51,6 +51,7 @@ rustls-native-certs = "0.8.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smol_str = "0.3.6"
+stacker = "0.1.25"
 swash = { version = "0.2.10", features = ["render", "scale"] }
 symphonia = { version = "0.6.0", features = ["aac", "flac", "mp3", "vorbis", "wav"] }
 tokio = { version = "1.52", features = ["fs", "io-std", "net", "rt", "time"] }

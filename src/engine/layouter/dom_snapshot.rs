@@ -48,6 +48,7 @@ pub struct SnapNode {
 pub struct DomSnapshot {
     nodes: Vec<SnapNode>,
     roots: Vec<NodeId>,
+    depth: usize,
 }
 
 impl DomSnapshot {
@@ -89,8 +90,10 @@ impl DomSnapshot {
         mut dom_id: impl FnMut(&NodeRef<HtmlNodeType>) -> u64,
     ) -> Self {
         let mut nodes: Vec<SnapNode> = Vec::new();
-        let mut pending = vec![(Rc::clone(root), None::<NodeId>)];
-        while let Some((node, parent)) = pending.pop() {
+        let mut depth = 0;
+        let mut pending = vec![(Rc::clone(root), None::<NodeId>, 1)];
+        while let Some((node, parent, level)) = pending.pop() {
+            depth = depth.max(level);
             let id = nodes.len() as NodeId;
             if let Some(parent) = parent {
                 nodes[parent as usize].children.push(id);
@@ -109,13 +112,29 @@ impl DomSnapshot {
                     .children()
                     .iter()
                     .rev()
-                    .map(|child| (Rc::clone(child), Some(id))),
+                    .map(|child| (Rc::clone(child), Some(id), level + 1)),
             );
         }
         Self {
             nodes,
             roots: vec![0],
+            depth,
         }
+    }
+
+    /// The external layout engine and its tree fixups recurse through boxes.
+    /// Only switch stacks for deeply nested pages, on both layout threads.
+    pub(crate) fn with_layout_stack<T>(&self, f: impl FnOnce() -> T) -> T {
+        if self.depth <= 64 {
+            return f();
+        }
+        let bytes_per_level = if cfg!(debug_assertions) {
+            128 * 1024
+        } else {
+            32 * 1024
+        };
+        let stack = self.depth.min(4096) * bytes_per_level;
+        stacker::maybe_grow(stack, stack, f)
     }
 
     /// Rebuilds a live DOM tree from the snapshot.
@@ -293,6 +312,7 @@ mod tests {
         let depth = 2048;
         let dom = tree(&"<div>".repeat(depth));
         let mirror = DomSnapshot::from_mirror(&dom.root, &HashMap::new());
+        assert!(mirror.depth >= depth);
         let (rebuilt, _) = mirror.into_tree();
         let (layout, refs) = DomSnapshot::from_tree(&rebuilt.root);
         assert_eq!(refs.len(), mirror.nodes().len());
