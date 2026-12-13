@@ -1525,14 +1525,36 @@ fn get_document_ready_state(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValu
 }
 
 fn get_document_origin(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    let origin = with_host(vm, |host| host.origin.clone()).unwrap_or_else(|| "null".to_string());
+    let origin =
+        with_host(vm, |host| host.document_url.origin()).unwrap_or_else(|| "null".to_string());
     Ok(JSValue::from_string(origin))
 }
 
 fn get_document_url(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    let url = with_host(vm, |host| host.document_url.clone())
+    let url = with_host(vm, |host| host.document_url.as_str().to_string())
         .unwrap_or_else(|| "about:blank".to_string());
     Ok(JSValue::from_string(url))
+}
+
+/// `<base href>` if present, otherwise the document URL.
+fn get_document_base_uri(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let base = with_host(vm, |host| {
+        let document_url = host.document_url.as_str().to_string();
+        let href = host
+            .dom
+            .query_selector_all("base")
+            .into_iter()
+            .find_map(|node| node.borrow().value.get_attr("href").map(str::to_string));
+        match href {
+            Some(href) => url::Url::parse(&document_url)
+                .and_then(|base| base.join(&href))
+                .map(|url| url.to_string())
+                .unwrap_or(document_url),
+            None => document_url,
+        }
+    })
+    .unwrap_or_else(|| "about:blank".to_string());
+    Ok(JSValue::from_string(base))
 }
 
 /// `document.location` is the same Location object as `window.location`.

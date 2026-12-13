@@ -163,6 +163,9 @@ pub enum ClassicScriptExecution {
 pub struct ClassicScriptDescriptor {
     pub source: ClassicScriptSource,
     pub execution: ClassicScriptExecution,
+    /// True for `<script type="module">`. Module scripts are deferred by
+    /// default and evaluated through the module graph, not the classic path.
+    pub is_module: bool,
 }
 
 impl DomTree {
@@ -380,6 +383,7 @@ impl DomTree {
                     // TODO: For real ES modules, use module graph loader; collect separately.
                     Some(src) if !src.is_empty() => Some(ClassicScriptDescriptor {
                         source: ClassicScriptSource::External(src.to_string()),
+                        is_module,
                         execution: if is_module {
                             if n.value.has_attr("async") {
                                 ClassicScriptExecution::Async
@@ -398,29 +402,73 @@ impl DomTree {
                     Some(_) => None,
                     None => {
                         let source = DomTree::inner_text(&node);
-                        // Inline module scripts: skip collection when the source
-                        // contains top-level `import`/`export` keywords, since
-                        // feeding ES module syntax to the classic parser would
-                        // raise a SyntaxError.
-                        // TODO: parse modules properly with pixi_byte module support.
-                        if is_module && contains_top_level_module_keyword(&source) {
-                            return None;
-                        }
-                        Some(ClassicScriptDescriptor {
-                            source: ClassicScriptSource::Inline(source),
-                            // `async` and `defer` have no effect on inline classic scripts.
-                            execution: if is_module {
-                                if n.value.has_attr("async") {
+                        // Inline module scripts run through the module graph
+                        // (including ones with top-level `import`/`export`).
+                        // A pure `import(...)` expression also parses as a
+                        // module, matching browsers.
+                        if is_module {
+                            return Some(ClassicScriptDescriptor {
+                                source: ClassicScriptSource::Inline(source),
+                                is_module,
+                                execution: if n.value.has_attr("async") {
                                     ClassicScriptExecution::Async
                                 } else {
                                     ClassicScriptExecution::Defer
-                                }
-                            } else {
-                                ClassicScriptExecution::Default
-                            },
+                                },
+                            });
+                        }
+                        Some(ClassicScriptDescriptor {
+                            source: ClassicScriptSource::Inline(source),
+                            is_module,
+                            // `async` and `defer` have no effect on inline classic scripts.
+                            execution: ClassicScriptExecution::Default,
                         })
                     }
                 }
+            })
+            .collect()
+    }
+
+    /// Collects every JavaScript `<script>` element in document order.
+    ///
+    /// The parser only records the attributes. Execution order (blocking,
+    /// `defer`, `async`, modules) belongs to the script runner.
+    pub fn collect_scripts(&self) -> Vec<crate::engine::html::script::ScriptDescriptor> {
+        use crate::engine::html::script::ScriptDescriptor;
+        self.get_elements_by_tag_name("script")
+            .into_iter()
+            .filter(|node| !is_inside_template(node))
+            .filter_map(|node| {
+                let n = node.borrow();
+                let script_type = n.value.get_attr("type").unwrap_or("").trim();
+                let is_module = script_type.eq_ignore_ascii_case("module");
+                if !is_module && !is_classic_javascript_type(script_type) {
+                    return None;
+                }
+                let has_src = n.value.has_attr("src");
+                let src = n
+                    .value
+                    .get_attr("src")
+                    .map(str::trim)
+                    .filter(|src| !src.is_empty())
+                    .map(str::to_string);
+                if has_src && src.is_none() {
+                    return None;
+                }
+                let inline = if src.is_some() {
+                    None
+                } else {
+                    Some(DomTree::inner_text(&node))
+                };
+                Some(ScriptDescriptor {
+                    src,
+                    inline,
+                    is_module,
+                    defer: n.value.has_attr("defer"),
+                    is_async: n.value.has_attr("async"),
+                    no_module: n.value.has_attr("nomodule"),
+                    node: Some(Rc::clone(&node)),
+                })
             })
             .collect()
     }
@@ -759,48 +807,6 @@ fn basic_element_info(node: &NodeRef<HtmlNodeType>) -> Option<ElementInfo> {
     })
 }
 
-/// Heuristic check for top-level ES module `import`/`export` keywords.
-///
-/// Used to skip inline module scripts that cannot be parsed by the classic
-/// script parser. This is a best-effort textual check (not a full parse),
-/// since only inline text is available at collection time.
-fn contains_top_level_module_keyword(source: &str) -> bool {
-    for keyword in ["import", "export"] {
-        let mut search_from = 0;
-        while search_from < source.len() {
-            let Some(pos) = source[search_from..].find(keyword) else {
-                break;
-            };
-            let abs = search_from + pos;
-            let before_ok = abs == 0
-                || !source[..abs]
-                    .chars()
-                    .last()
-                    .map(|c| c.is_alphanumeric() || c == '_')
-                    .unwrap_or(false);
-            let after_abs = abs + keyword.len();
-            let after_char = source[after_abs..].chars().next();
-            let after_ok = after_char
-                .map(|c| !c.is_alphanumeric() && c != '_')
-                .unwrap_or(true);
-            if before_ok && after_ok {
-                // Dynamic `import(...)` is valid in classic scripts, so do not
-                // treat it as an ES module import statement.
-                if keyword == "import" {
-                    let rest = source[after_abs..].trim_start();
-                    if rest.starts_with('(') {
-                        search_from = after_abs;
-                        continue;
-                    }
-                }
-                return true;
-            }
-            search_from = abs + 1;
-        }
-    }
-    false
-}
-
 // TODO: temporary handling of ES modules as classic scripts until real ES
 // module support exists (module graph, import/export, top-level await,
 // strict mode, CORS, etc.). Remove once proper module loading is implemented.
@@ -812,12 +818,11 @@ fn is_classic_javascript_type(script_type: &str) -> bool {
     matches!(
         script_type.to_ascii_lowercase().as_str(),
         "text/javascript"
-                | "application/javascript"
-                | "text/ecmascript"
-                | "application/ecmascript"
-                | "application/x-javascript"
-                // TODO: With full ES module support, modules should NOT be treated as classic scripts.
-                | "module"
+            | "application/javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+            | "application/x-javascript"
+            | "module"
     )
 }
 

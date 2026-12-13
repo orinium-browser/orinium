@@ -3032,7 +3032,7 @@ fn get_iframe_content_document(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVa
     let (document_url, origin, permissions) = with_host(vm, |host| {
         let resolved = resolved_iframe_url(&host.document_url, &src).unwrap_or_else(|| src.clone());
         (
-            host.document_url.clone(),
+            host.document_url.as_str().to_string(),
             Origin::from_url_string(&resolved),
             host.permissions.for_child_frame(&resolved),
         )

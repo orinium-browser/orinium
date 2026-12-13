@@ -297,12 +297,13 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
 }
 
 fn location_url(vm: &VM) -> String {
-    with_host(vm, |host| host.document_url.clone()).unwrap_or_else(|| "about:blank".to_string())
+    with_host(vm, |host| host.document_url.as_str().to_string())
+        .unwrap_or_else(|| "about:blank".to_string())
 }
 
-/// Serialized origin of the current document, `"null"` when opaque.
+/// Serialized origin of the current document, derived from its URL.
 fn page_origin(vm: &VM) -> String {
-    with_host(vm, |host| host.origin.clone()).unwrap_or_else(|| "null".to_string())
+    with_host(vm, |host| host.document_url.origin()).unwrap_or_else(|| "null".to_string())
 }
 
 fn parsed_location(vm: &VM) -> Option<url::Url> {

@@ -331,6 +331,10 @@ impl Tab {
                     let source = String::from_utf8_lossy(&resp.body).to_string();
                     self.on_fetch_succeeded_script(index, source);
                 }
+                FetchKind::JsModule { request_id } => {
+                    let source = String::from_utf8_lossy(&resp.body).to_string();
+                    self.on_fetch_succeeded_module(request_id, source);
+                }
                 FetchKind::DynamicScript { node_id } => {
                     let source = String::from_utf8_lossy(&resp.body).to_string();
                     self.on_fetch_succeeded_dynamic_script(node_id, source, &url);
@@ -404,6 +408,9 @@ impl Tab {
                 FetchKind::Script { index } => {
                     log::warn!("Classic script fetch failed without aborting page load: {url}");
                     self.on_fetch_failed_script(index);
+                }
+                FetchKind::JsModule { request_id } => {
+                    self.on_fetch_failed_module(request_id, err.to_string());
                 }
                 FetchKind::DynamicScript { node_id } => {
                     log::warn!("Dynamic script fetch failed without aborting page load: {url}");
@@ -593,6 +600,20 @@ impl Tab {
     pub fn on_fetch_failed_js(&mut self, request_id: u64, reason: String) {
         if let Some(webview) = self.webview.as_mut() {
             webview.on_js_fetch_failed(request_id, reason);
+        }
+    }
+
+    /// Answers a blocked JS-thread module fetch with its source.
+    pub fn on_fetch_succeeded_module(&mut self, request_id: u64, source: String) {
+        if let Some(webview) = self.webview.as_mut() {
+            webview.on_module_fetched(request_id, source);
+        }
+    }
+
+    /// Fails a blocked JS-thread module fetch.
+    pub fn on_fetch_failed_module(&mut self, request_id: u64, reason: String) {
+        if let Some(webview) = self.webview.as_mut() {
+            webview.on_module_fetch_failed(request_id, reason);
         }
     }
 

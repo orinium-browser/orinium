@@ -81,18 +81,22 @@ fn classic_script_scheduling_attributes_are_collected() {
             ClassicScriptDescriptor {
                 source: ClassicScriptSource::External("async-wins.js".to_string()),
                 execution: ClassicScriptExecution::Async,
+                is_module: false,
             },
             ClassicScriptDescriptor {
                 source: ClassicScriptSource::External("defer.js".to_string()),
                 execution: ClassicScriptExecution::Defer,
+                is_module: false,
             },
             ClassicScriptDescriptor {
                 source: ClassicScriptSource::External("default.js".to_string()),
                 execution: ClassicScriptExecution::Default,
+                is_module: false,
             },
             ClassicScriptDescriptor {
                 source: ClassicScriptSource::Inline("window.inline = true;".to_string()),
                 execution: ClassicScriptExecution::Default,
+                is_module: false,
             },
         ]
     );
