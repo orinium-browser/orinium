@@ -4726,6 +4726,50 @@ fn reflected_string_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSRes
     Ok(JSValue::from_string(value))
 }
 
+/// `href` and `src` reflect absolute URLs, as browsers do.
+///
+/// Sites compare `<link>.href` with `new URL(dep, import.meta.url).href` to
+/// decide whether a stylesheet or preload is already in the document, so a raw
+/// attribute value here makes them append duplicate `<link>` elements and wait
+/// on `load` events that never come.
+fn reflected_url_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::from_string(String::new()));
+    };
+    let raw = node
+        .borrow()
+        .value
+        .get_attr(name)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if raw.is_empty() {
+        return Ok(JSValue::from_string(String::new()));
+    }
+    let base = with_host(vm, |host| {
+        let document_url = host.document_url.as_str().to_string();
+        let base_href = host
+            .dom
+            .query_selector_all("base")
+            .into_iter()
+            .find_map(|node| node.borrow().value.get_attr("href").map(str::to_string));
+        match base_href {
+            Some(href) => url::Url::parse(&document_url)
+                .and_then(|base| base.join(&href))
+                .map(|url| url.to_string())
+                .unwrap_or(document_url),
+            None => document_url,
+        }
+    })
+    .unwrap_or_default();
+    let resolved = url::Url::parse(&base)
+        .ok()
+        .and_then(|base| base.join(&raw).ok())
+        .map(|url| url.to_string())
+        .unwrap_or(raw);
+    Ok(JSValue::from_string(resolved))
+}
+
 fn set_reflected_string_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
@@ -5186,8 +5230,21 @@ macro_rules! reflected_string_accessors {
     };
 }
 
-reflected_string_accessors!(get_element_src, set_element_src, "src");
-reflected_string_accessors!(get_element_href, set_element_href, "href");
+fn get_element_src(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    reflected_url_property(vm, &args, "src")
+}
+
+fn set_element_src(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    set_reflected_string_property(vm, &args, "src")
+}
+
+fn get_element_href(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    reflected_url_property(vm, &args, "href")
+}
+
+fn set_element_href(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    set_reflected_string_property(vm, &args, "href")
+}
 reflected_string_accessors!(get_element_rel, set_element_rel, "rel");
 reflected_string_accessors!(get_meta_content, set_meta_content, "content");
 reflected_string_accessors!(get_element_charset, set_element_charset, "charset");
