@@ -449,7 +449,7 @@ fn min_content_grid_uses_the_constrained_image_contribution() {
         crate::engine::renderer_model::Image::from_rgba(100, 50, vec![255; 100 * 50 * 4]).unwrap();
     let images = std::collections::HashMap::from([("x.png".to_string(), image)]);
     let (mut layout, _) = layout_and_info_with_images(
-        r#"<div><img src="x.png"></div>"#,
+        r#"<div><img src="x.png"></div><p>end</p>"#,
         "div { display:grid; width:min-content; border:5px solid red } img { min-height:70px }",
         &images,
     );
