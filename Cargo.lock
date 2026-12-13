@@ -3032,6 +3032,7 @@ dependencies = [
  "log",
  "lru 0.19.2",
  "orinium_text",
+ "percent-encoding",
  "pixi_byte",
  "pollster",
  "rustls",

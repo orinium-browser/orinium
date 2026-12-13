@@ -39,5 +39,8 @@ jobs:
       - name: Test (lib)
         run: cargo test --lib
 
+      - name: Test WPT runner
+        run: cargo test --example wpt
+
       - name: Test (doc)
         run: cargo test --doc

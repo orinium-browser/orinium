@@ -77,6 +77,14 @@ cargo run --example tests parse_dom https://example.com
 cargo run --example tests simple_render https://example.com
 ```
 
+### Web Platform Tests
+
+同梱の WPT サンプルを Orinium でヘッドレス実行できます。分野別の実行方法、外部の WPT チェックアウトの指定方法、対応範囲は [WPT ランナー](./tests/wpt/README.md) を参照してください。
+
+```bash
+cargo run --example wpt -- all --json target/wpt.json --artifacts target/wpt-images
+```
+
 ## 貢献
 
 [CONTRIBUTING.md](./CONTRIBUTING.md)を参照してください。

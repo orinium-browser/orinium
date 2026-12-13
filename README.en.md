@@ -70,6 +70,14 @@ cargo run --example tests parse_dom https://example.com
 cargo run --example tests simple_render https://example.com
 ```
 
+### Web Platform Tests
+
+Run the bundled WPT sample headlessly in Orinium. Use `--root` to select a local WPT checkout or `--help` to list the options. See the [runner notes](./tests/wpt/README.md) for coverage and limitations.
+
+```bash
+cargo run --example wpt -- all --json target/wpt.json --artifacts target/wpt-images
+```
+
 ## Contributing
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md).
