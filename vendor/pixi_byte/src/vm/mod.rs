@@ -3006,7 +3006,7 @@ impl VM {
                 FunctionParam::Rest(id) => {
                     // Rest は常に最後のパラメータ（パーサが保証）なので、
                     // 末尾をコピーせず split_off で移動する
-                    let rest = args.split_off(index);
+                    let rest = args.split_off(index.min(args.len()));
                     env.define(id, self.array_from_values(rest));
                     break;
                 }

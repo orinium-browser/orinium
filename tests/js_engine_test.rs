@@ -12,3 +12,12 @@ fn empty_derived_constructor_compiles_without_a_super_call() {
         .unwrap();
     assert_eq!(result.to_string(), "ReferenceError");
 }
+
+#[test]
+fn rest_parameters_handle_missing_positional_arguments() {
+    let mut engine = JSEngine::new();
+    let result = engine.eval(
+        "const rest = (a, b, ...tail) => tail; [rest().length, rest(1).length, rest(1,2,3)[0]].join(',')",
+    ).unwrap();
+    assert_eq!(result.to_string(), "0,0,3");
+}
