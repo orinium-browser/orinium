@@ -53,6 +53,44 @@ impl CustomNodeBridge {
         // the parent has assigned a content box.
         if !node.preserves_intrinsic_aspect_ratio() {
             content_style.size = SizeStyle::default();
+        } else if element_style.box_sizing == ui_layout::BoxSizing::BorderBox {
+            // Convert the outer constraints before dropping the spacing.
+            // The bridge measures only the content of the replaced element.
+            use ui_layout::{Length, LengthOrAuto};
+            let edges = &element_style.spacing;
+            let inset = |value: &mut LengthOrAuto, sides: [&Length; 4]| {
+                if let LengthOrAuto::Length(length) = value {
+                    for side in sides {
+                        if *side != Length::Px(0.0) {
+                            *length = Length::Sub(Box::new(length.clone()), Box::new(side.clone()));
+                        }
+                    }
+                    *length = Length::Max(Box::new(length.clone()), Box::new(Length::Px(0.0)));
+                }
+            };
+            let size = &mut content_style.size;
+            for width in [&mut size.width, &mut size.min_width, &mut size.max_width] {
+                inset(
+                    width,
+                    [
+                        &edges.padding_left,
+                        &edges.padding_right,
+                        &edges.border_left,
+                        &edges.border_right,
+                    ],
+                );
+            }
+            for height in [&mut size.height, &mut size.min_height, &mut size.max_height] {
+                inset(
+                    height,
+                    [
+                        &edges.padding_top,
+                        &edges.padding_bottom,
+                        &edges.border_top,
+                        &edges.border_bottom,
+                    ],
+                );
+            }
         }
         content_style.size.auto_behavior = AutoSizeBehavior::ShrinkToFit;
         content_style.box_sizing = Default::default();
