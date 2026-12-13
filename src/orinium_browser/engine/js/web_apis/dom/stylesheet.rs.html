@@ -94,9 +94,9 @@
 <a href=#94 id=94 data-nosnippet>94</a>            <span class="string">"IndexSizeError"</span>,
 <a href=#95 id=95 data-nosnippet>95</a>        ));
 <a href=#96 id=96 data-nosnippet>96</a>    }
-<a href=#97 id=97 data-nosnippet>97</a>    <span class="kw">let </span>new_len;
+<a href=#97 id=97 data-nosnippet>97</a>
 <a href=#98 id=98 data-nosnippet>98</a>    <span class="kw">let </span><span class="kw-2">mut </span>rules = rules.borrow_mut();
-<a href=#99 id=99 data-nosnippet>99</a>    <span class="kw">if </span>INSERT {
+<a href=#99 id=99 data-nosnippet>99</a>    <span class="kw">let </span>new_len = <span class="kw">if </span>INSERT {
 <a href=#100 id=100 data-nosnippet>100</a>        <span class="kw">let </span>rule = args
 <a href=#101 id=101 data-nosnippet>101</a>            .get(<span class="number">1</span>)
 <a href=#102 id=102 data-nosnippet>102</a>            .and_then(JSValue::as_string)
@@ -107,15 +107,15 @@
 <a href=#107 id=107 data-nosnippet>107</a>            rules.set_index(i + <span class="number">1</span>, value);
 <a href=#108 id=108 data-nosnippet>108</a>        }
 <a href=#109 id=109 data-nosnippet>109</a>        rules.set_index(index, rule);
-<a href=#110 id=110 data-nosnippet>110</a>        new_len = len + <span class="number">1</span>;
-<a href=#111 id=111 data-nosnippet>111</a>    } <span class="kw">else </span>{
+<a href=#110 id=110 data-nosnippet>110</a>        len + <span class="number">1
+<a href=#111 id=111 data-nosnippet>111</a>    </span>} <span class="kw">else </span>{
 <a href=#112 id=112 data-nosnippet>112</a>        <span class="kw">for </span>i <span class="kw">in </span>index + <span class="number">1</span>..len {
 <a href=#113 id=113 data-nosnippet>113</a>            <span class="kw">let </span>value = rules.get_index(i);
 <a href=#114 id=114 data-nosnippet>114</a>            rules.set_index(i - <span class="number">1</span>, value);
 <a href=#115 id=115 data-nosnippet>115</a>        }
 <a href=#116 id=116 data-nosnippet>116</a>        rules.delete_index(len - <span class="number">1</span>);
-<a href=#117 id=117 data-nosnippet>117</a>        new_len = len - <span class="number">1</span>;
-<a href=#118 id=118 data-nosnippet>118</a>    }
+<a href=#117 id=117 data-nosnippet>117</a>        len - <span class="number">1
+<a href=#118 id=118 data-nosnippet>118</a>    </span>};
 <a href=#119 id=119 data-nosnippet>119</a>    rules.set(<span class="string">"length"</span>.into(), JSValue::from_number(new_len <span class="kw">as </span>f64));
 <a href=#120 id=120 data-nosnippet>120</a>    <span class="kw">let </span>owner = sheet.borrow().get(<span class="string">"ownerNode"</span>);
 <a href=#121 id=121 data-nosnippet>121</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(node) = dom_node(vm, <span class="kw-2">&amp;</span>owner)

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["is_classic_javascript_type","is_module_type"],"struct":["ScriptDescriptor"]};

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["parser","tokenizer","util","xml"]};
+window.SIDEBAR_ITEMS = {"mod":["parser","script","tokenizer","util","xml"]};
