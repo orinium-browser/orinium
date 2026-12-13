@@ -297,26 +297,72 @@ fn array_splice(vm: &mut crate::vm::VM, args: Vec<JSValue>) -> crate::error::JSR
     let object = receiver(&args, "splice")?;
     let old_length = length(&object);
     let start = normalized_index(args.get(1), old_length, 0);
-    let delete_count = args
-        .get(2)
-        .map(JSValue::to_number)
-        .unwrap_or((old_length - start) as f64)
-        .max(0.0) as usize;
-    let delete_count = delete_count.min(old_length - start);
-    let mut values: Vec<_> = (0..old_length)
-        .map(|index| object.borrow().get_index(index))
-        .collect();
-    let removed: Vec<_> = values
-        .splice(start..start + delete_count, args.into_iter().skip(3))
-        .collect();
-    for (index, value) in values.iter().cloned().enumerate() {
-        object.borrow_mut().set_index(index, value);
+    let delete_count = match args.len() {
+        0 | 1 => 0,
+        2 => old_length - start,
+        _ => (args[2].to_number() as usize).min(old_length - start),
+    };
+    let inserted = args.into_iter().skip(3);
+    let count = inserted.len();
+    let new_length = (old_length - delete_count)
+        .checked_add(count)
+        .filter(|&len| len <= MAX_SAFE_LENGTH)
+        .ok_or_else(|| crate::JSError::TypeError("Splice exceeds maximum safe length".into()))?;
+    let removed = array_with_length(vm, delete_count)?;
+    let mut receiver = object.borrow_mut();
+    if receiver.is_array() && new_length > u32::MAX as usize {
+        return Err(crate::JSError::RangeError("Invalid array length".into()));
     }
-    for index in values.len()..old_length {
-        object.borrow_mut().delete_index(index);
+    let result = removed.as_object().unwrap();
+    for i in 0..delete_count {
+        if receiver.has_index(start + i) {
+            result
+                .borrow_mut()
+                .set_index(i, receiver.get_index(start + i));
+        }
     }
-    set_length(&object, values.len());
-    Ok(vm.array_from_values(removed))
+
+    // Move only the affected tail, in the direction that keeps unread
+    // entries intact. Generic receivers can have lengths up to 2^53 - 1.
+    let read_only = || crate::JSError::TypeError("Cannot modify splice receiver".into());
+    let mut shift = |offset: usize| -> crate::JSResult<()> {
+        let from = start + delete_count + offset;
+        let to = start + count + offset;
+        let ok = if receiver.has_index(from) {
+            let value = receiver.get_index(from);
+            receiver.set_index(to, value)
+        } else {
+            receiver.delete_index(to)
+        };
+        if !ok {
+            return Err(read_only());
+        }
+        Ok(())
+    };
+    let tail = 0..old_length - start - delete_count;
+    if count < delete_count {
+        for offset in tail {
+            shift(offset)?;
+        }
+        for index in (new_length..old_length).rev() {
+            if !receiver.delete_index(index) {
+                return Err(read_only());
+            }
+        }
+    } else if count > delete_count {
+        for offset in tail.rev() {
+            shift(offset)?;
+        }
+    }
+    for (i, value) in inserted.enumerate() {
+        if !receiver.set_index(start + i, value) {
+            return Err(read_only());
+        }
+    }
+    if !receiver.set_str("length", JSValue::from_number(new_length as f64)) {
+        return Err(read_only());
+    }
+    Ok(removed)
 }
 
 fn array_concat(vm: &mut crate::vm::VM, args: Vec<JSValue>) -> crate::error::JSResult<JSValue> {

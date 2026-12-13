@@ -47,3 +47,23 @@ fn array_creation_and_map_validate_lengths_and_preserve_holes() {
         );
     }
 }
+
+#[test]
+fn splice_moves_sparse_properties_near_the_safe_integer_limit() {
+    let mut engine = JSEngine::new();
+    let result = engine.eval(r#"
+        const obj = {length: Infinity, "9007199254740990": "last"};
+        Array.prototype.splice.call(obj);
+        const oldLength = obj.length;
+        const deleted = Array.prototype.splice.call(obj, -2, 1);
+        [oldLength, 0 in deleted, obj.length, obj["9007199254740989"], "9007199254740990" in obj].join(',');
+    "#).unwrap();
+    assert_eq!(
+        result.to_string(),
+        "9007199254740991,false,9007199254740990,last,false"
+    );
+    assert!(matches!(
+        engine.eval("Array.prototype.splice.call({length: Infinity}, 0, 0, 1)"),
+        Err(pixi_byte::JSError::TypeError(_))
+    ));
+}

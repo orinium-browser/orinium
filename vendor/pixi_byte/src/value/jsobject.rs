@@ -459,6 +459,9 @@ impl JSObject {
     /// 配列要素を走査するホットパス（`map` / `forEach` / VM の配列 opcode 等）で
     /// アロケーションが発生しない。
     pub fn get_index(&self, index: usize) -> JSValue {
+        if canonical_index_u32(index).is_none() {
+            return self.get(&index.to_string());
+        }
         // defineProperty 等でプロパティマップに定義された要素キーを優先する
         if let Some(index32) = canonical_index_u32(index) {
             let mut buffer = [0u8; 10];
@@ -508,6 +511,9 @@ impl JSObject {
 
     /// 配列インデックスが存在するか（プロトタイプチェーン含む）。
     pub fn has_index(&self, index: usize) -> bool {
+        if canonical_index_u32(index).is_none() {
+            return self.has_property(&index.to_string());
+        }
         if let Some(index32) = canonical_index_u32(index) {
             let mut buffer = [0u8; 10];
             let key = format_index_key(index32, &mut buffer);
@@ -653,6 +659,9 @@ impl JSObject {
 
     /// 配列インデックスの要素を削除します（`delete` と同じセマンティクス）。
     pub fn delete_index(&mut self, index: usize) -> bool {
+        if canonical_index_u32(index).is_none() {
+            return self.delete(&index.to_string());
+        }
         if let Some(index32) = canonical_index_u32(index) {
             let mut buffer = [0u8; 10];
             let key = format_index_key(index32, &mut buffer);
