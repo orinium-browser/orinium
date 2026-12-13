@@ -10,6 +10,7 @@ pub(super) struct Case {
     pub id: String,
     pub source: String,
     pub kind: String,
+    pub long_timeout: bool,
 }
 
 impl Case {
@@ -38,13 +39,14 @@ fn includes_variants_and_non_html_tests_but_excludes_other_paths() {
     let mut opt = Options::parse(&[]).unwrap();
     opt.selector = "dom".into();
     let node = serde_json::json!({
-        "dom":{"example.any.js":["hash",["dom/example.any.html",{}],["dom/example.any.worker.html",{}]],
+        "dom":{"example.any.js":["hash",["dom/example.any.html",{"timeout":"long"}],["dom/example.any.worker.html",{}]],
                "other.xhtml":["hash",[null,{}]]},
         "dom-extra":{"ignored.html":["hash",[null,{}]]}
     });
     let mut cases = Vec::new();
     collect(&node, "", "testharness", &opt, &mut cases).unwrap();
     assert_eq!(cases.len(), 3);
+    assert_eq!(cases.iter().filter(|c| c.long_timeout).count(), 1);
     assert_eq!(
         cases.iter().filter(|c| c.unsupported().is_none()).count(),
         1
@@ -95,6 +97,11 @@ fn collect(
                 id: id.to_owned(),
                 source: path.to_owned(),
                 kind: kind.to_owned(),
+                long_timeout: record
+                    .as_array()
+                    .and_then(|parts| parts.last())
+                    .and_then(|meta| meta.get("timeout"))
+                    .is_some_and(|timeout| timeout == "long"),
             });
         }
     }
@@ -115,6 +122,7 @@ pub(super) fn discover(suite: &Suite, opt: &Options) -> Result<Vec<Case>> {
                 source: id.clone(),
                 id,
                 kind: "testharness".into(),
+                long_timeout: false,
             })
             .collect());
     }

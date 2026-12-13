@@ -19,7 +19,7 @@ fn cli_validates_options() {
     let opt = args("dom --limit 3 --timeout-ms 50 --filter nodes --list").unwrap();
     assert_eq!(opt.selector, "dom");
     assert_eq!(opt.limit, 3);
-    assert_eq!(opt.timeout, Duration::from_millis(50));
+    assert_eq!(opt.timeout, Some(Duration::from_millis(50)));
     assert!(opt.list);
     for s in [
         "css dom",

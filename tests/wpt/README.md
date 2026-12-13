@@ -36,7 +36,7 @@ cargo run --example wpt -- css --root ../wpt --timeout-ms 65000 --json target/cs
 
 - `--list` で候補を列挙します。実行時にページを解析して対応可否を判定します。
 - `--filter` はパスの部分一致で絞り込みます。`--limit` はパス順で先頭から件数を制限します。
-- `--timeout-ms` は起動・描画を含めた 1 ページの上限です。既定値は 15,000 ミリ秒です。時間のかかるテストでは引き上げてください。
+- `--timeout-ms` は起動・描画を含めた 1 ページの上限です。通常は 15,000 ミリ秒、公式マニフェストで `timeout=long` のテストは 65,000 ミリ秒です。明示した値はどちらにも適用します。
 - `--open` は従来の GUI でオンラインの CSS2 一覧を開きます。
 - ランナー自体の回帰テストは `cargo test --example wpt` で実行できます。wgpu による画像比較の検証も含める場合は `cargo test --example wpt -- --include-ignored` を使います。
 

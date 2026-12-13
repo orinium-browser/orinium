@@ -36,7 +36,7 @@ Default: all test URLs in the official checkout (.local/wpt/MANIFEST.json).
   --root DIR        Local WPT checkout (use tests/wpt for the bundled sample)
   --filter TEXT     Match a substring of the root-relative test path
   --limit N         Run at most N tests in sorted order
-  --timeout-ms N    Hard per-page deadline in milliseconds (default: 15000)
+  --timeout-ms N    Hard per-page deadline in milliseconds (default: 15000, long: 65000)
   --json FILE       Write a detailed JSON report
   --artifacts DIR   Save failing reftest images under DIR/<test>/
   --list            List selected tests without executing
@@ -48,7 +48,7 @@ struct Options {
     selector: String,
     filter: String,
     limit: usize,
-    timeout: Duration,
+    timeout: Option<Duration>,
     json: Option<PathBuf>,
     artifacts: Option<PathBuf>,
     list: bool,
@@ -61,7 +61,7 @@ impl Options {
             selector: String::new(),
             filter: String::new(),
             limit: usize::MAX,
-            timeout: Duration::from_secs(15),
+            timeout: None,
             json: None,
             artifacts: None,
             list: false,
@@ -76,7 +76,7 @@ impl Options {
                 "--root" => opt.root = value()?.into(),
                 "--filter" => opt.filter.clone_from(value()?),
                 "--limit" => opt.limit = value()?.parse()?,
-                "--timeout-ms" => opt.timeout = Duration::from_millis(value()?.parse()?),
+                "--timeout-ms" => opt.timeout = Some(Duration::from_millis(value()?.parse()?)),
                 "--json" => opt.json = Some(value()?.into()),
                 "--artifacts" => opt.artifacts = Some(value()?.into()),
                 "--list" => opt.list = true,
@@ -89,7 +89,7 @@ impl Options {
             opt.selector = "all".into();
         }
         ensure!(
-            opt.limit > 0 && !opt.timeout.is_zero(),
+            opt.limit > 0 && opt.timeout.is_none_or(|t| !t.is_zero()),
             "limit and timeout must be positive"
         );
         Ok(opt)
@@ -113,7 +113,10 @@ fn isolated(suite: &Suite, case: &catalog::Case, opt: &Options) -> Result<Outcom
     if let Some(dir) = &opt.artifacts {
         cmd.arg(dir.join(id));
     }
-    supervise(cmd, opt.timeout)
+    // Leave a five-second margin around the harness deadline for process
+    // startup, final rendering and report delivery.
+    let seconds = if case.long_timeout { 65 } else { 15 };
+    supervise(cmd, opt.timeout.unwrap_or(Duration::from_secs(seconds)))
 }
 
 fn supervise(mut cmd: Command, timeout: Duration) -> Result<Outcome> {
