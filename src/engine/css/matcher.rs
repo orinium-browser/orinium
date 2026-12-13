@@ -643,7 +643,10 @@ impl ComplexSelector {
         selector_index: usize,
         apply_pseudo: bool,
     ) -> bool {
-        let part = &self.parts[selector_index];
+        // A forgiving selector list can retain an empty branch (e.g. :is(,a)).
+        let Some(part) = self.parts.get(selector_index) else {
+            return false;
+        };
 
         if !part.selector.matches_at(cursor, apply_pseudo) {
             return false;
@@ -1225,6 +1228,15 @@ mod tests {
         let mut untyped = input_element("text", false);
         untyped.checked = true;
         assert!(!parse_selector(":checked").matches(&chain([untyped])));
+    }
+
+    #[test]
+    fn empty_forgiving_selector_branches_do_not_match() {
+        let target = chain([element("div", &[], 1, 1, 1, 1)]);
+        for name in ["is", "where"] {
+            assert!(!parse_selector(&format!(":{name}(,,,)")).matches(&target));
+            assert!(parse_selector(&format!(":{name}(,div)")).matches(&target));
+        }
     }
 
     #[test]
