@@ -989,12 +989,19 @@ impl VM {
             Opcode::LoadVarGetIndex(name) => {
                 return self.execute_load_var_get_index(*name, chunk, key_scratch);
             }
-            Opcode::LoadVar(name) => {
+            Opcode::LoadVar(name) | Opcode::LoadConstructor(name) => {
                 let value = if let Some(val) = self.current_env().borrow().get_lexical(*name) {
                     val
                 } else {
                     let intern = chunk.intern.borrow();
                     let name_str = intern.name(*name);
+                    if matches!(opcode, Opcode::LoadConstructor(_))
+                        && !self.global_object.borrow().has_property(name_str)
+                    {
+                        return Err(JSError::ReferenceError(format!(
+                            "{name_str} is not defined"
+                        )));
+                    }
                     self.global_object.borrow().get(name_str)
                 };
                 self.stack.push(value);

@@ -109,6 +109,7 @@ pub enum Opcode {
     CallFunction(usize),   // 呼び出し（引数個数） - スタックから argN..arg1, func を使う
     CallFunctionNamed(usize, String),
     ClassHeritage,
+    LoadConstructor(NameId),
     CallSuper,
     CallFunctionArray, // 呼び出し（展開済み引数配列） - スタック: ..., func, args
     CallMethod(usize), // メソッド呼び出し（arg count） - スタック: ..., object, property, arg1..argN
@@ -1954,7 +1955,12 @@ impl Compiler {
                     Expression::Identifier(name) => Some(name.clone()),
                     _ => None,
                 };
-                self.compile_expression(*callee)?;
+                if let Some(name) = &constructor_name {
+                    let id = self.intern_name(name)?;
+                    self.chunk.emit(Opcode::LoadConstructor(id));
+                } else {
+                    self.compile_expression(*callee)?;
+                }
                 if args.iter().any(|arg| matches!(arg, Expression::Spread(_))) {
                     self.chunk.emit(Opcode::NewArray(0));
                     for arg in args {

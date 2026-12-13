@@ -1,6 +1,22 @@
 use pixi_byte::JSEngine;
 
 #[test]
+fn new_resolves_constructor_before_argument_expressions() {
+    let mut engine = JSEngine::new();
+    let value = engine
+        .eval(
+            r#"
+        let ran = false, missing, first, second;
+        try { new Unbound(ran = true); } catch(e) { first = e.name; }
+        try { new missing(); } catch(e) { second = e.name; }
+        [first, ran, second].join(',')
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value.to_string(), "ReferenceError,false,TypeError");
+}
+
+#[test]
 fn derived_construction_binds_super_result_and_checks_this() {
     let mut engine = JSEngine::new();
     let value = engine.eval(r#"
