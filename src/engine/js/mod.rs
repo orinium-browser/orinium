@@ -1513,6 +1513,43 @@ impl JsRuntime {
         .flatten()
     }
 
+    /// Advances the timer clock to the next pending deadline and runs due
+    /// callbacks, so headless harnesses do not need to wait in real time for
+    /// long (for example 5s) timers that gate rendering.
+    ///
+    /// Only forward-only: it sets an earliest deadline to now by shifting
+    /// that single deadline. Intervals are left alone.
+    pub fn run_next_timer_now(&mut self) -> bool {
+        let shifted = with_host_mut(self.engine.vm(), |host| {
+            let now = Instant::now();
+            let earliest = host
+                .timers
+                .iter()
+                .filter(|timer| timer.interval.is_none())
+                .map(|timer| timer.deadline)
+                .min();
+            let Some(deadline) = earliest else {
+                return false;
+            };
+            if deadline <= now {
+                return true;
+            };
+            for timer in &mut host.timers {
+                if timer.interval.is_none() && timer.deadline == deadline {
+                    timer.deadline = now;
+                    return true;
+                }
+            }
+            false
+        })
+        .unwrap_or(false);
+        if shifted {
+            self.run_due_timers()
+        } else {
+            false
+        }
+    }
+
     /// Runs timer callbacks whose deadlines have elapsed.
     ///
     /// Processes due callbacks within a time budget so timer-heavy pages make
@@ -4732,6 +4769,24 @@ mod tests {
         assert_eq!(target.value.get_attr("data-forced-off"), Some("false"));
         assert_eq!(target.value.get_attr("data-forced-on"), Some("true"));
         assert!(runtime.needs_redraw());
+    }
+
+    #[test]
+    fn run_next_timer_now_advances_long_timeout_without_real_wait() {
+        let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+        runtime.run_script(
+            r##"
+            setTimeout(function () {
+                document.querySelector("#result").setAttribute("data-value", "done");
+            }, 5000);
+            "##,
+            None,
+        );
+        assert!(!runtime.run_due_timers());
+        assert!(runtime.run_next_timer_now());
+        let result = dom.get_element_by_id("result").unwrap();
+        assert_eq!(result.borrow().value.get_attr("data-value"), Some("done"));
+        assert!(!runtime.run_next_timer_now());
     }
 
     #[test]
