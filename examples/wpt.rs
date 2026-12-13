@@ -7,6 +7,8 @@ mod page;
 mod report;
 #[path = "wpt/suite.rs"]
 mod suite;
+#[path = "wpt/test262.rs"]
+mod test262;
 #[cfg(test)]
 #[path = "wpt/tests.rs"]
 mod tests;
@@ -107,9 +109,7 @@ fn isolated(suite: &Suite, case: &catalog::Case, opt: &Options) -> Result<Outcom
     let id = &case.source;
     let mut cmd = Command::new(env::current_exe()?);
     cmd.arg("--worker").arg(&suite.root).arg(id);
-    if case.kind == "crashtest" {
-        cmd.env("ORINIUM_WPT_CRASHTEST", "1");
-    }
+    cmd.env("ORINIUM_WPT_KIND", &case.kind);
     if let Some(dir) = &opt.artifacts {
         cmd.arg(dir.join(id));
     }
@@ -240,7 +240,10 @@ fn main() -> ExitCode {
         }));
         let outcome = Suite::new(Path::new(root))
             .and_then(|suite| {
-                if env::var_os("ORINIUM_WPT_CRASHTEST").is_some() {
+                let kind = env::var("ORINIUM_WPT_KIND").unwrap_or_default();
+                if kind == "test262" {
+                    test262::run(&suite, id)
+                } else if kind == "crashtest" {
                     page::crash_check(&suite, id)
                 } else {
                     page::run(&suite, id, rest.first().map(Path::new))

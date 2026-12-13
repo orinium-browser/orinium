@@ -15,6 +15,7 @@ pub(super) struct Case {
 impl Case {
     pub fn unsupported(&self) -> Option<&'static str> {
         match self.kind.as_str() {
+            "test262" => return None,
             "testharness" | "reftest" | "crashtest" => (),
             _ => return Some("unsupported WPT test type"),
         }
