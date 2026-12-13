@@ -76,6 +76,28 @@ impl HtmlNodeType {
             _ => None,
         }
     }
+    /// Parse the leading non-negative HTML integer and enforce cell limits.
+    /// Only rowspan permits zero (all remaining rows of the row group).
+    pub(crate) fn cell_span(&self, name: &str) -> usize {
+        let raw = self
+            .get_attr(name)
+            .unwrap_or_default()
+            .trim_start_matches([' ', '\t', '\r', '\n', '\x0c']);
+        let digits = raw.strip_prefix('+').unwrap_or(raw);
+        let mut digits = digits.bytes().take_while(u8::is_ascii_digit).peekable();
+        if digits.peek().is_none() {
+            return 1;
+        }
+        let value = digits.fold(0usize, |value, digit| {
+            (value * 10 + usize::from(digit - b'0')).min(65534)
+        });
+        if name == "rowspan" {
+            value
+        } else {
+            value.clamp(1, 1000)
+        }
+    }
+
     pub fn set_attr(&mut self, name: &str, value: String) {
         if let HtmlNodeType::Element { attributes, .. } = self {
             if let Some(attr) = attributes.iter_mut().find(|attr| attr.name == name) {

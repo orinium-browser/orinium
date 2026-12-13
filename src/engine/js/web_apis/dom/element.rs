@@ -456,6 +456,16 @@ pub(crate) fn make_element(
                 JSValue::from_native_function(delete_section_row),
             );
         }
+        "td" | "th" => {
+            obj.define_property(
+                "colSpan".into(),
+                accessor_property(get_cell_span::<false>, set_cell_span::<false>),
+            );
+            obj.define_property(
+                "rowSpan".into(),
+                accessor_property(get_cell_span::<true>, set_cell_span::<true>),
+            );
+        }
         "tr" => {
             obj.define_property(
                 "cells".to_string(),
@@ -3584,6 +3594,28 @@ fn delete_table_tag(vm: &mut VM, args: Vec<JSValue>, tag: &str) -> JSResult<JSVa
         mark_dom_dirty(vm);
     }
     Ok(JSValue::undefined())
+}
+
+fn get_cell_span<const ROW: bool>(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let name = if ROW { "rowspan" } else { "colspan" };
+    let span = dom_node(vm, &args[0]).map_or(1, |node| node.borrow().value.cell_span(name));
+    Ok(JSValue::from_number(span as f64))
+}
+
+fn set_cell_span<const ROW: bool>(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let name = if ROW { "rowspan" } else { "colspan" };
+    let mut span = args[1].to_number().trunc().rem_euclid(4294967296.0) as u32;
+    if !ROW && (span == 0 || span > i32::MAX as u32) {
+        span = 1;
+    }
+    set_attribute(
+        vm,
+        vec![
+            args[0].clone(),
+            JSValue::from_string(name.into()),
+            JSValue::from_number(span as f64),
+        ],
+    )
 }
 
 fn delete_row(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {

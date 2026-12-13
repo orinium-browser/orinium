@@ -5218,6 +5218,29 @@ mod tests {
     }
 
     #[test]
+    fn table_cell_span_reflection_limits() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"<html><body><div id="result"></div><table><tr><th id="cell" colspan="1001" rowspan="0"></th></tr></table></body></html>"#,
+        );
+        runtime.run_script(
+            r#"
+            let cell = document.getElementById("cell");
+            let before = [cell.colSpan,cell.rowSpan];
+            cell.rowSpan = 70000;
+            cell.colSpan = 0;
+            let value = [before.join(","),cell.rowSpan,cell.colSpan,cell.getAttribute("rowspan")].join(",");
+            document.getElementById("result").setAttribute("data-value", String(value));
+            "#,
+            None,
+        );
+        let node = dom.get_element_by_id("result").unwrap();
+        assert_eq!(
+            node.borrow().value.get_attr("data-value"),
+            Some("1000,0,65534,1,70000")
+        );
+    }
+
+    #[test]
     fn custom_elements_define_and_connect() {
         let (mut runtime, dom) =
             runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);
