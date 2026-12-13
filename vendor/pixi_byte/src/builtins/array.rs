@@ -67,7 +67,25 @@ fn receiver(args: &[JSValue], method: &str) -> crate::error::JSResult<Rc<RefCell
 }
 
 fn length(object: &Rc<RefCell<JSObject>>) -> usize {
-    object.borrow().get("length").to_number().max(0.0) as usize
+    object
+        .borrow()
+        .get("length")
+        .to_number()
+        .max(0.0)
+        .min(MAX_SAFE_LENGTH as f64) as usize
+}
+
+// ToLength applies to generic array-likes. Actual Array lengths are uint32.
+const MAX_SAFE_LENGTH: usize = 9_007_199_254_740_991u64 as usize;
+
+fn array_with_length(vm: &crate::vm::VM, length: usize) -> crate::JSResult<JSValue> {
+    if length > u32::MAX as usize {
+        return Err(crate::JSError::RangeError("Invalid array length".into()));
+    }
+    // Length alone creates holes. Elements are allocated on first write.
+    let result = vm.array_from_values(Vec::new());
+    set_length(&result.as_object().unwrap(), length);
+    Ok(result)
 }
 
 fn set_length(object: &Rc<RefCell<JSObject>>, length: usize) {
@@ -350,20 +368,20 @@ fn array_map(vm: &mut crate::vm::VM, args: Vec<JSValue>) -> crate::error::JSResu
     let this_arg = args.get(2).cloned().unwrap_or(JSValue::undefined());
     let array = JSValue::from_object(Rc::clone(&object));
     let length = length(&object);
-    let mut values = Vec::with_capacity(length);
+    let result = array_with_length(vm, length)?;
+    let mapped = result.as_object().unwrap();
     for index in 0..length {
         if object.borrow().has_index(index) {
             let value = object.borrow().get_index(index);
-            values.push(vm.call(
+            let value = vm.call(
                 callback.clone(),
                 this_arg.clone(),
                 vec![value, JSValue::from_number(index as f64), array.clone()],
-            )?);
-        } else {
-            values.push(JSValue::undefined());
+            )?;
+            mapped.borrow_mut().set_index(index, value);
         }
     }
-    Ok(vm.array_from_values(values))
+    Ok(result)
 }
 
 fn array_filter(vm: &mut crate::vm::VM, args: Vec<JSValue>) -> crate::error::JSResult<JSValue> {
@@ -1029,8 +1047,8 @@ fn array_constructor(
     let values: Vec<_> = args.into_iter().skip(1).collect();
     let array = if values.len() == 1 && values[0].is_number() {
         let length = values[0].as_number().unwrap();
-        if length.is_finite() && length >= 0.0 && length.fract() == 0.0 {
-            vm.array_from_values(vec![JSValue::undefined(); length as usize])
+        if (0.0..=u32::MAX as f64).contains(&length) && length.fract() == 0.0 {
+            array_with_length(vm, length as usize)?
         } else {
             return Err(crate::error::JSError::RangeError(
                 "Invalid array length".to_string(),

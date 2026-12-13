@@ -21,3 +21,29 @@ fn rest_parameters_handle_missing_positional_arguments() {
     ).unwrap();
     assert_eq!(result.to_string(), "0,0,3");
 }
+
+#[test]
+fn array_creation_and_map_validate_lengths_and_preserve_holes() {
+    let mut engine = JSEngine::new();
+    let result = engine
+        .eval(
+            r#"
+        const a = new Array(3);
+        a[1] = 42;
+        const b = a.map(x => x + 1);
+        [b.length, 0 in b, b[1], 2 in b, new Array(4294967295).length].join(',');
+    "#,
+        )
+        .unwrap();
+    assert_eq!(result.to_string(), "3,false,43,false,4294967295");
+    for source in [
+        "new Array(4294967296)",
+        "new Array(1e100)",
+        "Array.prototype.map.call({length: 'Infinity'}, x => x)",
+    ] {
+        assert!(
+            matches!(engine.eval(source), Err(pixi_byte::JSError::RangeError(_))),
+            "{source}"
+        );
+    }
+}
