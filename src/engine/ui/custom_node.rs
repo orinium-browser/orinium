@@ -136,6 +136,11 @@ pub trait CustomNode: std::fmt::Debug + Send + Sync + 'static {
         false
     }
 
+    /// A viewBox without lengths gives an image proportions but no preferred size.
+    fn has_ratio_only(&self) -> bool {
+        false
+    }
+
     /// Whether this node can receive keyboard and IME text input.
     fn accepts_text_input(&self) -> bool {
         false

@@ -41,6 +41,9 @@ pub struct Image {
     width: u32,
     height: u32,
     rgba: Arc<[u8]>,
+    pub(crate) natural_size: (f32, f32),
+    pub(crate) has_natural_ratio: bool,
+    pub(crate) ratio_only: bool,
 }
 
 impl Image {
@@ -60,7 +63,22 @@ impl Image {
     fn decode_svg(bytes: &[u8]) -> Result<Self> {
         let raster = crate::engine::svg::rasterize_from_bytes(bytes, None)
             .map_err(|error| anyhow::anyhow!("invalid SVG image: {error}"))?;
-        Self::from_rgba(raster.width, raster.height, raster.rgba)
+        let mut image = Self::from_rgba(raster.width, raster.height, raster.rgba)?;
+        let (width, height, ratio) = (
+            raster.natural_width,
+            raster.natural_height,
+            raster.natural_ratio,
+        );
+        image.has_natural_ratio = ratio.is_some();
+        image.ratio_only = width.is_none() && height.is_none() && ratio.is_some();
+        image.natural_size = match (width, height, ratio) {
+            (Some(w), None, Some(r)) => (w, w / r),
+            (None, Some(h), Some(r)) => (h * r, h),
+            // Use the default object size when no concrete size was specified.
+            (None, None, Some(r)) => ((150.0 * r).min(300.0), (300.0 / r).min(150.0)),
+            _ => (width.unwrap_or(300.0), height.unwrap_or(150.0)),
+        };
+        Ok(image)
     }
 
     /// Creates an image from decoded RGBA8 pixels.
@@ -84,6 +102,9 @@ impl Image {
             width,
             height,
             rgba: Arc::from(rgba),
+            natural_size: (width as f32, height as f32),
+            has_natural_ratio: true,
+            ratio_only: false,
         })
     }
 
@@ -206,6 +227,19 @@ pub enum SystemUiKind {
 #[cfg(test)]
 mod image_tests {
     use super::Image;
+
+    #[test]
+    fn svg_natural_size_is_independent_of_raster_resolution() {
+        let decode = |svg: &str| Image::decode(svg.as_bytes()).unwrap();
+        let no_size = decode("<svg></svg>");
+        assert!(!no_size.has_natural_ratio);
+        assert_eq!(no_size.natural_size, (300.0, 150.0));
+        let ratio = decode("<svg viewBox='0 0 100 10'></svg>");
+        assert!(ratio.ratio_only);
+        let height = decode("<svg height='20px' viewBox='0 0 100 10'></svg>");
+        assert_eq!(height.natural_size, (200.0, 20.0));
+        assert!(!height.ratio_only);
+    }
 
     #[test]
     fn image_decode_rasterizes_svg_assets() {

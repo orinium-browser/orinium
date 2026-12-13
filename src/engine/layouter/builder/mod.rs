@@ -1110,9 +1110,49 @@ pub fn build_layout_and_info_from_snapshot(
                     if container_style.aspect_ratio.is_some_and(|r| r.auto) {
                         style.aspect_ratio = None;
                     }
+                    if node.has_ratio_only()
+                        && style.position.kind.is_out_of_flow()
+                        && style.size.width == LengthOrAuto::Auto
+                        && style.size.height == LengthOrAuto::Auto
+                    {
+                        style.size.width = available_replaced_width(&style);
+                    }
                     apply_intrinsic_ratio(&mut style, &parent_style, node.intrinsic_size());
                 } else if style.aspect_ratio.is_some() {
                     style.size.auto_behavior = AutoSizeBehavior::Fill;
+                }
+                if tag == "img"
+                    && node.role() == Some("img")
+                    && !node.preserves_intrinsic_aspect_ratio()
+                    && style.aspect_ratio.is_none()
+                {
+                    let natural = node.intrinsic_size();
+                    let s = &style.spacing;
+                    if style.size.width == LengthOrAuto::Auto {
+                        style.size.width = natural_image_length(
+                            natural.width,
+                            style.box_sizing,
+                            [
+                                &s.padding_left,
+                                &s.padding_right,
+                                &s.border_left,
+                                &s.border_right,
+                            ],
+                        );
+                    }
+                    if style.size.height == LengthOrAuto::Auto {
+                        style.size.height = natural_image_length(
+                            natural.height,
+                            style.box_sizing,
+                            [
+                                &s.padding_top,
+                                &s.padding_bottom,
+                                &s.border_top,
+                                &s.border_bottom,
+                            ],
+                        );
+                    }
+                    clamp_replaced_height(&mut style.size);
                 }
                 let bridge = CustomNodeBridge::new_content(Arc::clone(&node), &style);
                 let container_opacity = container_style.opacity;
@@ -2356,6 +2396,34 @@ fn natural_image_length(value: f32, sizing: BoxSizing, edges: [&Length; 4]) -> L
         }
     }
     LengthOrAuto::Length(length)
+}
+
+/// An absolutely positioned image with only an intrinsic ratio stretches
+/// its margin box to the space left by the containing block and insets.
+fn available_replaced_width(style: &Style) -> LengthOrAuto {
+    let s = &style.spacing;
+    let mut width = Length::Percent(100.0);
+    for value in [
+        &style.position.left,
+        &style.position.right,
+        &s.margin_left,
+        &s.margin_right,
+    ] {
+        if let LengthOrAuto::Length(length) = value {
+            width = Length::Sub(Box::new(width), Box::new(length.clone()));
+        }
+    }
+    if style.box_sizing == BoxSizing::ContentBox {
+        for edge in [
+            &s.padding_left,
+            &s.padding_right,
+            &s.border_left,
+            &s.border_right,
+        ] {
+            width = Length::Sub(Box::new(width), Box::new(edge.clone()));
+        }
+    }
+    LengthOrAuto::Length(Length::Max(Box::new(Length::Px(0.0)), Box::new(width)))
 }
 
 // The backend reapplies fixed heights after block layout. Keep the

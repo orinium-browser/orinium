@@ -84,8 +84,8 @@ impl CustomNode for ImageComponent {
     fn intrinsic_size(&self) -> ContentSize {
         match &self.image {
             Some(ImageElement::Image(image)) => ContentSize {
-                width: image.width() as f32,
-                height: image.height() as f32,
+                width: image.natural_size.0,
+                height: image.natural_size.1,
             },
             Some(ImageElement::Svg(_)) => {
                 // SVG viewport size is not carried by the command list; the
@@ -108,7 +108,11 @@ impl CustomNode for ImageComponent {
     }
 
     fn preserves_intrinsic_aspect_ratio(&self) -> bool {
-        matches!(self.image, Some(ImageElement::Image(_)))
+        matches!(&self.image, Some(ImageElement::Image(image)) if image.has_natural_ratio)
+    }
+
+    fn has_ratio_only(&self) -> bool {
+        matches!(&self.image, Some(ImageElement::Image(image)) if image.ratio_only)
     }
 
     fn role(&self) -> Option<&'static str> {

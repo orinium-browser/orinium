@@ -148,6 +148,11 @@ pub struct RasterResult {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    // The raster viewport alone cannot tell CSS whether the SVG supplied
+    // natural dimensions, a ratio only, or neither.
+    pub(crate) natural_width: Option<f32>,
+    pub(crate) natural_height: Option<f32>,
+    pub(crate) natural_ratio: Option<f32>,
 }
 
 /// Parses SVG bytes and rasterizes them to straight-alpha RGBA pixels.
@@ -188,6 +193,24 @@ pub fn rasterize(markup: &str, target: Option<(u32, u32)>) -> Result<RasterResul
     }
 
     let view_box = root_el.attr("viewBox").map(parse_view_box);
+    let natural_length = |name| {
+        root_el
+            .attr(name)
+            .filter(|s| !s.trim().ends_with('%'))
+            .and_then(parse_len)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let natural_width = natural_length("width");
+    let natural_height = natural_length("height");
+    let natural_ratio = natural_width
+        .zip(natural_height)
+        .map(|(w, h)| w / h)
+        .or_else(|| {
+            view_box
+                .filter(|&(_, _, w, h)| w > 0.0 && h > 0.0)
+                .map(|(_, _, w, h)| w / h)
+        })
+        .filter(|r| r.is_finite() && *r > 0.0);
     let (vw, vh) = match target {
         Some((w, h)) => (w as f32, h as f32),
         None => (
@@ -239,6 +262,9 @@ pub fn rasterize(markup: &str, target: Option<(u32, u32)>) -> Result<RasterResul
         width,
         height,
         rgba,
+        natural_width,
+        natural_height,
+        natural_ratio,
     })
 }
 
