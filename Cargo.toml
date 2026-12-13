@@ -63,10 +63,10 @@ wgpu = "31.0.1"
 winit = "0.30.13"
 
 [dev-dependencies]
-serde_yaml_ng = "0.10"
 colored = "3.1.1"  # コマンドラインハイライト用
 criterion = "0.8"
 percent-encoding = "2.3"
+serde_yaml_ng = "0.10"
 strsim = "0.11.1"
 
 [workspace]
