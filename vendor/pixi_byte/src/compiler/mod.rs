@@ -2241,7 +2241,17 @@ impl Compiler {
         let (params, body) = match constructor {
             Some(method) => {
                 let mut body = method.body;
-                if super_binding.is_some() {
+                if super_binding.is_some() && body.is_empty() {
+                    // An explicit empty derived constructor has no super()
+                    // and no object return. Fail when invoked, not when the
+                    // class is defined. Instance fields never run here.
+                    body.push(Statement::Throw(Expression::New {
+                        callee: Box::new(Expression::Identifier("ReferenceError".into())),
+                        args: vec![Expression::Literal(Literal::String(
+                            "Derived constructor must call super()".into(),
+                        ))],
+                    }));
+                } else if super_binding.is_some() {
                     // Derived classes: instance fields run right after `super()`,
                     // which is (in practice) the first statement of the body.
                     body.splice(1..1, field_inits);
