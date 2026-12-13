@@ -1036,6 +1036,33 @@ pub fn apply_declaration(
     }
 
     match (name, value) {
+        ("all", v) => {
+            let keyword = match v {
+                CssValue::Keyword(k) => k.as_str(),
+                _ => return None,
+            };
+            let saved_direction = container_style.direction;
+            match keyword {
+                "initial" | "unset" | "revert" | "revert-layer" => {
+                    *style = DEFAULT_STYLE.clone();
+                    *container_style = DEFAULT_CONTAINER_STYLE.clone();
+                    *text_style = DEFAULT_TEXT_STYLE.clone();
+                    *text_flow_style = DEFAULT_TEXT_FLOW_STYLE.clone();
+                    overflow.x = false;
+                    overflow.y = false;
+                }
+                "inherit" => {
+                    *style = parent_style.clone();
+                    *container_style = parent_container_style.clone();
+                    *text_style = parent_text_style.clone();
+                    *text_flow_style = parent_text_flow_style.clone();
+                }
+                _ => return None,
+            }
+            container_style.direction = saved_direction;
+            return Some(());
+        }
+
         /* ======================
          * Display
          * ====================== */
