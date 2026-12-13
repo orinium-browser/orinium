@@ -67,3 +67,17 @@ fn splice_moves_sparse_properties_near_the_safe_integer_limit() {
         Err(pixi_byte::JSError::TypeError(_))
     ));
 }
+
+#[test]
+fn excessive_typed_array_storage_throws_range_error() {
+    let mut engine = JSEngine::new();
+    for source in [
+        "new BigInt64Array({length: 9007199254740992})",
+        "new BigUint64Array(1e100)",
+    ] {
+        assert!(
+            matches!(engine.eval(source), Err(pixi_byte::JSError::RangeError(_))),
+            "{source}"
+        );
+    }
+}

@@ -212,6 +212,15 @@ fn write_value(data: &mut [u8], offset: usize, ty: TypedArrayType, value: f64) {
 
 // ---- コンストラクタ ----
 
+fn allocate_typed_array(count: usize, element_size: usize) -> JSResult<Vec<u8>> {
+    let invalid = || JSError::RangeError("Invalid typed array length".into());
+    let size = count.checked_mul(element_size).ok_or_else(invalid)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(size).map_err(|_| invalid())?;
+    data.resize(size, 0);
+    Ok(data)
+}
+
 fn typed_array_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let this = args.first().cloned().unwrap_or(JSValue::undefined());
     let new_target = vm.current_new_target();
@@ -273,7 +282,9 @@ fn typed_array_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
             };
 
             let buffer_data_len = arg_obj.borrow().binary_data_len();
-            if byte_offset + element_count * element_size > buffer_data_len {
+            if byte_offset > buffer_data_len
+                || element_count > (buffer_data_len - byte_offset) / element_size
+            {
                 return Err(JSError::RangeError(
                     "Invalid typed array length".to_string(),
                 ));
@@ -314,7 +325,7 @@ fn typed_array_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
             let src_data = src_data.borrow();
 
             // 新しいバッファを確保（自前データ）
-            let mut new_data = vec![0u8; src_len * element_size];
+            let mut new_data = allocate_typed_array(src_len, element_size)?;
             let src_element_size = src_type.element_size();
 
             for i in 0..src_len {
@@ -350,20 +361,10 @@ fn typed_array_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
         } else {
             // new TypedArray(iterable / arrayLike)
             // 反復可能または配列風オブジェクトから要素を読み取る
-            let values: Vec<f64> = if arg1.is_object() {
-                // length プロパティを使って配列風として扱う
-                let len = arg_obj.borrow().get("length").to_number() as usize;
-                let mut vals = Vec::with_capacity(len);
-                for i in 0..len {
-                    vals.push(arg_obj.borrow().get_index(i).to_number());
-                }
-                vals
-            } else {
-                Vec::new()
-            };
-
-            let mut new_data = vec![0u8; values.len() * element_size];
-            for (i, &v) in values.iter().enumerate() {
+            let len = arg_obj.borrow().get("length").to_number() as usize;
+            let mut new_data = allocate_typed_array(len, element_size)?;
+            for i in 0..len {
+                let v = arg_obj.borrow().get_index(i).to_number();
                 write_value(&mut new_data, i * element_size, ty, v);
             }
 
@@ -380,12 +381,11 @@ fn typed_array_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
             );
             this_obj.borrow_mut().set(
                 TA_BYTE_LENGTH.to_string(),
-                JSValue::from_number((values.len() * element_size) as f64),
+                JSValue::from_number((len * element_size) as f64),
             );
-            this_obj.borrow_mut().set(
-                TA_LENGTH.to_string(),
-                JSValue::from_number(values.len() as f64),
-            );
+            this_obj
+                .borrow_mut()
+                .set(TA_LENGTH.to_string(), JSValue::from_number(len as f64));
             this_obj
                 .borrow_mut()
                 .set(TA_TYPE.to_string(), JSValue::from_str(ty.name()));
@@ -403,7 +403,7 @@ fn typed_array_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
             ));
         }
         let element_count = length as usize;
-        let new_data = vec![0u8; element_count * element_size];
+        let new_data = allocate_typed_array(element_count, element_size)?;
 
         this_obj.borrow_mut().set_binary_data(new_data);
         this_obj
