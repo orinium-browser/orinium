@@ -867,6 +867,36 @@ impl<'a> Parser<'a> {
                 return;
             }
 
+            // Row and cell end tags are optional, including in innerHTML
+            // fragments. Never close a row belonging to an outer table.
+            if matches!(name.as_str(), "tr" | "td" | "th") {
+                let close = self
+                    .tag_stack
+                    .iter()
+                    .rev()
+                    .take_while(|tag| {
+                        !matches!(
+                            tag.as_str(),
+                            "table" | "thead" | "tbody" | "tfoot" | "template"
+                        )
+                    })
+                    .find(|tag| {
+                        if name == "tr" {
+                            *tag == "tr"
+                        } else {
+                            matches!(tag.as_str(), "td" | "th" | "tr")
+                        }
+                    });
+                if let Some(tag) = close
+                    && (name == "tr" || tag != "tr")
+                {
+                    self.handle_end_tag(Token::EndTag {
+                        name: Cow::Owned(tag.clone()),
+                    });
+                    parent = Rc::clone(self.stack.last().unwrap());
+                }
+            }
+
             // Table-context auto-insertion: a <tbody> is implied around
             // <tr>/<td>/<th> (and sections around <caption>/<col>/<colgroup>)
             // inserted directly into a <table>.
@@ -888,6 +918,23 @@ impl<'a> Parser<'a> {
                 self.tag_stack.push("tbody".to_string());
                 self.stack.push(tbody);
                 parent = Rc::clone(self.stack.last().unwrap());
+            }
+
+            if matches!(name.as_str(), "td" | "th")
+                && self
+                    .tag_stack
+                    .last()
+                    .is_some_and(|tag| matches!(tag.as_str(), "thead" | "tbody" | "tfoot"))
+            {
+                parent = TreeNode::add_child_value(
+                    &parent,
+                    HtmlNodeType::Element {
+                        tag_name: "tr".into(),
+                        attributes: Vec::new(),
+                    },
+                );
+                self.tag_stack.push("tr".into());
+                self.stack.push(Rc::clone(&parent));
             }
 
             // noscript は scripting フラグに応じて特別な処理を行う
@@ -1505,6 +1552,22 @@ mod tests {
 
     fn parse(html: &str) -> DomTree {
         Parser::new(html).parse()
+    }
+
+    #[test]
+    fn omitted_table_end_tags_produce_sibling_rows_and_cells() {
+        let dom = parse("<table><tr><td>a<th>b<tr><td><table><tr><td>x</table><td>c</table>");
+        let rows = dom.get_elements_by_tag_name("tr");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(children_of(&rows[0]).len(), 2);
+        assert_eq!(children_of(&rows[1]).len(), 2);
+        assert_eq!(children_of(&rows[2]).len(), 1);
+        let fragment = parse("<tr><td><tr><td>");
+        assert_eq!(fragment.root.borrow().children().len(), 2);
+        let header = parse("<table><thead><th>a<th>b</thead></table>");
+        let rows = header.get_elements_by_tag_name("tr");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(children_of(&rows[0]).len(), 2);
     }
 
     fn tag_of(node: &NodeRef<HtmlNodeType>) -> Option<String> {
