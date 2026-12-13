@@ -1,6 +1,25 @@
 use pixi_byte::JSEngine;
 
 #[test]
+fn class_code_rejects_failed_property_writes() {
+    let mut engine = JSEngine::new();
+    let value = engine
+        .eval(
+            r#"
+        let locked = Object.preventExtensions({});
+        locked.x = 1;
+        let count = 0;
+        try { class A { [locked.x = 2]() {} } } catch(e) { if(e instanceof TypeError) count++; }
+        class B { run() { locked["x"] = 3; } }
+        try { new B().run(); } catch(e) { if(e instanceof TypeError) count++; }
+        count
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value.to_string(), "2");
+}
+
+#[test]
 fn super_uses_method_kind_and_current_receiver() {
     let mut engine = JSEngine::new();
     let value = engine

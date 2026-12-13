@@ -78,14 +78,18 @@ pub enum Opcode {
     GetSuperProperty {
         is_static: bool,
     },
-    GetProperty,        // obj[key] - スタックから key, obj をポップ、結果をプッシュ
-    GetIndex,           // obj[index] - specialized array index access
-    SetProperty,        // obj[key] = value - スタックから value, key, obj をポップ
-    SetIndex,           // obj[index] = value - specialized array index assignment
-    SetPropertyKeepOld, // postfix update用: obj, key, old, newからoldを残す
-    SetIndexKeepOld,    // postfix update用 for array index
-    DeleteProperty,     // delete obj[key] - スタックから key, obj をポップ
-    ArrayPush,          // arr.push(value) - スタックから index, value をポップ、arr は残る
+    GetProperty, // obj[key] - スタックから key, obj をポップ、結果をプッシュ
+    GetIndex,    // obj[index] - specialized array index access
+    SetProperty {
+        strict: bool,
+    }, // obj[key] = value - スタックから value, key, obj をポップ
+    SetIndex,    // obj[index] = value - specialized array index assignment
+    SetPropertyKeepOld {
+        strict: bool,
+    }, // postfix update用: obj, key, old, newからoldを残す
+    SetIndexKeepOld, // postfix update用 for array index
+    DeleteProperty, // delete obj[key] - スタックから key, obj をポップ
+    ArrayPush,   // arr.push(value) - スタックから index, value をポップ、arr は残る
     ArrayAppend,
     ArrayAppendHole, // 配列の長さを1増やすが、要素は設定しない（スパース配列の空スロット用）
     ArrayExtend,
@@ -365,6 +369,7 @@ enum FunctionKind {
 /// コンパイラ
 pub struct Compiler {
     function_kind: FunctionKind,
+    strict: bool,
     /// 生成されたバイトコードチャンク
     chunk: BytecodeChunk,
     /// 変数名の共有インターニングテーブル。
@@ -417,6 +422,7 @@ impl Compiler {
             next_temporary: 0,
             super_binding: None,
             function_kind: FunctionKind::Ordinary,
+            strict: false,
             generator_output: None,
         }
     }
@@ -434,6 +440,7 @@ impl Compiler {
             next_temporary: 0,
             super_binding: None,
             function_kind: FunctionKind::Ordinary,
+            strict: false,
             generator_output: None,
         }
     }
@@ -459,6 +466,7 @@ impl Compiler {
             next_temporary: 0,
             super_binding,
             function_kind: FunctionKind::Ordinary,
+            strict: false,
             generator_output: None,
         }
     }
@@ -1465,10 +1473,12 @@ impl Compiler {
                             self.compile_expression(*property)?;
                         }
                         self.compile_expression(*right)?;
-                        if computed {
+                        if computed && !self.strict {
                             self.chunk.emit(Opcode::SetIndex);
                         } else {
-                            self.chunk.emit(Opcode::SetProperty);
+                            self.chunk.emit(Opcode::SetProperty {
+                                strict: self.strict,
+                            });
                         }
                     }
                     target @ (Expression::ArrayLiteral(_) | Expression::ObjectLiteral(_)) => {
@@ -1527,16 +1537,20 @@ impl Compiler {
                         Opcode::Decrement
                     });
                     if prefix {
-                        if computed {
+                        if computed && !self.strict {
                             self.chunk.emit(Opcode::SetIndex);
                         } else {
-                            self.chunk.emit(Opcode::SetProperty);
+                            self.chunk.emit(Opcode::SetProperty {
+                                strict: self.strict,
+                            });
                         }
                     } else {
-                        if computed {
+                        if computed && !self.strict {
                             self.chunk.emit(Opcode::SetIndexKeepOld);
                         } else {
-                            self.chunk.emit(Opcode::SetPropertyKeepOld);
+                            self.chunk.emit(Opcode::SetPropertyKeepOld {
+                                strict: self.strict,
+                            });
                         }
                     }
                 }
@@ -1762,8 +1776,11 @@ impl Compiler {
                     }
                 }
                 let program = Program { body };
-                let function_chunk = Compiler::with_intern(Rc::clone(&self.intern), None)
-                    .compile_function(program)?;
+                let mut compiler =
+                    Compiler::with_intern(Rc::clone(&self.intern), self.super_binding.clone());
+                compiler.strict = self.strict;
+                compiler.function_kind = self.function_kind;
+                let function_chunk = compiler.compile_function(program)?;
                 let func_value = JSValue::from_arrow_function(ArrowFunctionData {
                     chunk: Rc::new(function_chunk),
                     params: Rc::new(param_ids),
@@ -2008,6 +2025,8 @@ impl Compiler {
                 methods,
                 fields,
             } => {
+                let outer_strict = self.strict;
+                self.strict = true;
                 self.compile_class_expression(
                     name,
                     super_class.map(|value| *value),
@@ -2015,6 +2034,7 @@ impl Compiler {
                     methods,
                     fields,
                 )?;
+                self.strict = outer_strict;
             }
             Expression::Yield { value, delegate } => {
                 let output = self
@@ -2066,6 +2086,7 @@ impl Compiler {
         };
         let mut compiler = Compiler::with_intern(Rc::clone(&self.intern), super_binding);
         compiler.function_kind = kind;
+        compiler.strict = self.strict;
         let class_constructor = kind == FunctionKind::Constructor;
         compiler.chunk.class_constructor = class_constructor;
         compiler.chunk.derived_constructor = class_constructor && compiler.super_binding.is_some();
@@ -2105,7 +2126,9 @@ impl Compiler {
                 self.compile_expression(*object.clone())?;
                 self.compile_expression(*property.clone())?;
                 self.chunk.emit(Opcode::LoadVar(name));
-                self.chunk.emit(Opcode::SetProperty);
+                self.chunk.emit(Opcode::SetProperty {
+                    strict: self.strict,
+                });
                 self.chunk.emit(Opcode::Pop);
             }
             BindingPattern::Target(target) => {
@@ -2368,7 +2391,9 @@ impl Compiler {
                 Some(initializer) => self.compile_expression(initializer)?,
                 None => self.compile_expression(Expression::Literal(Literal::Undefined))?,
             }
-            self.chunk.emit(Opcode::SetProperty);
+            self.chunk.emit(Opcode::SetProperty {
+                strict: self.strict,
+            });
             self.chunk.emit(Opcode::Pop);
         }
 

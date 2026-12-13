@@ -1644,11 +1644,11 @@ impl VM {
                     }
                 }
             }
-            Opcode::SetProperty => {
+            Opcode::SetProperty { strict } => {
                 let value = self.pop()?;
                 let key = self.pop()?;
                 let obj = self.pop()?;
-                self.set_object_property(&obj, key, value.clone(), key_scratch)?;
+                self.set_object_property(&obj, key, value.clone(), key_scratch, *strict)?;
                 self.stack.push(value);
             }
             Opcode::SetIndex => {
@@ -1685,15 +1685,15 @@ impl VM {
                         }
                     }
                 }
-                self.set_object_property(&obj, key, value.clone(), key_scratch)?;
+                self.set_object_property(&obj, key, value.clone(), key_scratch, false)?;
                 self.stack.push(value);
             }
-            Opcode::SetPropertyKeepOld => {
+            Opcode::SetPropertyKeepOld { strict } => {
                 let value = self.pop()?;
                 let old_value = self.pop()?;
                 let key = self.pop()?;
                 let obj = self.pop()?;
-                self.set_object_property(&obj, key, value, key_scratch)?;
+                self.set_object_property(&obj, key, value, key_scratch, *strict)?;
                 self.stack.push(old_value);
             }
             Opcode::SetIndexKeepOld => {
@@ -1731,7 +1731,7 @@ impl VM {
                         }
                     }
                 }
-                self.set_object_property(&obj, key, value, key_scratch)?;
+                self.set_object_property(&obj, key, value, key_scratch, false)?;
                 self.stack.push(old_value);
             }
             Opcode::DeleteProperty => {
@@ -2674,14 +2674,9 @@ impl VM {
     /// Sets `target[key] = value` honouring accessors, writability and the
     /// prototype chain. Host-provided `Reflect.set` routes through this so it
     /// behaves like the engine's own property writes.
-    pub fn set_property(
-        &mut self,
-        target: &JSValue,
-        key: JSValue,
-        value: JSValue,
-    ) -> JSResult<()> {
+    pub fn set_property(&mut self, target: &JSValue, key: JSValue, value: JSValue) -> JSResult<()> {
         let mut key_scratch = String::new();
-        self.set_object_property(target, key, value, &mut key_scratch)
+        self.set_object_property(target, key, value, &mut key_scratch, false)
     }
 
     fn set_object_property(
@@ -2690,6 +2685,7 @@ impl VM {
         key: JSValue,
         value: JSValue,
         key_scratch: &mut String,
+        strict: bool,
     ) -> JSResult<()> {
         let key_string = key_str(&key, key_scratch);
         let key_index = crate::value::jsobject::canonical_array_index(key_string);
@@ -2727,6 +2723,11 @@ impl VM {
                 return Ok(());
             }
             if property.getter.is_some() || !property.writable {
+                if strict {
+                    return Err(JSError::TypeError(format!(
+                        "Cannot assign to read-only property '{key_string}'"
+                    )));
+                }
                 return Ok(());
             }
         }
@@ -2743,8 +2744,10 @@ impl VM {
             if !object_ref.borrow_mut().set_str(key_string, value) {
                 return Err(JSError::RangeError("Invalid array length".to_string()));
             }
-        } else {
-            object_ref.borrow_mut().set_str(key_string, value);
+        } else if !object_ref.borrow_mut().set_str(key_string, value) && strict {
+            return Err(JSError::TypeError(format!(
+                "Cannot set property '{key_string}'"
+            )));
         }
         update_array_length_after_index_write(&object_ref, key_index);
         Ok(())
