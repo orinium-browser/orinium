@@ -574,6 +574,10 @@ pub(crate) fn make_element(
         accessor_property(get_inner_html, set_inner_html),
     );
     obj.define_property(
+        "outerHTML".to_string(),
+        read_only_accessor_property(get_outer_html),
+    );
+    obj.define_property(
         "parentNode".to_string(),
         read_only_accessor_property(get_parent_node),
     );
@@ -4647,13 +4651,33 @@ pub(crate) fn get_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     ))
 }
 
-pub(crate) fn set_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+/// `element.outerHTML` — serializes the element itself and its children.
+pub(crate) fn get_outer_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::null());
+    };
+    Ok(JSValue::from_string(serialize_html_node(&node)))
+}
+
+pub(crate) fn set_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let Some(mut node) = dom_node(vm, &this) else {
         return Ok(JSValue::undefined());
     };
+    // `template.innerHTML` writes into the template's `content` fragment, not
+    // into the template element's own children.
+    if node.borrow().value.tag_name() == Some("template") {
+        let content = get_template_content(vm, vec![this])?;
+        let Some(fragment) = dom_node(vm, &content) else {
+            return Ok(JSValue::undefined());
+        };
+        node = fragment;
+    }
     if !matches!(
         node.borrow().value,
-        HtmlNodeType::Element { .. } | HtmlNodeType::ShadowRoot { .. }
+        HtmlNodeType::Element { .. }
+            | HtmlNodeType::ShadowRoot { .. }
+            | HtmlNodeType::DocumentFragment
     ) {
         return Ok(JSValue::undefined());
     }
