@@ -2857,12 +2857,12 @@ mod tests {
         runtime.set_layout_metrics(HashMap::from([(
             Rc::as_ptr(&target) as usize,
             JsLayoutMetrics {
-                offset_left: 12.0,
-                offset_top: 34.0,
-                offset_width: 222.0,
-                offset_height: 111.0,
-                client_width: 218.0,
-                client_height: 107.0,
+                offset_left: 12.2,
+                offset_top: 33.8,
+                offset_width: 221.8,
+                offset_height: 111.1,
+                client_width: 218.25,
+                client_height: 106.75,
                 rect_left: 42.5,
                 rect_top: 64.25,
                 rect_width: 222.0,

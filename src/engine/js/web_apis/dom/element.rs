@@ -5131,39 +5131,51 @@ fn measurement_receiver(args: &[JSValue]) -> &JSValue {
 }
 
 fn get_element_client_width(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_number(measured_or_fallback(
-        vm,
-        measurement_receiver(&args),
-        |metrics| metrics.client_width,
-        |size| size.0,
-    )))
+    Ok(JSValue::from_number(
+        measured_or_fallback(
+            vm,
+            measurement_receiver(&args),
+            |metrics| metrics.client_width,
+            |size| size.0,
+        )
+        .round(),
+    ))
 }
 
 fn get_element_client_height(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_number(measured_or_fallback(
-        vm,
-        measurement_receiver(&args),
-        |metrics| metrics.client_height,
-        |size| size.1,
-    )))
+    Ok(JSValue::from_number(
+        measured_or_fallback(
+            vm,
+            measurement_receiver(&args),
+            |metrics| metrics.client_height,
+            |size| size.1,
+        )
+        .round(),
+    ))
 }
 
 fn get_element_offset_width(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_number(measured_or_fallback(
-        vm,
-        measurement_receiver(&args),
-        |metrics| metrics.offset_width,
-        |size| size.0,
-    )))
+    Ok(JSValue::from_number(
+        measured_or_fallback(
+            vm,
+            measurement_receiver(&args),
+            |metrics| metrics.offset_width,
+            |size| size.0,
+        )
+        .round(),
+    ))
 }
 
 fn get_element_offset_height(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_number(measured_or_fallback(
-        vm,
-        measurement_receiver(&args),
-        |metrics| metrics.offset_height,
-        |size| size.1,
-    )))
+    Ok(JSValue::from_number(
+        measured_or_fallback(
+            vm,
+            measurement_receiver(&args),
+            |metrics| metrics.offset_height,
+            |size| size.1,
+        )
+        .round(),
+    ))
 }
 
 fn get_element_offset_left(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -5173,7 +5185,7 @@ fn get_element_offset_left(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
     if metrics.is_none() {
         mark_dom_dirty(vm);
     }
-    Ok(JSValue::from_number(value))
+    Ok(JSValue::from_number(value.round()))
 }
 
 fn get_element_offset_top(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -5183,7 +5195,7 @@ fn get_element_offset_top(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     if metrics.is_none() {
         mark_dom_dirty(vm);
     }
-    Ok(JSValue::from_number(value))
+    Ok(JSValue::from_number(value.round()))
 }
 
 /// `Element.prototype.getAnimations()` — returns the CSS animations/transitions
