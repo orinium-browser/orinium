@@ -5241,6 +5241,28 @@ mod tests {
     }
 
     #[test]
+    fn meta_name_and_content_reflect_attributes() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"<html><body><div id="result"></div><meta name="description" content="hello"></body></html>"#,
+        );
+        runtime.run_script(
+            r#"
+            let meta = document.querySelector("meta");
+            let before = meta.name + "-" + meta.content;
+            meta.content = "world";
+            let value = before + "-" + meta.getAttribute("content");
+            document.getElementById("result").setAttribute("data-value", String(value));
+            "#,
+            None,
+        );
+        let node = dom.get_element_by_id("result").unwrap();
+        assert_eq!(
+            node.borrow().value.get_attr("data-value"),
+            Some("description-hello-world")
+        );
+    }
+
+    #[test]
     fn custom_elements_define_and_connect() {
         let (mut runtime, dom) =
             runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);

@@ -382,6 +382,16 @@ pub(crate) fn make_element(
                 read_only_accessor_property(get_image_complete),
             );
         }
+        "meta" => {
+            obj.define_property(
+                "name".into(),
+                accessor_property(get_element_name, set_element_name),
+            );
+            obj.define_property(
+                "content".into(),
+                accessor_property(get_meta_content, set_meta_content),
+            );
+        }
         "template" => {
             obj.define_property(
                 "content".to_string(),
@@ -5020,6 +5030,7 @@ macro_rules! reflected_string_accessors {
 reflected_string_accessors!(get_element_src, set_element_src, "src");
 reflected_string_accessors!(get_element_href, set_element_href, "href");
 reflected_string_accessors!(get_element_rel, set_element_rel, "rel");
+reflected_string_accessors!(get_meta_content, set_meta_content, "content");
 reflected_string_accessors!(get_element_charset, set_element_charset, "charset");
 // Form controls expose their `name` attribute as an IDL property
 // (`input.name`, used by `form.elements.namedItem` consumers).
