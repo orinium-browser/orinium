@@ -30,6 +30,16 @@ use crate::engine::js::JsTimer;
 
 /// TODO: Replace the temporary hard-coded browser environment with values
 /// provided by the actual browser and platform state.
+fn history_get_state(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(with_host(vm, |host| host.history_state.clone()).unwrap_or(JSValue::null()))
+}
+
+fn history_set_state(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let state = args.get(1).cloned().unwrap_or(JSValue::null());
+    let _ = with_host_mut(vm, |host| host.history_state = state);
+    Ok(JSValue::undefined())
+}
+
 pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
     let mut navigator = JSObject::new();
     navigator.define_property(
@@ -110,15 +120,21 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
         "length".to_string(),
         Property::read_only(JSValue::from_number(1.0)),
     );
-    history.define_property("state".to_string(), Property::read_only(JSValue::null()));
-    // TODO: Implement session history traversal and pushState/replaceState state updates.
+    history.define_property(
+        "state".to_string(),
+        read_only_accessor_property(history_get_state),
+    );
+    // TODO: Implement session history traversal.
     history.set("back".to_string(), JSValue::from_native_function(noop));
     history.set("forward".to_string(), JSValue::from_native_function(noop));
     history.set("go".to_string(), JSValue::from_native_function(noop));
-    history.set("pushState".to_string(), JSValue::from_native_function(noop));
+    history.set(
+        "pushState".to_string(),
+        JSValue::from_native_function(history_set_state),
+    );
     history.set(
         "replaceState".to_string(),
-        JSValue::from_native_function(noop),
+        JSValue::from_native_function(history_set_state),
     );
 
     let event_constructor = make_event_constructor(false);
@@ -162,6 +178,17 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
     global.set("innerHeight".to_string(), JSValue::from_number(600.0));
     global.set("outerWidth".to_string(), JSValue::from_number(800.0));
     global.set("outerHeight".to_string(), JSValue::from_number(600.0));
+    // SvelteKit restores the scroll position after navigation.
+    global.set("scrollTo".to_string(), JSValue::from_native_function(noop));
+    global.set("scrollBy".to_string(), JSValue::from_native_function(noop));
+    global.set(
+        "getSelection".to_string(),
+        JSValue::from_native_function(get_selection),
+    );
+    global.set("scrollX".to_string(), JSValue::from_number(0.0));
+    global.set("scrollY".to_string(), JSValue::from_number(0.0));
+    global.set("pageXOffset".to_string(), JSValue::from_number(0.0));
+    global.set("pageYOffset".to_string(), JSValue::from_number(0.0));
     global.define_property(
         "origin".to_string(),
         read_only_accessor_property(window_origin),
@@ -320,6 +347,19 @@ fn location_origin(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
 
 fn window_origin(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_string(page_origin(vm)))
+}
+
+/// Minimal `window.getSelection()` used by SvelteKit to clear the selection
+/// after navigation.
+fn get_selection(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let mut selection = JSObject::new();
+    selection.set(
+        "removeAllRanges".to_string(),
+        JSValue::from_native_function(noop),
+    );
+    selection.set("empty".to_string(), JSValue::from_native_function(noop));
+    selection.set("rangeCount".to_string(), JSValue::from_number(0.0));
+    Ok(JSValue::from_object(Rc::new(RefCell::new(selection))))
 }
 
 fn location_protocol(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
