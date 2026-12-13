@@ -227,6 +227,7 @@ pub struct WebView {
     images: HashMap<String, Image>,
     image_decoder: ImageDecoder,
     pending_image_decodes: usize,
+    decoded_image_events: Vec<String>,
     audio: HashMap<String, Arc<[u8]>>,
 
     resolved_styles: Arc<layouter::css_resolver::ResolvedStyles>,
@@ -530,6 +531,7 @@ impl WebView {
             images: HashMap::new(),
             image_decoder: ImageDecoder::new(),
             pending_image_decodes: 0,
+            decoded_image_events: Vec::new(),
             audio: HashMap::new(),
 
             resolved_styles: Arc::new(layouter::css_resolver::ResolvedStyles::default()),
@@ -894,6 +896,11 @@ impl WebView {
         self.try_apply_decoded_images();
         self.run_due_js_timers();
         self.try_apply_layout_results();
+        if !self.layout_pending {
+            for source in std::mem::take(&mut self.decoded_image_events) {
+                self.finish_image(source, true);
+            }
+        }
         self.drain_write_backs();
         self.sync_dom_to_worker();
 
@@ -2067,7 +2074,7 @@ impl WebView {
                 Ok(image) => {
                     self.images.insert(source.clone(), image);
                     self.update_layout();
-                    self.finish_image(source, true);
+                    self.decoded_image_events.push(source);
                 }
                 Err(error) => {
                     log::warn!("Image decode failed: {error:#}");
@@ -2442,6 +2449,7 @@ impl WebView {
         self.loaded_css.clear();
         self.linked_css.clear();
         self.images.clear();
+        self.decoded_image_events.clear();
         self.audio.clear();
         Arc::make_mut(&mut self.resolved_styles).clear();
         Arc::make_mut(&mut self.resolved_keyframes).clear();
