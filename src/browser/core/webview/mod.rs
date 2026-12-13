@@ -226,6 +226,7 @@ pub struct WebView {
     linked_css: Vec<String>,
     images: HashMap<String, Image>,
     image_decoder: ImageDecoder,
+    pending_image_decodes: usize,
     audio: HashMap<String, Arc<[u8]>>,
 
     resolved_styles: Arc<layouter::css_resolver::ResolvedStyles>,
@@ -528,6 +529,7 @@ impl WebView {
             linked_css: Vec::new(),
             images: HashMap::new(),
             image_decoder: ImageDecoder::new(),
+            pending_image_decodes: 0,
             audio: HashMap::new(),
 
             resolved_styles: Arc::new(layouter::css_resolver::ResolvedStyles::default()),
@@ -1232,6 +1234,7 @@ impl WebView {
 
     /// Decodes a fetched image and rebuilds layout using its intrinsic size.
     pub fn on_image_fetched(&mut self, source: String, bytes: &[u8]) -> anyhow::Result<()> {
+        self.pending_image_decodes += 1;
         self.image_decoder.decode(source, bytes.to_vec());
         Ok(())
     }
@@ -2053,6 +2056,7 @@ impl WebView {
     /// Takes decoded images from the background thread and triggers a relayout.
     fn try_apply_decoded_images(&mut self) {
         while let Some((source, result)) = self.image_decoder.try_receive() {
+            self.pending_image_decodes -= 1;
             match result {
                 Ok(image) => {
                     self.images.insert(source.clone(), image);
@@ -2675,6 +2679,19 @@ impl WebView {
         // pass before revealing the fragment.
         self.fragment_ready_version = Some(self.layout_applied_version);
         self.needs_redraw = true;
+    }
+
+    /// Whether the current document has loaded and its latest layout can be
+    /// captured. Call after ticking and relayout. Future timers can still run.
+    pub fn is_ready_for_snapshot(&self) -> bool {
+        self.phase == PagePhase::ScriptApplied
+            && (self.js_processor.is_none() || self.window_load_dispatched)
+            && self.pending_js_tasks == 0
+            && self.in_flight_timer_version.is_none()
+            && !self.has_pending_subresource_work()
+            && self.pending_image_decodes == 0
+            && !self.layout_pending
+            && self.layout_and_info.is_some()
     }
 
     /// 現在描画可能な Layout / Info を返す（なければ None）
