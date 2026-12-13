@@ -444,6 +444,26 @@ fn img_uses_the_final_content_box_for_its_intrinsic_ratio() {
 }
 
 #[test]
+fn min_content_grid_uses_the_constrained_image_contribution() {
+    let image =
+        crate::engine::renderer_model::Image::from_rgba(100, 50, vec![255; 100 * 50 * 4]).unwrap();
+    let images = std::collections::HashMap::from([("x.png".to_string(), image)]);
+    let (mut layout, _) = layout_and_info_with_images(
+        r#"<div><img src="x.png"></div>"#,
+        "div { display:grid; width:min-content; border:5px solid red } img { min-height:70px }",
+        &images,
+    );
+    for _ in 0..3 {
+        ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+        if !constrain_auto_grid_track_items(&mut layout) {
+            break;
+        }
+    }
+    let grid = body_layout_children(&layout)[0].node().unwrap();
+    assert_eq!(grid.layout_box.width_box(), 150.0);
+}
+
+#[test]
 fn img_resizes_its_auto_grid_row_when_the_column_width_changes() {
     let image = crate::engine::renderer_model::Image::from_rgba(200, 100, vec![255; 200 * 100 * 4])
         .unwrap();

@@ -55,6 +55,7 @@ pub fn constrain_auto_grid_track_items(node: &mut LayoutNode) -> bool {
         }
     }
 
+    changed |= shrink_intrinsic_grid(node);
     changed |= stretch_fraction_rows_to_min_height(node);
     changed |= include_constrained_grid_item_height(node);
 
@@ -101,6 +102,45 @@ pub fn constrain_auto_grid_track_items(node: &mut LayoutNode) -> bool {
     }
 
     changed
+}
+
+/// Single-column intrinsic grids take the largest in-flow contribution.
+/// At this point each replaced item has already resolved its own min/max
+/// constraints and intrinsic ratio, including dimensions transferred from height.
+fn shrink_intrinsic_grid(node: &mut LayoutNode) -> bool {
+    let style = node.style();
+    if style.display.inner() != Some(InnerDisplay::Grid)
+        || style.size.width != LengthOrAuto::Auto
+        || style.size.auto_behavior != AutoSizeBehavior::ShrinkToFit
+        || style.grid_template_columns.len() > 1
+    {
+        return false;
+    }
+    let Some(mut width) = node
+        .children
+        .iter()
+        .filter_map(LayoutChild::node)
+        .filter(|child| {
+            !child.style().position.kind.is_out_of_flow() && child.style().display != Display::None
+        })
+        .filter_map(|child| {
+            child
+                .layout_box
+                .iter()
+                .next()
+                .map(|model| model.border_box.width)
+        })
+        .reduce(f32::max)
+    else {
+        return false;
+    };
+    if style.box_sizing == ui_layout::BoxSizing::BorderBox
+        && let Some(model) = node.layout_box.iter().next()
+    {
+        width += model.border_box.width - model.content_box.width;
+    }
+    node.style_mut().size.width = LengthOrAuto::Length(Length::Px(width));
+    true
 }
 
 /// Grid measures the row before percentage widths can resolve against their

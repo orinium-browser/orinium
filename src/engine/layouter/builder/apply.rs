@@ -1908,6 +1908,10 @@ pub fn apply_declaration(
         /* ======================
          * Size
          * ====================== */
+        ("width", CssValue::Keyword(keyword)) if keyword == "min-content" => {
+            style.size.width = LengthOrAuto::Auto;
+            style.size.auto_behavior = ui_layout::AutoSizeBehavior::ShrinkToFit;
+        }
         ("width", _) => {
             style.size.width = resolve_css_len_auto(name, value, text_flow_style)?;
         }
