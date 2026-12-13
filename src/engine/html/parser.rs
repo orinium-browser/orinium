@@ -427,12 +427,24 @@ fn query_selector_all_from(
         return Vec::new();
     }
 
+    // A compound without pseudo-classes needs no sibling positions or
+    // ancestor chain. Rebuilding those per candidate is quadratic for large
+    // sibling lists, e.g. a table with 65,534 rows.
+    let local = selectors.iter().all(|selector| {
+        selector.parts.len() == 1
+            && selector.parts[0].selector.pseudo_classes.is_empty()
+            && selector.parts[0].selector.pseudo_element.is_none()
+    });
     let mut candidates = Vec::new();
     collect_element_nodes(scope, include_scope, &mut candidates);
     candidates
         .into_iter()
         .filter(|node| {
-            let chain = element_chain(node);
+            let chain = if local {
+                ElementChain::default().prepend(basic_element_info(node))
+            } else {
+                element_chain(node)
+            };
             selectors.iter().any(|selector| selector.matches(&chain))
         })
         .collect()
@@ -1552,6 +1564,20 @@ mod tests {
 
     fn parse(html: &str) -> DomTree {
         Parser::new(html).parse()
+    }
+
+    #[test]
+    fn wide_table_queries_keep_document_order_and_structural_matches() {
+        let dom = parse(&format!(
+            "<table>{}<tr id='last'><td></table>",
+            "<tr><td>".repeat(512)
+        ));
+        assert_eq!(dom.query_selector_all("tr, td").len(), 1026);
+        let last = dom.query_selector("tr#last").unwrap();
+        assert!(Rc::ptr_eq(
+            &last,
+            &dom.query_selector("tr:last-child").unwrap()
+        ));
     }
 
     #[test]
