@@ -1,4 +1,6 @@
 //! Headless Web Platform Tests runner. See tests/wpt/README.md.
+#[path = "wpt/catalog.rs"]
+mod catalog;
 #[path = "wpt/page.rs"]
 mod page;
 #[path = "wpt/report.rs"]
@@ -27,9 +29,9 @@ const HELP: &str = "\
 cargo run --example wpt -- [all|css|html|dom|PATH] [options]
 
 Run HTML, .window.js, Window .any.js and single-reference HTML tests in Orinium.
-Default: all tests in the bundled WPT sample (not the complete WPT suite).
+Default: all test URLs in the official checkout (.local/wpt/MANIFEST.json).
 
-  --root DIR        Local WPT checkout (default: tests/wpt)
+  --root DIR        Local WPT checkout (use tests/wpt for the bundled sample)
   --filter TEXT     Match a substring of the root-relative test path
   --limit N         Run at most N tests in sorted order
   --timeout-ms N    Hard per-page deadline in milliseconds (default: 15000)
@@ -53,7 +55,7 @@ struct Options {
 impl Options {
     fn parse(args: &[String]) -> Result<Self> {
         let mut opt = Options {
-            root: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wpt"),
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/wpt"),
             selector: String::new(),
             filter: String::new(),
             limit: usize::MAX,
@@ -95,9 +97,19 @@ impl Options {
 // Drain stdout while the child runs: a large result can exceed the OS pipe capacity.
 const MARKER: &str = "ORINIUM_WPT_RESULT ";
 
-fn isolated(suite: &Suite, id: &str, opt: &Options) -> Result<Outcome> {
+fn isolated(suite: &Suite, case: &catalog::Case, opt: &Options) -> Result<Outcome> {
+    if let Some(reason) = case.unsupported() {
+        return Ok(Outcome::new(
+            Status::Skip,
+            format!("{}: {reason}", case.kind),
+        ));
+    }
+    let id = &case.source;
     let mut cmd = Command::new(env::current_exe()?);
     cmd.arg("--worker").arg(&suite.root).arg(id);
+    if case.kind == "crashtest" {
+        cmd.env("ORINIUM_WPT_CRASHTEST", "1");
+    }
     if let Some(dir) = &opt.artifacts {
         cmd.arg(dir.join(id));
     }
@@ -158,17 +170,18 @@ fn run(args: &[String]) -> Result<bool> {
         return Ok(true);
     }
     let opt = Options::parse(args)?;
-    let suite = Suite::new(&opt.root)?;
-    let tests = suite.discover(&opt.selector, &opt.filter, opt.limit)?;
+    let suite = Suite::new(&opt.root).context("Set up .local/wpt as described in tests/wpt/README.md or use --root tests/wpt for the sample")?;
+    let tests = catalog::discover(&suite, &opt)?;
     println!("{} tests in {}", tests.len(), opt.root.display());
     let mut report = Report::default();
-    for test in tests {
+    for case in tests {
+        let test = case.id.clone();
         if opt.list {
             println!("{test}");
             continue;
         }
         let start = Instant::now();
-        let outcome = isolated(&suite, &test, &opt)
+        let outcome = isolated(&suite, &case, &opt)
             .unwrap_or_else(|err| Outcome::new(Status::Error, format!("{err:#}")));
         let duration_ms = start.elapsed().as_millis();
         println!(
@@ -226,7 +239,13 @@ fn main() -> ExitCode {
             std::process::exit(101);
         }));
         let outcome = Suite::new(Path::new(root))
-            .and_then(|suite| page::run(&suite, id, rest.first().map(Path::new)))
+            .and_then(|suite| {
+                if env::var_os("ORINIUM_WPT_CRASHTEST").is_some() {
+                    page::crash_check(&suite, id)
+                } else {
+                    page::run(&suite, id, rest.first().map(Path::new))
+                }
+            })
             .unwrap_or_else(|err| Outcome::new(Status::Error, format!("{err:#}")));
         println!("\n{MARKER}{}", serde_json::to_string(&outcome).unwrap());
         return ExitCode::SUCCESS;

@@ -1,7 +1,15 @@
 use super::*;
 
 fn bundled() -> Suite {
-    Suite::new(&Options::parse(&[]).unwrap().root).unwrap()
+    Suite::new(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wpt")).unwrap()
+}
+
+#[test]
+fn default_loads_all_official_tests() {
+    let opt = Options::parse(&[]).unwrap();
+    assert!(opt.root.ends_with(".local/wpt"));
+    assert_eq!(opt.selector, "all");
+    assert_eq!(opt.limit, usize::MAX);
 }
 
 #[test]

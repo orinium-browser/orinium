@@ -4,10 +4,20 @@ Orinium の WebView をページごとに別プロセスで起動し、ローカ
 
 ## 実行方法
 
-リポジトリのルートから実行します。
+既定では `.local/wpt` の公式チェックアウトを使います。初回はリポジトリのルートで次のコマンドを実行してください。取得済みの場合はクローンを省略し、WPT の更新時にマニフェストを再生成してください。
 
 ```sh
-cargo run --example wpt -- all --json target/wpt.json --artifacts target/wpt-images
+git clone --depth 1 https://github.com/web-platform-tests/wpt.git .local/wpt
+cd .local/wpt
+python wpt manifest
+cd ../..
+```
+
+引数なしで実行すると、`MANIFEST.json` のうち補助ファイルを除く全テスト URL が対象です。バリアントも個別に列挙し、未対応の形式や実行環境は `SKIP` に記録します。全件実行には時間がかかります。マニフェストがない場合は警告を表示し、HTML と Window 向けスクリプトの探索に切り替えます。
+
+```sh
+cargo run --release --example wpt -- --list
+cargo run --release --example wpt -- all --json target/wpt.json
 cargo run --example wpt -- css
 cargo run --example wpt -- html
 cargo run --example wpt -- dom
@@ -15,7 +25,7 @@ cargo run --example wpt -- css/css-sizing --filter grid --list
 cargo run --example wpt -- dom/nodes/Element-remove.html
 ```
 
-引数を省略すると、同梱した CSS・DOM・HTML のサンプルがすべて実行されます。失敗するテストも含んでいます。このサンプルの合格率から Web 全体への準拠率は算出できません。
+同梱の小規模なサンプルは `cargo run --example wpt -- --root tests/wpt` で実行できます。
 
 手元の [WPT チェックアウト](https://github.com/web-platform-tests/wpt) を使う場合は、`resources/testharness.js` があるルートを指定します。ファイルとディレクトリはそのルートからの相対パスです。
 
@@ -50,6 +60,7 @@ cargo run --example wpt -- css --root ../wpt --timeout-ms 65000 --json target/cs
 ## 対応範囲
 
 - [testharness.js](https://web-platform-tests.org/writing-tests/testharness.html) の完了コールバックで結果を取得します。対象は UTF-8 の HTML、`.window.js`、`.any.js` の Window 版です。`// META: script=` の補助スクリプトも読み込みます。画面出力用の `testharnessreport.js` はランナー側で置き換えます。
+- HTML のクラッシュテストは読み込みからオフスクリーン描画まで処理します。
 - [リファレンステスト](https://web-platform-tests.org/writing-tests/reftests.html) は HTML の参照先が 1 件の `rel=match` または `rel=mismatch` に対応します。800×600、倍率 1 で Orinium の wgpu レンダラーを使い、全ピクセルを比較します。利用可能な wgpu アダプターが必要です。比較失敗時は `--artifacts` で指定したディレクトリのテストパス配下に `actual.png` と `reference.png` を保存します。
 - 読み込み先は `http://web-platform.test:8000/` に対応するローカルファイルとデータ URL です。公式の wptserve、HTTP ヘッダーや動的レスポンス、複数オリジン、HTTPS、Worker、testdriver、バリアント、XHTML、あいまいな画像比較には未対応です。未対応の条件をすべて検出できるわけではないため、失敗の調査時はテストの前提条件も確認してください。
 

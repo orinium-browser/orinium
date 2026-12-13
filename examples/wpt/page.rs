@@ -215,6 +215,32 @@ fn reftest(
     ))
 }
 
+pub(super) fn crash_check(suite: &Suite, id: &str) -> Result<Outcome> {
+    if id.contains(".sub.") || id.contains(".https.") {
+        return Ok(Outcome::new(Status::Skip, "requires wptserve or HTTPS"));
+    }
+    let url = suite.url(id)?;
+    let mut page = load(&url, String::from_utf8(suite.read(&url)?)?);
+    loop {
+        settle(suite, &mut page)?;
+        let dom = &page.document_info().context("missing document")?.dom;
+        if dom.query_selector("script[type=module]").is_some() {
+            return Ok(Outcome::new(Status::Skip, "requires modules"));
+        }
+        if dom.query_selector(".reftest-wait, .test-wait").is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let mut renderer =
+        pollster::block_on(GpuRenderer::offscreen(VIEWPORT.0 as u32, VIEWPORT.1 as u32))?;
+    paint(suite, page, &mut renderer)?;
+    Ok(Outcome::new(
+        Status::Pass,
+        "completed load and offscreen paint",
+    ))
+}
+
 pub fn run(suite: &Suite, id: &str, artifacts: Option<&Path>) -> Result<Outcome> {
     if id.contains(".sub.") || id.contains(".https.") || id.ends_with("-manual.html") {
         return Ok(Outcome::new(
