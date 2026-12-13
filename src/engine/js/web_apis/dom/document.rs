@@ -889,6 +889,7 @@ fn document_query_selector(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
         return Ok(JSValue::null());
     };
     let tree = document_tree(vm, args.first().unwrap_or(&JSValue::undefined()));
+    super::stylesheet::validate_selector(vm, selector)?;
     let Some(node) = tree.query_selector(selector) else {
         return Ok(JSValue::null());
     };
@@ -900,6 +901,7 @@ fn document_query_selector_all(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVa
         return Ok(vm.array_from_values(Vec::new()));
     };
     let tree = document_tree(vm, args.first().unwrap_or(&JSValue::undefined()));
+    super::stylesheet::validate_selector(vm, selector)?;
     Ok(expose_node_list(vm, tree.query_selector_all(selector)))
 }
 

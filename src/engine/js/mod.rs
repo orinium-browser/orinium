@@ -5263,6 +5263,32 @@ mod tests {
     }
 
     #[test]
+    fn style_sheet_retains_live_rules_after_detachment() {
+        let (mut runtime, dom) =
+            runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);
+        runtime.run_script(
+            r#"
+            const style = document.createElement("style");
+            document.head.appendChild(style);
+            const sheet = style.sheet;
+            const rules = sheet.cssRules;
+            style.remove();
+            sheet.insertRule(":where( div , .a ) { color: red }");
+            let actual = rules[0].selectorText;
+            sheet.deleteRule(0);
+            let value = actual + "-" + rules.length + "-" + CSS.supports("selector(:where(::before))");
+            document.getElementById("result").setAttribute("data-value", String(value));
+            "#,
+            None,
+        );
+        let node = dom.get_element_by_id("result").unwrap();
+        assert_eq!(
+            node.borrow().value.get_attr("data-value"),
+            Some(":where(div, .a)-0-false")
+        );
+    }
+
+    #[test]
     fn custom_elements_define_and_connect() {
         let (mut runtime, dom) =
             runtime_from_html(r#"<html><body><div id="result"></div></body></html>"#);

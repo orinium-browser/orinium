@@ -7,3 +7,4 @@ pub(crate) mod events;
 pub(crate) mod node_iterator;
 pub(crate) mod parent_node;
 pub(crate) mod shadow_dom;
+pub(crate) mod stylesheet;

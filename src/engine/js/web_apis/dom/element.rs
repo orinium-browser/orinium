@@ -382,6 +382,12 @@ pub(crate) fn make_element(
                 read_only_accessor_property(get_image_complete),
             );
         }
+        "style" => {
+            obj.define_property(
+                "sheet".into(),
+                read_only_accessor_property(super::stylesheet::get_sheet),
+            );
+        }
         "meta" => {
             obj.define_property(
                 "name".into(),
@@ -1995,6 +2001,7 @@ fn element_query_selector(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     let Some(selector) = args.get(1).and_then(JSValue::as_string) else {
         return Ok(JSValue::null());
     };
+    super::stylesheet::validate_selector(vm, selector)?;
     let Some(node) = DomTree::query_selector_within(&scope, selector) else {
         return Ok(JSValue::null());
     };
@@ -2008,6 +2015,7 @@ fn element_query_selector_all(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVal
     let Some(selector) = args.get(1).and_then(JSValue::as_string) else {
         return Ok(vm.array_from_values(Vec::new()));
     };
+    super::stylesheet::validate_selector(vm, selector)?;
     let nodes = DomTree::query_selector_all_within(&scope, selector);
     Ok(expose_node_list(vm, nodes))
 }
