@@ -252,6 +252,7 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
     {
         for (name, _tag) in [
             ("SVGElement", "svg"),
+            ("SVGAElement", "a"),
             ("SVGSVGElement", "svg"),
             ("SVGGraphicsElement", "svg"),
             ("SVGPathElement", "path"),
@@ -420,6 +421,15 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
     // `ProcessingInstruction` and `CharacterData`, plus `Document`.
     // WebComponents polyfills read `window.Text.prototype` (via `Object.create`)
     // while feature-detecting, so each constructor carries a prototype object.
+    // CharacterData sits between Text/Comment and Node in the WebIDL
+    // inheritance chain, so `text instanceof CharacterData` also holds.
+    let character_data_prototype = {
+        let mut inner = JSObject::new();
+        inner.set_prototype(Some(Rc::clone(&node_prototype)));
+        Rc::new(RefCell::new(inner))
+    };
+    let mut text_prototype_for_host = None;
+    let mut comment_prototype_for_host = None;
     for name in [
         "Text",
         "Comment",
@@ -429,9 +439,27 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         "Document",
         "DocumentType",
     ] {
-        let mut prototype = JSObject::new();
-        prototype.set_prototype(Some(Rc::clone(&node_prototype)));
-        let prototype = Rc::new(RefCell::new(prototype));
+        let prototype = if name == "CharacterData" {
+            Rc::clone(&character_data_prototype)
+        } else {
+            let mut prototype = JSObject::new();
+            let parent = if matches!(
+                name,
+                "Text" | "Comment" | "CDATASection" | "ProcessingInstruction"
+            ) {
+                Rc::clone(&character_data_prototype)
+            } else {
+                Rc::clone(&node_prototype)
+            };
+            prototype.set_prototype(Some(parent));
+            Rc::new(RefCell::new(prototype))
+        };
+        if name == "Text" {
+            text_prototype_for_host = Some(Rc::clone(&prototype));
+        }
+        if name == "Comment" {
+            comment_prototype_for_host = Some(Rc::clone(&prototype));
+        }
         let mut constructor = JSObject::new();
         constructor.define_property(
             "prototype".to_string(),
@@ -442,6 +470,10 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
             JSValue::from_object(Rc::new(RefCell::new(constructor))),
         );
     }
+    let _ = with_host_mut(engine.vm(), |host| {
+        host.text_prototype = text_prototype_for_host;
+        host.comment_prototype = comment_prototype_for_host;
+    });
 
     // DocumentFragment: instances get a dedicated prototype (chained onto
     // Node.prototype) so `fragment instanceof DocumentFragment` works and
@@ -459,7 +491,7 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         constructor.set("__call__".to_string(), JSValue::from_native_function(noop));
         constructor.set(
             "__construct__".to_string(),
-            JSValue::from_native_function(noop),
+            JSValue::from_native_function(document_fragment_constructor),
         );
         constructor.define_property(
             "prototype".to_string(),
@@ -484,6 +516,14 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
             .borrow_mut()
             .set_prototype(Some(Rc::clone(&fragment_prototype)));
     }
+}
+
+/// `new DocumentFragment()` returns a real detached fragment node. A bare
+/// noop constructor made a plain object without a DOM id, so `appendChild`
+/// and `cloneNode` silently did nothing.
+fn document_fragment_constructor(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let node = TreeNode::new(HtmlNodeType::DocumentFragment);
+    Ok(expose_detached_node(vm, node).unwrap_or(JSValue::null()))
 }
 
 /// Defines the `Document` interface on `document`.
@@ -548,6 +588,10 @@ fn define_document_interface(document: &mut JSObject) {
     document.define_property(
         "URL".to_string(),
         read_only_accessor_property(get_document_url),
+    );
+    document.define_property(
+        "baseURI".to_string(),
+        read_only_accessor_property(get_document_base_uri),
     );
     document.define_property(
         "location".to_string(),
@@ -2168,6 +2212,14 @@ fn expose_node_inner(vm: &VM, node: NodeRef<HtmlNodeType>, kind: NodeKind) -> Op
         if !is_element {
             let proto = match &kind {
                 NodeKind::Fragment => host.fragment_prototype.clone(),
+                NodeKind::Text => host
+                    .text_prototype
+                    .clone()
+                    .or_else(|| host.node_prototype.clone()),
+                NodeKind::Comment => host
+                    .comment_prototype
+                    .clone()
+                    .or_else(|| host.node_prototype.clone()),
                 _ => host.node_prototype.clone(),
             };
             if let Some(proto) = proto {
