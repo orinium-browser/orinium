@@ -58,7 +58,7 @@ symphonia = { version = "0.6.0", features = ["aac", "flac", "mp3", "vorbis", "wa
 tokio = { version = "1.52", features = ["fs", "io-std", "net", "rt", "time"] }
 tokio-rustls = "0.26.4"
 ttf-parser = "0.25.1"
-ui_layout = { git = "https://github.com/098orin/ui_layout-rs.git", rev = "1d87b5a08c37bc14b1740670fbf5eb2651327e7f" }
+ui_layout = { git = "https://github.com/098orin/ui_layout-rs.git", rev = "3868738d4a84cd06bcfc8f53f3b6b5553dd1a90e" }
 url = "2.5"
 wgpu = "31.0.1"
 winit = "0.30.13"
