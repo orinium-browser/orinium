@@ -27,6 +27,7 @@ dhat = { version = "0.3.3", optional = true }
 orinium_text = { git = "https://github.com/orinium-browser/orinium_text", rev = "e647a94996f72caacaaa06322ddb75cde06077f5" }
 
 anyhow = "1.0"
+arboard = "3.7"
 base64 = "0.23"
 brotli-decompressor = "6.0"
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -61,7 +62,6 @@ ui_layout = { git = "https://github.com/098orin/ui_layout-rs.git", rev = "1d87b5
 url = "2.5"
 wgpu = "31.0.1"
 winit = "0.30.13"
-arboard = "2.1"
 
 [dev-dependencies]
 colored = "3.1.1"  # コマンドラインハイライト用
