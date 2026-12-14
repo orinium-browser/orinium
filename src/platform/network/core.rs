@@ -167,20 +167,21 @@ impl SharedNetState {
         }
 
         let provider = CryptoProvider::get_default()
-            .expect("rustls default crypto provider must be installed");
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
         let mut config = if verify_certs {
-            ClientConfig::builder_with_provider(Arc::clone(provider))
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
                 .with_safe_default_protocol_versions()
                 .expect("rustls default protocol versions must be usable")
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         } else {
-            ClientConfig::builder_with_provider(Arc::clone(provider))
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
                 .with_safe_default_protocol_versions()
                 .expect("rustls default protocol versions must be usable")
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(SkipServerVerification(Arc::clone(
-                    provider,
+                    &provider,
                 ))))
                 .with_no_client_auth()
         };
