@@ -3020,6 +3020,7 @@ fn collect_js_layout_metrics(
         js_dom_ids,
         (0.0, 0.0),
         (0.0, 0.0),
+        (0.0, 0.0),
         true,
         root_viewport,
         containing,
@@ -3037,6 +3038,7 @@ fn collect_js_layout_metrics_inner(
     js_dom_ids: &HashMap<usize, u64>,
     parent_content_origin: (f32, f32),
     inherited_scroll: (f32, f32),
+    offset_parent_padding_origin: (f32, f32),
     is_root: bool,
     sticky_viewport: StickyViewport,
     containing: (f32, f32),
@@ -3099,11 +3101,20 @@ fn collect_js_layout_metrics_inner(
         {
             let node_key = Rc::as_ptr(&node) as usize;
             if let Some(dom_id) = js_dom_ids.get(&node_key).copied() {
+                // `offsetLeft/Top` are relative to the offsetParent padding edge.
+                // The offsetParent is the nearest positioned ancestor, or the
+                // root (initial containing block) when none exists. `fixed`
+                // elements use the viewport as their reference.
+                let (offset_origin_x, offset_origin_y) = if is_fixed {
+                    (0.0, 0.0)
+                } else {
+                    offset_parent_padding_origin
+                };
                 metrics.insert(
                     dom_id,
                     JsLayoutMetrics {
-                        offset_left: first.border_box.x as f64,
-                        offset_top: first.border_box.y as f64,
+                        offset_left: (page_left - offset_origin_x) as f64,
+                        offset_top: (page_top - offset_origin_y) as f64,
                         offset_width: (page_right - page_left) as f64,
                         offset_height: (page_bottom - page_top) as f64,
                         client_width: first.padding_box.width as f64,
@@ -3160,6 +3171,20 @@ fn collect_js_layout_metrics_inner(
             parent_content_origin.0 + first.content_box.x + sticky_push.0,
             parent_content_origin.1 + first.content_box.y + sticky_push.1,
         );
+        // Positioned elements (and the root) form the offsetParent for static
+        // descendants; their padding edge is the reference for offsetLeft/Top.
+        let is_positioned = !matches!(
+            layout.style().position.kind,
+            ui_layout::Position::Static
+        );
+        let child_offset_parent_padding_origin = if is_root || is_positioned {
+            (
+                parent_content_origin.0 + first.padding_box.x + sticky_push.0,
+                parent_content_origin.1 + first.padding_box.y + sticky_push.1,
+            )
+        } else {
+            offset_parent_padding_origin
+        };
         for (child_layout, child_info) in layout.children.iter().zip(&info.children) {
             if let Some(child_layout) = child_layout.node() {
                 collect_js_layout_metrics_inner(
@@ -3169,6 +3194,7 @@ fn collect_js_layout_metrics_inner(
                     js_dom_ids,
                     child_origin,
                     child_scroll,
+                    child_offset_parent_padding_origin,
                     false,
                     child_viewport,
                     child_containing,
@@ -4716,8 +4742,8 @@ mod tests {
         assert_eq!(
             measurements.get(&42),
             Some(&JsLayoutMetrics {
-                offset_left: 30.0,
-                offset_top: 40.0,
+                offset_left: 40.0,
+                offset_top: 60.0,
                 offset_width: 120.0,
                 offset_height: 80.0,
                 client_width: 116.0,
@@ -4785,7 +4811,7 @@ mod tests {
             measurements.get(&42),
             Some(&JsLayoutMetrics {
                 offset_left: 0.0,
-                offset_top: 5.0,
+                offset_top: 10.0,
                 offset_width: 60.0,
                 offset_height: 40.0,
                 client_width: 60.0,
