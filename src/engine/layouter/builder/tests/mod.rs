@@ -9,6 +9,7 @@ use crate::engine::layouter::css_resolver::CssResolver;
 use crate::engine::layouter::types::ClipPath;
 use crate::engine::renderer_model::generate_draw_commands;
 use std::sync::Arc;
+use ui_layout::{GridTrack, Length, LengthOrAuto};
 
 fn apply_layout_property(name: &str, value: CssValue) -> Style {
     let mut style = Style::default();
@@ -73,6 +74,58 @@ fn grid_template_style(declaration: &str) -> Option<Style> {
         panic!("expected a declaration");
     };
     apply_layout_declarations(&[("grid-template", value.clone())])
+}
+
+/// Apply a `grid` shorthand through the stylesheet parser, so tests see the
+/// same token stream a real stylesheet produces. Returns `None` when the
+/// declaration is invalid.
+fn grid_style(declaration: &str) -> Option<Style> {
+    let sheet = CssParser::new(&format!(".grid {{ grid: {declaration} }}"))
+        .parse()
+        .unwrap();
+    let node = sheet.children()[0].children()[0].node();
+    let CssNodeType::Declaration { value, .. } = node else {
+        panic!("expected a declaration");
+    };
+    apply_layout_declarations(&[("grid", value.clone())])
+}
+
+#[test]
+fn grid_shorthand_parses_rows_and_columns() {
+    let style = grid_style("40px / 40px").expect("grid shorthand should parse");
+
+    assert_eq!(style.grid_template_rows.len(), 1);
+    assert_eq!(style.grid_template_columns.len(), 1);
+    assert_eq!(style.grid_template_areas, Vec::<Vec<String>>::new());
+
+    match &style.grid_template_rows[0] {
+        GridTrack::Breadth(breadth) => assert_eq!(*breadth, LengthOrAuto::Length(Length::Px(40.0))),
+        _ => panic!("expected Breadth track for rows"),
+    }
+    match &style.grid_template_columns[0] {
+        GridTrack::Breadth(breadth) => assert_eq!(*breadth, LengthOrAuto::Length(Length::Px(40.0))),
+        _ => panic!("expected Breadth track for columns"),
+    }
+}
+
+#[test]
+fn grid_shorthand_rows_only_defaults_columns_to_none() {
+    let style = grid_style("40px").expect("grid shorthand with rows only should parse");
+
+    assert_eq!(style.grid_template_rows.len(), 1);
+    assert!(style.grid_template_columns.is_empty());
+    assert_eq!(style.grid_template_areas, Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn grid_shorthand_resets_areas() {
+    // First set areas via grid-template, then override with grid shorthand
+    let _ = grid_template_style("'a' 'b'");
+    let style = grid_style("40px / 40px").expect("grid shorthand should parse");
+
+    assert_eq!(style.grid_template_areas, Vec::<Vec<String>>::new());
+    assert_eq!(style.grid_template_rows.len(), 1);
+    assert_eq!(style.grid_template_columns.len(), 1);
 }
 
 /// Parse a single declaration through the stylesheet parser and return its

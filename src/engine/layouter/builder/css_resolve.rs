@@ -1300,6 +1300,47 @@ pub fn parse_grid_template(
     })
 }
 
+/// Parse the `grid` shorthand (CSS Grid Layout 1 §7.2):
+///
+/// ```text
+/// <'grid-template-rows'> / [ <'grid-template-columns'> ]?
+/// ```
+///
+/// A shorthand resets every longhand it covers, so `grid-template-areas` is
+/// always emptied by this form.
+pub fn parse_grid(value: &CssValue, text_flow_style: &TextFlowStyle) -> Option<GridTemplate> {
+    let values: Vec<&CssValue> = match value {
+        CssValue::List(values) => values.iter().collect(),
+        value => vec![value],
+    };
+
+    let slash = values
+        .iter()
+        .position(|value| matches!(value, CssValue::Keyword(keyword) if keyword == "/"));
+    let (rows_vals, columns_vals) = match slash {
+        Some(slash) => (&values[..slash], Some(&values[slash + 1..])),
+        None => (values.as_slice(), None),
+    };
+
+    let rows_vals = without_grid_line_names(rows_vals)?;
+    let columns_vals = match columns_vals {
+        Some(vals) => Some(without_grid_line_names(vals)?),
+        None => None,
+    };
+
+    let rows = parse_grid_track_list("grid-template-rows", &rows_vals, text_flow_style)?;
+    let columns = match columns_vals {
+        Some(vals) => parse_grid_track_list("grid-template-columns", &vals, text_flow_style)?,
+        None => Vec::new(),
+    };
+
+    Some(GridTemplate {
+        rows,
+        columns,
+        areas: Vec::new(),
+    })
+}
+
 /// Parse `[ <line-names>? <string> <track-size>? <line-names>? ]+` into the
 /// `grid-template-rows` tracks and the `grid-template-areas` rows. A string
 /// with no `<track-size>` after it sizes its row `auto`.
