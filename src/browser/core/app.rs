@@ -458,7 +458,12 @@ impl BrowserHost for BrowserApp {
         self.default_window_title.clone()
     }
 
-    fn open_window(&mut self, window_id: WindowId, geometry: WindowGeometry, clipboard_reader: Box<dyn Fn() -> Option<String>>) {
+    fn open_window(
+        &mut self,
+        window_id: WindowId,
+        geometry: WindowGeometry,
+        clipboard_reader: Box<dyn Fn() -> Option<String>>,
+    ) {
         // The first window shows the UI handed to `set_default_ui`; any later
         // window (Ctrl+N) starts empty.
         let root_ui = self

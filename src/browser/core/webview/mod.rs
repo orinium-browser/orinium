@@ -3173,10 +3173,7 @@ fn collect_js_layout_metrics_inner(
         );
         // Positioned elements (and the root) form the offsetParent for static
         // descendants; their padding edge is the reference for offsetLeft/Top.
-        let is_positioned = !matches!(
-            layout.style().position.kind,
-            ui_layout::Position::Static
-        );
+        let is_positioned = !matches!(layout.style().position.kind, ui_layout::Position::Static);
         let child_offset_parent_padding_origin = if is_root || is_positioned {
             (
                 parent_content_origin.0 + first.padding_box.x + sticky_push.0,

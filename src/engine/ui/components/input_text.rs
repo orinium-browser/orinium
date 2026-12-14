@@ -481,8 +481,7 @@ impl CustomNode for InputTextComponent {
     fn handle_text_input(&self, event: InputTextEvent) -> bool {
         *self.blink_start.lock().unwrap() = None;
         match event {
-            InputTextEvent::Insert(text)
-            | InputTextEvent::Commit(text) => {
+            InputTextEvent::Insert(text) | InputTextEvent::Commit(text) => {
                 let text: String = text
                     .chars()
                     .filter(|character| !character.is_control())
