@@ -166,22 +166,25 @@ impl SharedNetState {
             let _ = roots.add(cert);
         }
 
+        let provider = CryptoProvider::get_default()
+            .expect("rustls default crypto provider must be installed");
         let mut config = if verify_certs {
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(Arc::clone(provider))
+                .with_safe_default_protocol_versions()
+                .expect("rustls default protocol versions must be usable")
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         } else {
-            let provider = CryptoProvider::get_default()
-                .expect("rustls default crypto provider must be installed");
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(Arc::clone(provider))
+                .with_safe_default_protocol_versions()
+                .expect("rustls default protocol versions must be usable")
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(SkipServerVerification(Arc::clone(
                     provider,
                 ))))
                 .with_no_client_auth()
         };
-        // crates.io answers HTTP/2 requests with an empty 404, so negotiate
-        // HTTP/1.1 only. This also keeps one request path for every host.
+
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         config
     }
