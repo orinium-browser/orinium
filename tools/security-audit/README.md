@@ -30,10 +30,13 @@ cargo security-audit --dynamic-only
 | 別オリジンへのリダイレクト | 最終応答に許可があれば転送後の本文を読める。なければ拒否される |
 | XMLHttpRequest | 許可があれば本文を読める。拒否時はエラーになり、ステータスは 0 で本文は空になる |
 | URL スキーム | `data:` の本文は読める。テスト用の `file:` とブラウザ内の `resource:` への要求は権限で拒否される |
+| セッションとフォーム | 日本語を含むフォームを POST し、303 応答で更新された Cookie を転送先の GET にだけ引き継ぐ。`credentials: "omit"` では送信せず、後続の同一オリジンの JSON 取得では送信する |
 
 HTTP の検査ではサーバー側で要求を観測し、通信処理が最終 URL で 200 応答を受け取ったことも確認します。拒否時は Orinium が返した理由を照合します。通信エラー、JavaScript の未実行、結果待ちのタイムアウトはいずれも失敗です。CORS の期待値は Fetch Standard の [CORS check](https://fetch.spec.whatwg.org/#cors-check) と [CORS filtered response](https://fetch.spec.whatwg.org/#concept-filtered-response-cors) を参照しています。
 
-動的テストでは `BrowserApp`、タブ、リソースローダー、IPC チャネル、HTTP 処理、JavaScript 実行系を使います。ネットワーク処理は同一プロセスのスレッド上で実行し、接続プールは要求ごとに分けます。OS のプロセス分離、接続の再利用、TLS ハンドシェイク、未検査の入力や設定の安全性はこの結果から判断できません。
+動的テストでは `BrowserApp`、タブ、リソースローダー、IPC チャネル、HTTP 処理、JavaScript 実行系を使います。各ケースのネットワーク処理は同一プロセスのスレッド上で実行し、ページと後続の要求で接続プールを共有します。OS のプロセス分離、TLS ハンドシェイク、未検査の入力や設定の安全性はこの結果から判断できません。
+
+セッションの検査では、送信ボタンを押してから転送先で JSON の先頭項目が DOM に反映されるまでを追跡します。サーバー側で POST 本文、送信先、Cookie の有無を照合します。実サービスへの投稿は行いません。
 
 ## 実行オプション
 

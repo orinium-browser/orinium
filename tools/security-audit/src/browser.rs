@@ -7,6 +7,9 @@ use std::{path::Path, process::Command};
 // exits successfully, so a removed or renamed guard must be reported separately.
 pub const CHECKS: &[&str] = &[
     "platform::network::config::tests::tls_verification_is_enabled_by_default",
+    "platform::network::core::tests::session_requests_bypass_cache_and_disabling_cookies_clears_the_session",
+    "platform::network::cookie_store::tests::sessions_do_not_cross_origins_or_accept_invalid_secure_cookies",
+    "platform::network::cookie_store::tests::sessions_respect_paths_and_replacement_and_expiry",
     "platform::network::core::tests::redirect_never_escalates_scheme_to_file",
     "platform::network::core::tests::redirect_never_escalates_scheme_to_resource",
     "platform::network::core::tests::redirect_strips_credentials_only_when_origin_changes",
@@ -30,6 +33,7 @@ pub const CHECKS: &[&str] = &[
     "browser::core::resource_loader::tests::data_origin_cannot_reach_file_scheme",
     "browser::core::resource_loader::tests::data_origin_cannot_reach_resource_scheme",
     "browser::core::app::tests::opaque_pages_never_leak_referer_or_internal_scheme",
+    "browser::core::app::tests::page_headers_cannot_override_cookie_policy",
     "browser::core::app::tests::opaque_fetch_sends_null_origin_but_no_referer",
     "browser::core::app::tests::pending_fetch_snapshots_privilege_at_request_time",
     "browser::core::tab::tests::ordinary_resource_page_gets_no_chrome_permissions",
@@ -43,6 +47,7 @@ pub const CHECKS: &[&str] = &[
 // Each scenario loads a real page in BrowserApp. List them explicitly so that
 // a skipped, disabled or removed case cannot silently disappear from the audit.
 pub const DYNAMIC_CHECKS: &[&str] = &[
+    "browser::core::app::security_scenarios::form_post_redirect_and_feed_share_only_first_party_session",
     "browser::core::app::security_scenarios::same_origin_body_is_readable",
     "browser::core::app::security_scenarios::cors_matching_origin_allows_read",
     "browser::core::app::security_scenarios::cors_missing_origin_rejects_read",
