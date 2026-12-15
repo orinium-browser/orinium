@@ -1111,6 +1111,46 @@ impl DeclarationResolver {
         }
     }
 
+    // A substituted variable contributes its component values at the use
+    // site. In particular it does not form a single, nested grid track.
+    fn resolve_sequence(
+        values: &[CssValue],
+        custom_props: &Properties,
+        visited: &mut HashSet<CssIdent>,
+    ) -> Option<Vec<CssValue>> {
+        let mut resolved = Vec::with_capacity(values.len());
+        for value in values {
+            let item = Self::resolve_var(value, custom_props, visited)?;
+            match item {
+                CssValue::List(items) if matches!(value, CssValue::Function(name, _) if name == "var" || name == "env") => {
+                    resolved.extend(items)
+                }
+                other => resolved.push(other),
+            }
+        }
+        Some(resolved)
+    }
+
+    // Both var() and env() use everything after the first comma as fallback.
+    fn resolve_fallback(
+        groups: &[Vec<CssValue>],
+        custom_props: &Properties,
+        visited: &mut HashSet<CssIdent>,
+    ) -> Option<CssValue> {
+        let mut tokens = Vec::new();
+        for (i, group) in groups.iter().enumerate() {
+            if i != 0 {
+                tokens.push(CssValue::Separator);
+            }
+            tokens.extend(Self::resolve_sequence(group, custom_props, visited)?);
+        }
+        match tokens.len() {
+            0 => None,
+            1 => tokens.pop(),
+            _ => Some(CssValue::List(tokens)),
+        }
+    }
+
     pub fn resolve_var(
         value: &CssValue,
         custom_props: &Properties,
@@ -1130,10 +1170,8 @@ impl DeclarationResolver {
 
                 let result = if let Some(v) = custom_props.get(var_name.as_str()) {
                     Self::resolve_var(&v.value, custom_props, visited)
-                } else if let Some(fallback) = args.get(1).and_then(|argument| argument.first()) {
-                    Self::resolve_var(fallback, custom_props, visited)
                 } else {
-                    None
+                    Self::resolve_fallback(&args[1..], custom_props, visited)
                 };
 
                 visited.remove(var_name);
@@ -1152,42 +1190,31 @@ impl DeclarationResolver {
                     _ => return None,
                 }
 
-                // The fallback is everything after the first comma —
-                // a `<declaration-value>` that may span groups and hold
-                // commas itself (`env(x, red, blue)`).
-                let fallback: Vec<CssValue> = args[1..]
-                    .iter()
-                    .flatten()
-                    .map(|v| Self::resolve_var(v, custom_props, &mut visited.clone()))
-                    .collect::<Option<_>>()?;
-                match fallback.len() {
-                    0 => None,
-                    1 => Some(fallback.into_iter().next().unwrap()),
-                    _ => Some(CssValue::List(fallback)),
-                }
+                Self::resolve_fallback(&args[1..], custom_props, visited)
             }
 
             // `rgb(var(--r), var(--g), var(--b))` — resolve args independently
             CssValue::Function(name, args) => {
-                let resolved_args = args
-                    .iter()
-                    .map(|argument| {
-                        argument
-                            .iter()
-                            .map(|v| Self::resolve_var(v, custom_props, &mut visited.clone()))
-                            .collect::<Option<Vec<_>>>()
-                    })
-                    .collect::<Option<Vec<_>>>()?;
+                let mut resolved_args = Vec::with_capacity(args.len());
+                for group in args {
+                    let mut argument = Vec::with_capacity(group.len());
+                    // A comma introduced by var() starts a new argument,
+                    // e.g. minmax(var(--bounds)) with --bounds: 0, 1fr.
+                    for token in Self::resolve_sequence(group, custom_props, visited)? {
+                        if token == CssValue::Separator {
+                            resolved_args.push(std::mem::take(&mut argument));
+                        } else {
+                            argument.push(token);
+                        }
+                    }
+                    resolved_args.push(argument);
+                }
                 Some(CssValue::Function(name.clone(), resolved_args))
             }
 
             // `1px solid var(--color)` — resolve each item independently
             CssValue::List(list) => {
-                let resolved = list
-                    .iter()
-                    .map(|v| Self::resolve_var(v, custom_props, &mut visited.clone()))
-                    .collect::<Option<Vec<_>>>()?;
-                Some(CssValue::List(resolved))
+                Self::resolve_sequence(list, custom_props, visited).map(CssValue::List)
             }
 
             // `10px` / `"hello"` / `#fff` — already concrete, pass through
@@ -1255,6 +1282,42 @@ mod tests {
 
         let (_, color_value, _) = decls.iter().find(|(n, _, _)| n == "color").unwrap();
         assert_eq!(color_value, &CssValue::Keyword("blue".into()));
+    }
+
+    #[test]
+    fn custom_properties_splice_all_tracks_into_the_enclosing_list() {
+        let actual = resolve_inline_style(
+            "--left:min-content min-content; --core:var(--left) minmax(30%,1fr) minmax(0,max-content); --last:min-content; grid-template-columns:var(--core) var(--last)",
+        );
+        let expected = resolve_inline_style(
+            "grid-template-columns:min-content min-content minmax(30%,1fr) minmax(0,max-content) min-content",
+        );
+        assert_eq!(actual.last().unwrap(), expected.first().unwrap());
+    }
+
+    #[test]
+    fn substituted_function_arguments_and_fallbacks_keep_all_components() {
+        for (declarations, expected) in [
+            (
+                "--sizes:10px 12px;grid-template-columns:repeat(2,var(--sizes))",
+                "grid-template-columns:repeat(2,10px 12px)",
+            ),
+            (
+                "--bounds:0,1fr;grid-template-columns:minmax(var(--bounds))",
+                "grid-template-columns:minmax(0,1fr)",
+            ),
+            ("padding:var(--missing,4px 8px)", "padding:4px 8px"),
+            (
+                "font-family:var(--missing,Arial,sans-serif)",
+                "font-family:Arial,sans-serif",
+            ),
+        ] {
+            assert_eq!(
+                resolve_inline_style(declarations).last().unwrap(),
+                resolve_inline_style(expected).first().unwrap(),
+                "{declarations}"
+            );
+        }
     }
 
     #[test]
