@@ -91,6 +91,16 @@ cargo security-audit --json > target/security-audit.json
 
 終了コードは合格が `0`、既知の脆弱性の検出またはテスト失敗が `1`、監査未完了または引数エラーが `2` です。[監査範囲と結果の読み方](./tools/security-audit/README.md)を参照してください。
 
+### GitHub と X の動作確認
+
+公開ページの HTTPS 取得と HTML 解析は、次のコマンドで個別に確認できます。外部アクセスを伴うため、通常のテスト実行ではスキップします。
+
+```sh
+cargo test --locked --test site_document_test -- --ignored --nocapture
+```
+
+この検査ではログインやページ内スクリプトの実行は行いません。フォーム送信とタイムライン形式の JSON 取得は `cargo security-audit --dynamic-only` でローカルの模擬サイトを使って確認できます。[現在の対応範囲と実用化の判定基準](./docs/ja/site-compatibility.md)を参照してください。
+
 ### Web Platform Tests
 
 既定では `.local/wpt` の公式 WPT を全件読み込みます。初回の取得手順と対応範囲は [WPT ランナー](./tests/wpt/README.md) を参照してください。

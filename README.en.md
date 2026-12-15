@@ -83,6 +83,10 @@ Run `cargo security-audit` from the repository root to check the browser lockfil
 
 Use `cargo security-audit --dynamic-only` to check what page scripts can read through Fetch and XMLHttpRequest over loopback HTTP. `--browser-only` includes these scenarios and the regression tests. Use `--dependencies-only` to check the lockfile, `--offline` for cached data, and `--json` for machine-readable output. The CLI exits with `0` on success, `1` on vulnerabilities or test failures, and `2` on incomplete checks or invalid arguments.
 
+### GitHub and X document checks
+
+Run `cargo test --locked --test site_document_test -- --ignored --nocapture` to fetch and parse the public GitHub pull request list and X home page. These optional checks do not sign in or execute scripts. The dynamic audit uses a local fixture for form submission, session cookies, and loading a JSON feed.
+
 ### Web Platform Tests
 
 The WPT runner loads the full official manifest in `.local/wpt` by default. See the [runner notes](./tests/wpt/README.md) for setup and coverage.
