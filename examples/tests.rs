@@ -2323,7 +2323,12 @@ fn print_js_stmt(stmt: &pixi_byte::parser::Statement, indent: usize) {
     match stmt {
         Statement::Empty => println!("{pad}Empty"),
         Statement::Block(body) | Statement::DeclarationList(body) => {
-            println!("{pad}Block");
+            let kind = if matches!(stmt, Statement::Block(_)) {
+                "Block"
+            } else {
+                "DeclarationList"
+            };
+            println!("{pad}{kind}");
             print_js_body(body, indent + 1);
         }
         Statement::Labeled { label, body } => {
@@ -2522,9 +2527,7 @@ fn print_js_stmt(stmt: &pixi_byte::parser::Statement, indent: usize) {
         Statement::ExportAllDeclaration { source } => {
             println!("{pad}ExportAllDeclaration from {source:?}");
         }
-        Statement::Debugger => {
-            println!("{pad}Debugger");
-        }
+        Statement::Debugger => println!("{pad}Debugger"),
     }
 }
 
@@ -2690,6 +2693,11 @@ fn print_js_expr(expr: &pixi_byte::parser::Expression, indent: usize) {
                 );
             }
             for f in fields {
+                if let Some(block) = &f.static_block {
+                    println!("{pad}  static block");
+                    print_js_body(block, indent + 2);
+                    continue;
+                }
                 println!("{pad}  field {:?} static={}", f.name, f.is_static);
             }
         }

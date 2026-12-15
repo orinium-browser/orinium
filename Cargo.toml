@@ -31,6 +31,7 @@ arboard = "3.7"
 base64 = "0.23"
 brotli-decompressor = "6.0"
 bytemuck = { version = "1.25", features = ["derive"] }
+cookie_store = { version = "0.22.1", default-features = false }
 cpal = "0.18.1"
 dark-light = "3.0"
 entities = "1.0.1"
@@ -45,7 +46,7 @@ image = "0.25.10"
 ipc-channel = "0.23.0"
 log = "0.4.32"
 lru = "0.19"
-pixi_byte = { git = "https://github.com/orinium-browser/pixi_byte", rev = "0ef92d38d89aaa5e0a7d961bb2dabe222300e987" }
+pixi_byte = { git = "https://github.com/orinium-browser/pixi_byte", rev = "444d39a0762ae9a1cf3eb846c928acbb2575bc5b" }
 pollster = "1.0"
 rustls = { version = "0.23.40", default-features = false, features = ["tls12"] }
 rustls-native-certs = "0.8.4"
@@ -58,7 +59,8 @@ symphonia = { version = "0.6.0", features = ["aac", "flac", "mp3", "vorbis", "wa
 tokio = { version = "1.52", features = ["fs", "io-std", "net", "rt", "time"] }
 tokio-rustls = "0.26.4"
 ttf-parser = "0.25.1"
-ui_layout = { git = "https://github.com/098orin/ui_layout-rs.git", rev = "1d87b5a08c37bc14b1740670fbf5eb2651327e7f" }
+ui_layout = { git = "https://github.com/tas0dev/ui_layout-rs", rev = "6b25557a778def982a97169ed6f20d12ad84a9ae" }
+unicode-segmentation = "1.13"
 url = "2.5"
 wgpu = "31.0.1"
 winit = "0.30.13"
@@ -72,7 +74,6 @@ strsim = "0.11.1"
 
 [workspace]
 resolver = "3"
-exclude = ["vendor/pixi_byte"]
 
 [profile.dev.package.pixi_byte]
 opt-level = 3
