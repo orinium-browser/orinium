@@ -168,6 +168,34 @@ pub struct ClassicScriptDescriptor {
     pub is_module: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptKind {
+    Classic,
+    Module,
+    ImportMap,
+}
+
+impl ScriptKind {
+    pub(crate) fn from_element(element: &HtmlNodeType) -> Option<Self> {
+        let kind = element.get_attr("type").unwrap_or("").trim();
+        if kind.eq_ignore_ascii_case("module") {
+            Some(Self::Module)
+        } else if kind.eq_ignore_ascii_case("importmap") && !element.has_attr("src") {
+            Some(Self::ImportMap)
+        } else if !element.has_attr("nomodule") && is_classic_javascript_type(kind) {
+            Some(Self::Classic)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) struct ScriptDescriptor {
+    pub element: NodeRef<HtmlNodeType>,
+    pub kind: ScriptKind,
+    pub script: ClassicScriptDescriptor,
+}
+
 impl DomTree {
     /// Returns all elements with the given tag name
     pub fn get_elements_by_tag_name(&self, tag_name: &str) -> Vec<NodeRef<HtmlNodeType>> {
@@ -363,68 +391,46 @@ impl DomTree {
         None
     }
 
-    /// Collects classic scripts and their scheduling attributes in document order.
-    ///
-    /// Scripts nested inside a `<template>` element are skipped: template
-    /// contents are inert until the template is cloned.
     pub fn collect_classic_script_descriptors(&self) -> Vec<ClassicScriptDescriptor> {
+        self.collect_script_descriptors()
+            .into_iter()
+            .filter_map(|item| (item.kind == ScriptKind::Classic).then_some(item.script))
+            .collect()
+    }
+
+    /// Keep parser order and the element identity for currentScript and load events.
+    pub(crate) fn collect_script_descriptors(&self) -> Vec<ScriptDescriptor> {
         self.get_elements_by_tag_name("script")
             .into_iter()
             .filter(|node| !is_inside_template(node))
             .filter_map(|node| {
                 let n = node.borrow();
-                let script_type = n.value.get_attr("type").unwrap_or("").trim();
-                if !is_classic_javascript_type(script_type) {
-                    return None;
-                }
-
-                let is_module = script_type.eq_ignore_ascii_case("module");
-                match n.value.get_attr("src").map(str::trim) {
-                    // TODO: For real ES modules, use module graph loader; collect separately.
-                    Some(src) if !src.is_empty() => Some(ClassicScriptDescriptor {
-                        source: ClassicScriptSource::External(src.to_string()),
-                        is_module,
-                        execution: if is_module {
-                            if n.value.has_attr("async") {
-                                ClassicScriptExecution::Async
-                            } else {
-                                // HTML modules are deferred by default.
-                                ClassicScriptExecution::Defer
-                            }
-                        } else if n.value.has_attr("async") {
-                            ClassicScriptExecution::Async
-                        } else if n.value.has_attr("defer") {
-                            ClassicScriptExecution::Defer
-                        } else {
-                            ClassicScriptExecution::Default
-                        },
-                    }),
-                    Some(_) => None,
-                    None => {
-                        let source = DomTree::inner_text(&node);
-                        // Inline module scripts run through the module graph
-                        // (including ones with top-level `import`/`export`).
-                        // A pure `import(...)` expression also parses as a
-                        // module, matching browsers.
-                        if is_module {
-                            return Some(ClassicScriptDescriptor {
-                                source: ClassicScriptSource::Inline(source),
-                                is_module,
-                                execution: if n.value.has_attr("async") {
-                                    ClassicScriptExecution::Async
-                                } else {
-                                    ClassicScriptExecution::Defer
-                                },
-                            });
-                        }
-                        Some(ClassicScriptDescriptor {
-                            source: ClassicScriptSource::Inline(source),
-                            is_module,
-                            // `async` and `defer` have no effect on inline classic scripts.
-                            execution: ClassicScriptExecution::Default,
-                        })
-                    }
-                }
+                let kind = ScriptKind::from_element(&n.value)?;
+                let module = kind == ScriptKind::Module;
+                let source = match n.value.get_attr("src").map(str::trim) {
+                    Some("") => return None,
+                    Some(src) => ClassicScriptSource::External(src.to_string()),
+                    None => ClassicScriptSource::Inline(DomTree::inner_text(&node)),
+                };
+                let execution = if !module && matches!(source, ClassicScriptSource::Inline(_)) {
+                    ClassicScriptExecution::Default
+                } else if n.value.has_attr("async") {
+                    ClassicScriptExecution::Async
+                } else if module || n.value.has_attr("defer") {
+                    ClassicScriptExecution::Defer
+                } else {
+                    ClassicScriptExecution::Default
+                };
+                drop(n);
+                Some(ScriptDescriptor {
+                    script: ClassicScriptDescriptor {
+                        source,
+                        execution,
+                        is_module: module,
+                    },
+                    element: node,
+                    kind,
+                })
             })
             .collect()
     }
@@ -807,23 +813,16 @@ fn basic_element_info(node: &NodeRef<HtmlNodeType>) -> Option<ElementInfo> {
     })
 }
 
-// TODO: temporary handling of ES modules as classic scripts until real ES
-// module support exists (module graph, import/export, top-level await,
-// strict mode, CORS, etc.). Remove once proper module loading is implemented.
-fn is_classic_javascript_type(script_type: &str) -> bool {
-    if script_type.is_empty() {
-        return true;
-    }
-
-    matches!(
-        script_type.to_ascii_lowercase().as_str(),
-        "text/javascript"
-            | "application/javascript"
-            | "text/ecmascript"
-            | "application/ecmascript"
-            | "application/x-javascript"
-            | "module"
-    )
+pub(crate) fn is_classic_javascript_type(script_type: &str) -> bool {
+    script_type.is_empty()
+        || matches!(
+            script_type.to_ascii_lowercase().as_str(),
+            "text/javascript"
+                | "application/javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+        )
 }
 
 pub struct Parser<'a> {

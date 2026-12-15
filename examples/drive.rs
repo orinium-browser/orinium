@@ -582,18 +582,19 @@ impl Probe {
         }
     }
 
-    fn script_kinds(&self) -> (usize, usize) {
+    fn script_kinds(&self) -> (usize, usize, usize) {
         let mut inline = 0;
         let mut external = 0;
+        let mut modules = 0;
         for script in &self.wv.classic_scripts {
             match script {
-                ClassicScript::Inline(_) | ClassicScript::InlineModule { .. } => inline += 1,
-                ClassicScript::External { .. } | ClassicScript::ExternalModule { .. } => {
-                    external += 1
-                }
+                ClassicScript::Inline(_) => inline += 1,
+                ClassicScript::External { .. } => external += 1,
+                ClassicScript::Module { .. } => modules += 1,
+                ClassicScript::ImportMap(_) => {}
             }
         }
-        (inline, external)
+        (inline, external, modules)
     }
 
     /// Copies eval times out of the page report onto the matching script rows.
@@ -890,7 +891,8 @@ fn drive(target: Url) {
         probe.dom_commits
     );
     eprintln!("fetches: {:?}", probe.fetch_counts);
-    let (inline, external) = probe.script_kinds();
+    let (inline, external, modules) = probe.script_kinds();
+    eprintln!("module scripts: {modules}");
     eprintln!(
         "classic scripts: {external} external ({}/{} fetched), {inline} inline",
         probe
@@ -978,7 +980,9 @@ fn drive(target: Url) {
     let errors: Vec<&CapturedLog> = logs
         .iter()
         .skip(logs_before.min(logs.len()))
-        .filter(|log| log.message.contains("JS error"))
+        .filter(|log| {
+            log.message.contains("JS error") || log.message.contains("Module script failed")
+        })
         .collect();
     if errors.is_empty() {
         eprintln!("  (none captured)");

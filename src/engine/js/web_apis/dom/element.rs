@@ -1487,34 +1487,29 @@ fn queue_dynamic_script(vm: &mut VM, value: &JSValue) {
     let Some(node) = dom_node(vm, value) else {
         return;
     };
-    let source = {
+    let (source, kind) = {
         let node_ref = node.borrow();
         if node_ref.value.tag_name() != Some("script") {
             return;
         }
-        let script_type = node_ref.value.get_attr("type").unwrap_or("").trim();
-        if !script_type.is_empty()
-            && !matches!(
-                script_type.to_ascii_lowercase().as_str(),
-                "text/javascript"
-                    | "application/javascript"
-                    | "text/ecmascript"
-                    | "application/ecmascript"
-                    | "application/x-javascript"
-            )
-        {
+        let Some(kind) = crate::engine::html::parser::ScriptKind::from_element(&node_ref.value)
+        else {
             return;
-        }
-        match node_ref.value.get_attr("src").map(str::trim) {
+        };
+        let source = match node_ref.value.get_attr("src").map(str::trim) {
             Some(src) if !src.is_empty() => JsDynamicScriptSource::External(src.to_string()),
             Some(_) => return,
             None => JsDynamicScriptSource::Inline(DomTree::inner_text(&node)),
-        }
+        };
+        (source, kind)
     };
     let _ = with_host_mut(vm, |host| {
         if host.queued_dynamic_scripts.insert(node_id) {
-            host.dynamic_script_requests
-                .push(JsDynamicScriptRequest { node_id, source });
+            host.dynamic_script_requests.push(JsDynamicScriptRequest {
+                node_id,
+                source,
+                kind,
+            });
         }
     });
 }

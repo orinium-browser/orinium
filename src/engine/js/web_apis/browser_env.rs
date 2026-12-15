@@ -489,6 +489,10 @@ pub(crate) fn install_global_aliases(engine: &mut pixi_byte::JSEngine) {
     let global = Rc::clone(engine.global_mut());
     let mut global_object = global.borrow_mut();
     global_object.set(
+        "reportError".into(),
+        JSValue::from_native_function(report_error),
+    );
+    global_object.set(
         "addEventListener".to_string(),
         JSValue::from_native_function(add_document_event_listener),
     );
@@ -515,6 +519,80 @@ pub(crate) fn install_global_aliases(engine: &mut pixi_byte::JSEngine) {
         "Window".to_string(),
         JSValue::from_object(Rc::new(RefCell::new(window_constructor))),
     );
+}
+
+/// Report an exception without rethrowing it into the script that reported it.
+fn report_error(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let error = args
+        .get(1)
+        .cloned()
+        .ok_or_else(|| JSError::TypeError("reportError requires an argument".into()))?;
+    let message = crate::engine::js::common::exception_message(&error);
+    // An error handler can report another error. Only dispatch the outer event.
+    let nested = with_host_mut(vm, |host| {
+        std::mem::replace(&mut host.reporting_error, true)
+    })
+    .unwrap_or(false);
+    if !nested {
+        let canceled = dispatch_error(vm, &message, error);
+        with_host_mut(vm, |host| host.reporting_error = false);
+        if canceled {
+            return Ok(JSValue::undefined());
+        }
+    }
+    log::warn!(target: "Console", "JS error reported: {message}");
+    crate::engine::js::trace::record_console(vm, log::Level::Error, &message);
+    Ok(JSValue::undefined())
+}
+
+fn dispatch_error(vm: &mut VM, message: &str, error: JSValue) -> bool {
+    let filename = with_host(vm, |host| {
+        host.active_script_url
+            .clone()
+            .unwrap_or_else(|| host.document_url.to_string())
+    })
+    .unwrap_or_default();
+    let mut event = crate::engine::js::common::interface_object(vm, "ErrorEvent");
+    for (name, field) in [
+        ("type", JSValue::from_string("error".into())),
+        ("message", JSValue::from_string(message.to_owned())),
+        ("filename", JSValue::from_string(filename.clone())),
+        ("lineno", JSValue::from_number(0.0)),
+        ("colno", JSValue::from_number(0.0)),
+        ("error", error.clone()),
+        ("bubbles", JSValue::from_bool(false)),
+        ("cancelable", JSValue::from_bool(true)),
+    ] {
+        event.define_property(name.into(), Property::read_only(field));
+    }
+    event.define_property(
+        "defaultPrevented".into(),
+        Property::data(JSValue::from_bool(false)),
+    );
+    let event = Rc::new(RefCell::new(event));
+    let window = JSValue::from_object(Rc::clone(&vm.global_object));
+    if let Err(err) = window_dispatch_event(
+        vm,
+        vec![window.clone(), JSValue::from_object(Rc::clone(&event))],
+    ) {
+        log::warn!("JS error in error event listener: {err}");
+    }
+    let handler = vm.global_object.borrow().get("onerror");
+    let mut canceled = super::dom::events::event_flag(&event, "defaultPrevented");
+    if is_callable(&handler) {
+        let args = vec![
+            JSValue::from_string(message.to_owned()),
+            JSValue::from_string(filename),
+            JSValue::from_number(0.0),
+            JSValue::from_number(0.0),
+            error,
+        ];
+        match vm.call(handler, window, args) {
+            Ok(value) => canceled |= value.as_boolean() == Some(true),
+            Err(err) => log::warn!("JS error in window.onerror: {err}"),
+        }
+    }
+    canceled
 }
 
 /// `window.dispatchEvent(event)`: dispatches `event` to the listeners registered

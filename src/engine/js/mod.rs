@@ -27,8 +27,10 @@ pub use processor::{JsProcessor, JsTask, JsTaskResult};
 
 mod common;
 mod document_url;
+mod import_map;
 pub mod loader;
 pub(crate) mod module;
+mod modules;
 pub(crate) mod runtime;
 mod trace;
 pub use document_url::DocumentUrl;
@@ -122,13 +124,10 @@ pub struct JsErrorReport {
 pub(crate) struct JsDynamicScriptRequest {
     pub(crate) node_id: u64,
     pub(crate) source: JsDynamicScriptSource,
+    pub(crate) kind: crate::engine::html::parser::ScriptKind,
 }
 
-#[derive(Debug)]
-pub(crate) enum JsDynamicScriptSource {
-    Inline(String),
-    External(String),
-}
+pub(crate) use crate::engine::html::parser::ClassicScriptSource as JsDynamicScriptSource;
 
 #[derive(Debug)]
 pub(crate) struct JsDynamicStyleRequest {
@@ -272,6 +271,9 @@ pub struct JsHost {
     /// re-queuing a fetch on every `contentDocument` access.
     pub(crate) pending_iframe_fetches: std::collections::HashSet<u64>,
     pub(crate) dynamic_script_requests: Vec<JsDynamicScriptRequest>,
+    dynamic_imports: Vec<modules::DynamicImport>,
+    active_script_url: Option<String>,
+    reporting_error: bool,
     pub(crate) queued_dynamic_scripts: HashSet<u64>,
     pub(crate) dynamic_style_requests: Vec<JsDynamicStyleRequest>,
     pub(crate) queued_dynamic_styles: HashSet<u64>,
@@ -390,6 +392,7 @@ impl JsHost {
 /// A JS engine instance with DOM bindings installed.
 pub struct JsRuntime {
     engine: pixi_byte::JSEngine,
+    modules: modules::ModuleLoader,
     needs_redraw: Rc<Cell<bool>>,
     /// Module records, fetch configuration and import map.
     module_map: ModuleMap,
@@ -445,6 +448,9 @@ impl JsRuntime {
             navigation_requests: Vec::new(),
             pending_iframe_fetches: std::collections::HashSet::new(),
             dynamic_script_requests: Vec::new(),
+            dynamic_imports: Vec::new(),
+            active_script_url: None,
+            reporting_error: false,
             queued_dynamic_scripts: HashSet::new(),
             dynamic_style_requests: Vec::new(),
             queued_dynamic_styles: HashSet::new(),
@@ -562,6 +568,7 @@ impl JsRuntime {
 
         Self {
             engine,
+            modules: modules::ModuleLoader::default(),
             needs_redraw,
             module_map: ModuleMap::new(),
             module_namespaces: HashMap::new(),
@@ -747,6 +754,10 @@ impl JsRuntime {
 
     /// Evaluates a script, logging JS errors instead of crashing the page.
     pub fn run_script(&mut self, source: &str, label: Option<&str>) {
+        self.run_element_script(source, label, None);
+    }
+
+    fn run_element_script(&mut self, source: &str, label: Option<&str>, node_id: Option<u64>) {
         let display_label = label.unwrap_or("script").to_string();
         let span = self.begin_trace(
             JsTraceKind::Script,
@@ -760,15 +771,20 @@ impl JsRuntime {
         let import_meta_url = label
             .filter(|label| label.starts_with("http://") || label.starts_with("https://"))
             .map(str::to_string)
-            .or_else(|| {
-                with_host(self.engine.vm(), |host| {
-                    host.document_url.as_str().to_string()
-                })
-            });
-        if let Some(url) = import_meta_url {
-            self.engine.vm_mut().set_import_meta_url(&url);
+            .or_else(|| with_host(self.engine.vm(), |host| host.document_url.to_string()));
+        if let Some(url) = &import_meta_url {
+            self.engine.vm_mut().set_import_meta_url(url);
         }
+        with_host_mut(self.engine.vm(), |host| {
+            host.active_script_url = import_meta_url;
+            host.current_script_dom_id = node_id;
+        });
         let result = self.engine.eval(source);
+        // Promise reactions and other queued callbacks run outside the script.
+        with_host_mut(self.engine.vm(), |host| {
+            host.active_script_url = None;
+            host.current_script_dom_id = None;
+        });
         let error = result.as_ref().err().map(ToString::to_string);
         match result {
             Ok(_) => {}
@@ -1876,6 +1892,10 @@ impl JsRuntime {
 
     /// Resolves a pending JavaScript fetch and runs its microtask checkpoint.
     pub fn resolve_fetch(&mut self, id: u64, response: JsFetchResponse) {
+        if let Some(url) = self.modules.requests.remove(&id) {
+            self.module_response(url, response);
+            return;
+        }
         let url = with_host_mut(self.engine.vm(), |host| host.fetch_urls.remove(&id))
             .flatten()
             .unwrap_or_default();
@@ -1922,7 +1942,11 @@ impl JsRuntime {
     }
 
     /// Rejects a pending JavaScript fetch and runs its microtask checkpoint.
-    pub(crate) fn reject_fetch(&mut self, id: u64, reason: String) {
+    pub fn reject_fetch(&mut self, id: u64, reason: String) {
+        if let Some(url) = self.modules.requests.remove(&id) {
+            self.module_failed(url, reason);
+            return;
+        }
         let url = with_host_mut(self.engine.vm(), |host| host.fetch_urls.remove(&id))
             .flatten()
             .unwrap_or_default();
