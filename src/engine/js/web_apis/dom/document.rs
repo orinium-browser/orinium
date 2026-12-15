@@ -30,6 +30,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
+    install_collection_interfaces(engine);
     let document_obj = Rc::new(RefCell::new(JSObject::new()));
     {
         let mut document = document_obj.borrow_mut();
@@ -139,6 +140,8 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         JSValue::from_native_function(image_constructor),
     );
 
+    super::stylesheet::install(engine);
+
     // DOMException constructor
     engine.global_mut().borrow_mut().set(
         "DOMException".to_string(),
@@ -157,6 +160,10 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         // The `Node`/`DocumentFragment` interfaces are built later in this
         // function, so the prototype chain is completed once they exist.
         let shadow_prototype = Rc::new(RefCell::new(JSObject::new()));
+        shadow_prototype.borrow_mut().define_property(
+            "adoptedStyleSheets".into(),
+            accessor_property(get_adopted_style_sheets, set_adopted_style_sheets),
+        );
         let mut shadow_constructor = JSObject::new();
         // `__call__` makes `typeof ShadowRoot` report "function".
         shadow_constructor.set(
@@ -526,6 +533,39 @@ fn document_fragment_constructor(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<J
     Ok(expose_detached_node(vm, node).unwrap_or(JSValue::null()))
 }
 
+fn install_collection_interfaces(engine: &mut pixi_byte::JSEngine) {
+    fn illegal_constructor(_: &mut VM, _: Vec<JSValue>) -> JSResult<JSValue> {
+        Err(JSError::TypeError("Illegal constructor".into()))
+    }
+    for name in ["NodeList", "HTMLCollection", "NamedNodeMap", "Attr"] {
+        let mut prototype =
+            JSObject::with_prototype(Some(Rc::clone(&engine.vm().object_prototype)));
+        prototype.define_property(
+            "@@toStringTag".into(),
+            Property {
+                enumerable: false,
+                writable: false,
+                ..Property::data(JSValue::from_str(name))
+            },
+        );
+        let mut constructor = JSObject::new();
+        for key in ["__call__", "__construct__"] {
+            constructor.set(
+                key.into(),
+                JSValue::from_native_function(illegal_constructor),
+            );
+        }
+        constructor.define_property(
+            "prototype".into(),
+            Property::read_only(JSValue::from_object(Rc::new(RefCell::new(prototype)))),
+        );
+        engine.global_mut().borrow_mut().set(
+            name.into(),
+            JSValue::from_object(Rc::new(RefCell::new(constructor))),
+        );
+    }
+}
+
 /// Defines the `Document` interface on `document`.
 ///
 /// Shared by the top-level document and by documents produced by
@@ -584,6 +624,10 @@ fn define_document_interface(document: &mut JSObject) {
     document.define_property(
         "origin".to_string(),
         read_only_accessor_property(get_document_origin),
+    );
+    document.define_property(
+        "domain".to_string(),
+        read_only_accessor_property(get_document_domain),
     );
     document.define_property(
         "URL".to_string(),
@@ -664,6 +708,10 @@ fn define_document_interface(document: &mut JSObject) {
     document.set(
         "getElementsByTagName".to_string(),
         JSValue::from_native_function(document_get_elements_by_tag_name),
+    );
+    document.set(
+        "getElementsByName".to_string(),
+        JSValue::from_native_function(document_get_elements_by_name),
     );
     document.set(
         "getElementsByClassName".to_string(),
@@ -774,11 +822,27 @@ fn make_secondary_document_object(dom_id: u64) -> Rc<RefCell<JSObject>> {
     Rc::new(RefCell::new(document))
 }
 
-/// `HTMLElement` constructor call / construct hook. When `super()` is called in
-/// a custom element derived class constructor, this returns `this`.
-fn html_element_constructor_call(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let this = args.first().cloned().unwrap_or(JSValue::undefined());
-    Ok(this)
+/// A reflected super call may supply a fresh receiver. During an upgrade
+/// the HTML constructor must return the node being upgraded instead.
+fn html_element_constructor_call(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let target = vm.current_new_target();
+    let entry = with_host_mut(vm, |host| {
+        host.element_construction_stack
+            .iter_mut()
+            .rev()
+            .find(|(constructor, _)| constructor.strict_equals(&target))
+            .map(|(_, element)| element.take())
+    })
+    .flatten();
+    match entry {
+        Some(Some(element)) => Ok(element),
+        Some(None) => Err(JSError::TypeError("Element already constructed".into())),
+        None => super::custom_elements::construct_element(
+            vm,
+            &target,
+            args.first().unwrap_or(&JSValue::undefined()),
+        ),
+    }
 }
 
 /// `new ShadowRoot()` is illegal; shadow roots come from `attachShadow`.
@@ -972,13 +1036,37 @@ pub(crate) fn class_selector(value: &JSValue) -> String {
 /// Keep the query root and tokens rather than a snapshot of matching nodes.
 /// Re-evaluating on access also covers mutations performed outside JS.
 pub(crate) fn document_get_elements_by_class_name(
-    _vm: &mut VM,
+    vm: &mut VM,
     args: Vec<JSValue>,
 ) -> JSResult<JSValue> {
+    live_element_list(vm, args, false)
+}
+
+fn document_get_elements_by_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    if args.len() < 2 {
+        return Err(JSError::TypeError(
+            "getElementsByName requires a name".into(),
+        ));
+    }
+    live_element_list(vm, args, true)
+}
+
+fn live_element_list(vm: &VM, args: Vec<JSValue>, by_name: bool) -> JSResult<JSValue> {
     use pixi_byte::value::jsobject::HOST_GET_PROPERTY;
-    let mut list = JSObject::new();
+    let mut list = crate::engine::js::common::interface_object(
+        vm,
+        if by_name {
+            "NodeList"
+        } else {
+            "HTMLCollection"
+        },
+    );
     let scope = args.first().cloned().unwrap_or(JSValue::undefined());
     let tokens = args.get(1).map(JSValue::to_string).unwrap_or_default();
+    list.define_property(
+        "__by_name".into(),
+        Property::read_only(JSValue::from_bool(by_name)),
+    );
     list.define_property("__root".into(), Property::read_only(scope));
     list.define_property(
         "__tokens".into(),
@@ -986,34 +1074,42 @@ pub(crate) fn document_get_elements_by_class_name(
     );
     list.define_property(
         "length".into(),
-        read_only_accessor_property(class_list_length),
+        read_only_accessor_property(live_list_length),
     );
     list.set(
         HOST_GET_PROPERTY.into(),
-        JSValue::from_native_function(class_list_index),
+        JSValue::from_native_function(live_list_index),
     );
-    list.set(
-        "item".into(),
-        JSValue::from_native_function(class_list_item),
-    );
+    list.set("item".into(), JSValue::from_native_function(live_list_item));
     list.set(
         "@@iterator".into(),
-        JSValue::from_native_function(class_list_iterator),
+        JSValue::from_native_function(live_list_iterator),
     );
     Ok(JSValue::from_object(Rc::new(RefCell::new(list))))
 }
 
-fn class_matches(vm: &VM, list: &JSValue) -> Vec<NodeRef<HtmlNodeType>> {
+fn matching_elements(vm: &VM, list: &JSValue) -> Vec<NodeRef<HtmlNodeType>> {
     let Some(obj) = list.as_object() else {
         return vec![];
     };
     let scope = obj.borrow().get("__root");
     let tokens = obj.borrow().get("__tokens").to_string();
+    let tree = document_tree(vm, &scope);
+    if obj.borrow().get("__by_name").to_boolean() {
+        return tree
+            .find_all(|node| node.get_attr("name") == Some(tokens.as_str()))
+            .into_iter()
+            .filter(|node| {
+                expose_node(vm, Rc::clone(node))
+                    .and_then(|element| super::element::namespace_uri(vm, &element).ok())
+                    .is_some_and(|ns| ns.as_string() == Some(HTML_NAMESPACE))
+            })
+            .collect();
+    }
     let mut required = tokens.split_ascii_whitespace();
     let Some(first) = required.next() else {
         return vec![];
     };
-    let tree = document_tree(vm, &scope);
     let mut nodes = tree.get_elements_by_class_name(first);
     nodes.retain(|node| {
         !Rc::ptr_eq(node, &tree.root)
@@ -1027,13 +1123,13 @@ fn class_matches(vm: &VM, list: &JSValue) -> Vec<NodeRef<HtmlNodeType>> {
     nodes
 }
 
-fn class_list_length(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn live_list_length(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_number(
-        class_matches(vm, &args[0]).len() as f64
+        matching_elements(vm, &args[0]).len() as f64
     ))
 }
 
-fn class_list_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn live_list_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let key = args[1].to_string();
     let Ok(index) = key.parse::<usize>() else {
         return Ok(JSValue::undefined());
@@ -1041,45 +1137,47 @@ fn class_list_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if index.to_string() != key {
         return Ok(JSValue::undefined());
     }
-    Ok(class_matches(vm, &args[0])
+    Ok(matching_elements(vm, &args[0])
         .into_iter()
         .nth(index)
         .and_then(|node| expose_node(vm, node))
         .unwrap_or(JSValue::undefined()))
 }
 
-fn class_list_item(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn live_list_item(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let index = args
         .get(1)
         .map(JSValue::to_number)
         .unwrap_or_default()
         .trunc()
         .rem_euclid(4294967296.0) as usize;
-    Ok(class_matches(vm, &args[0])
+    Ok(matching_elements(vm, &args[0])
         .into_iter()
         .nth(index)
         .and_then(|node| expose_node(vm, node))
         .unwrap_or(JSValue::null()))
 }
 
-fn class_list_iterator(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn live_list_iterator(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let mut iter = JSObject::new();
     iter.set("list".into(), args[0].clone());
     iter.set("index".into(), JSValue::from_number(0.0));
-    iter.set(
-        "next".into(),
-        JSValue::from_native_function(class_list_next),
-    );
+    iter.set("next".into(), JSValue::from_native_function(live_list_next));
     Ok(JSValue::from_object(Rc::new(RefCell::new(iter))))
 }
 
-fn class_list_next(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn live_list_next(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let iter = args[0]
         .as_object()
         .ok_or_else(|| JSError::TypeError("Invalid iterator".into()))?;
     let index = iter.borrow().get("index");
     let list = iter.borrow().get("list");
-    let value = class_list_index(vm, vec![list, index.clone()])?;
+    let getter = list
+        .as_object()
+        .ok_or_else(|| JSError::TypeError("Invalid collection".into()))?
+        .borrow()
+        .get(pixi_byte::value::jsobject::HOST_GET_PROPERTY);
+    let value = vm.call(getter, list, vec![index.clone()])?;
     iter.borrow_mut().set(
         "index".into(),
         JSValue::from_number(index.to_number() + 1.0),
@@ -1099,9 +1197,7 @@ fn get_document_scripts(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     ))
 }
 
-/// `document.currentScript` — the script element being evaluated. Script
-/// execution is driven by the browser thread without a DOM node id, so this is
-/// `null` except when a caller sets it explicitly.
+/// Only a classic script has a current script element during evaluation.
 fn get_document_current_script(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
     let dom_id = with_host(vm, |host| host.current_script_dom_id).flatten();
     let Some(node) = dom_id
@@ -1113,16 +1209,62 @@ fn get_document_current_script(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSV
     Ok(expose_node(vm, node).unwrap_or(JSValue::null()))
 }
 
-fn get_adopted_style_sheets(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    if let Some(sheets) = with_host(vm, |host| host.adopted_style_sheets.clone()).flatten() {
-        return Ok(sheets);
-    }
-    Ok(vm.array_from_values(Vec::new()))
+fn get_adopted_style_sheets(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let id = args
+        .first()
+        .and_then(node_dom_id)
+        .ok_or_else(|| JSError::TypeError("Expected a Document or ShadowRoot".into()))?;
+    with_host_mut(vm, |host| {
+        host.adopted_style_sheets
+            .entry(id)
+            .or_insert_with(|| vm.array_from_values(Vec::new()))
+            .clone()
+    })
+    .ok_or_else(|| JSError::TypeError("Missing document".into()))
 }
 
 fn set_adopted_style_sheets(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let value = args.get(1).cloned().unwrap_or(JSValue::undefined());
-    let _ = with_host_mut(vm, |host| host.adopted_style_sheets = Some(value));
+    let source = args
+        .get(1)
+        .and_then(JSValue::as_object)
+        .filter(|array| array.borrow().is_array())
+        .ok_or_else(|| JSError::TypeError("Expected a list of stylesheets".into()))?;
+    // Validate and snapshot first, including when the list is assigned to itself.
+    let prototype = vm
+        .global_object
+        .borrow()
+        .get("CSSStyleSheet")
+        .as_object()
+        .and_then(|ctor| ctor.borrow().get("prototype").as_object())
+        .ok_or_else(|| JSError::TypeError("Missing CSSStyleSheet prototype".into()))?;
+    let mut sheets = Vec::new();
+    for index in 0..source.borrow().get("length").to_number() as usize {
+        let sheet = source.borrow().get_index(index);
+        let owner = sheet
+            .as_object()
+            .filter(|obj| {
+                obj.borrow()
+                    .get_prototype()
+                    .is_some_and(|p| Rc::ptr_eq(&p, &prototype))
+            })
+            .map(|obj| obj.borrow().get("ownerNode"))
+            .filter(|owner| !owner.is_undefined())
+            .ok_or_else(|| JSError::TypeError("Expected a CSSStyleSheet".into()))?;
+        if !owner.is_null() {
+            return Err(throw_dom_exception(
+                vm,
+                "Only constructed stylesheets can be adopted",
+                "NotAllowedError",
+            ));
+        }
+        sheets.push(sheet);
+    }
+    let target = get_adopted_style_sheets(vm, args)?.as_object().unwrap();
+    let mut list = target.borrow_mut();
+    list.set("length".into(), JSValue::from_number(0.0));
+    for (index, sheet) in sheets.into_iter().enumerate() {
+        list.set_index(index, sheet);
+    }
     Ok(JSValue::undefined())
 }
 
@@ -1572,6 +1714,17 @@ fn get_document_origin(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
     let origin =
         with_host(vm, |host| host.document_url.origin()).unwrap_or_else(|| "null".to_string());
     Ok(JSValue::from_string(origin))
+}
+
+fn get_document_domain(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    // Use the assigned origin, including for opaque documents. A base URL
+    // affects URL resolution only. Domain relaxation is not supported.
+    let origin = with_host(vm, |host| url::Url::parse(&host.document_url.origin()).ok()).flatten();
+    let domain = origin
+        .as_ref()
+        .and_then(url::Url::host_str)
+        .unwrap_or_default();
+    Ok(JSValue::from_string(domain.to_owned()))
 }
 
 fn get_document_url(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {

@@ -35,6 +35,10 @@ pub(crate) const MATHML_NAMESPACE: &str = "http://www.w3.org/1998/Math/MathML";
 
 pub(crate) fn make_element_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSObject>>) {
     let mut prototype = JSObject::new();
+    prototype.set(
+        "toggleAttribute".into(),
+        JSValue::from_native_function(toggle_attribute),
+    );
     prototype.define_property(
         "value".to_string(),
         accessor_property(get_element_value, set_element_value),
@@ -340,7 +344,11 @@ pub(crate) fn make_element(
     define_node_constants(&mut obj);
     obj.define_property(
         "constructor".to_string(),
-        Property::read_only(JSValue::from_object(constructor)),
+        Property {
+            configurable: true,
+            enumerable: false,
+            ..Property::read_only(JSValue::from_object(constructor))
+        },
     );
     // Namespaced elements (created via createElementNS) keep their qualified
     // name exactly (e.g. "prefix:localname"); HTML elements are uppercased per
@@ -624,6 +632,10 @@ pub(crate) fn make_element(
     obj.define_property(
         "classList".to_string(),
         read_only_accessor_property(get_class_list),
+    );
+    obj.define_property(
+        "attributes".into(),
+        read_only_accessor_property(super::attributes::attributes),
     );
     obj.define_property(
         "dataset".to_string(),
@@ -3248,7 +3260,10 @@ pub(crate) fn queue_iframe_fetch_if_needed(host: &mut JsHost, dom_id: u64, src: 
 }
 
 fn get_namespace_uri(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let this = args.first().unwrap_or(&UNDEFINED);
+    namespace_uri(vm, args.first().unwrap_or(&UNDEFINED))
+}
+
+pub(super) fn namespace_uri(vm: &VM, this: &JSValue) -> JSResult<JSValue> {
     if let Some(dom_id) = node_dom_id(this)
         && let Some(namespace) =
             with_host(vm, |host| host.namespaces.get(&dom_id).cloned()).flatten()
@@ -6121,6 +6136,54 @@ reflected_boolean_accessors!(get_element_multiple, set_element_multiple, "multip
 reflected_boolean_accessors!(get_element_async, set_element_async, "async");
 reflected_boolean_accessors!(get_element_defer, set_element_defer, "defer");
 
+pub(super) fn qualified_attribute_name<'a>(
+    vm: &VM,
+    element: &JSValue,
+    name: &'a str,
+) -> JSResult<std::borrow::Cow<'a, str>> {
+    if name.bytes().any(|b| b.is_ascii_uppercase())
+        && namespace_uri(vm, element)?.as_string() == Some(HTML_NAMESPACE)
+    {
+        Ok(name.to_ascii_lowercase().into())
+    } else {
+        Ok(name.into())
+    }
+}
+
+fn toggle_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let element = args.first().unwrap_or(&UNDEFINED);
+    let node = dom_node(vm, element).ok_or_else(|| JSError::TypeError("Invalid element".into()))?;
+    let name = args
+        .get(1)
+        .ok_or_else(|| JSError::TypeError("toggleAttribute requires a name".into()))?
+        .to_string();
+    if name.is_empty() || name.contains(['\0', ' ', '\t', '\r', '\n', '\x0c', '/', '=', '>']) {
+        return Err(throw_dom_exception(
+            vm,
+            "Invalid attribute name",
+            "InvalidCharacterError",
+        ));
+    }
+    let name = qualified_attribute_name(vm, element, &name)?;
+    let present = node.borrow().value.has_attr(&name);
+    let desired = args
+        .get(2)
+        .filter(|v| !v.is_undefined())
+        .map(JSValue::to_boolean)
+        .unwrap_or(!present);
+    // A forced no-op preserves both the existing value and attribute order,
+    // and must not trigger custom element reactions.
+    if desired != present {
+        let args = vec![element.clone(), JSValue::from_string(name.into_owned())];
+        if desired {
+            set_attribute(vm, args)?;
+        } else {
+            remove_attribute(vm, args)?;
+        }
+    }
+    Ok(JSValue::from_bool(desired))
+}
+
 fn get_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
@@ -6128,7 +6191,8 @@ fn get_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(name) = args.get(1).and_then(JSValue::as_string) else {
         return Ok(JSValue::undefined());
     };
-    match node.borrow().value.get_attr(name) {
+    let name = qualified_attribute_name(vm, &args[0], name)?;
+    match node.borrow().value.get_attr(&name) {
         Some(value) => Ok(JSValue::from_string(value.to_string())),
         None => Ok(JSValue::null()),
     }
@@ -6141,16 +6205,20 @@ fn has_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(name) = args.get(1).and_then(JSValue::as_string) else {
         return Ok(JSValue::from_bool(false));
     };
-    Ok(JSValue::from_bool(
-        node.borrow().value.get_attr(name).is_some(),
-    ))
+    let name = qualified_attribute_name(vm, &args[0], name)?;
+    Ok(JSValue::from_bool(node.borrow().value.has_attr(&name)))
 }
 
 fn set_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+    let Some(name) = args.get(1).and_then(JSValue::as_string) else {
         return Ok(JSValue::undefined());
     };
-    let Some(name) = args.get(1).and_then(JSValue::as_string) else {
+    let name = qualified_attribute_name(vm, &args[0], name)?;
+    set_named_attribute(vm, &args, &name)
+}
+
+pub(super) fn set_named_attribute(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
     let value = args
@@ -6178,7 +6246,10 @@ fn set_attribute_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         args.get(2).cloned().unwrap_or(JSValue::undefined()),
         args.get(3).cloned().unwrap_or(JSValue::undefined()),
     ];
-    set_attribute(vm, forwarded)
+    let Some(name) = forwarded[1].as_string() else {
+        return Ok(JSValue::undefined());
+    };
+    set_named_attribute(vm, &forwarded, name)
 }
 
 fn remove_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -6188,10 +6259,12 @@ fn remove_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(name) = args.get(1).and_then(JSValue::as_string) else {
         return Ok(JSValue::undefined());
     };
-    let old_value = node.borrow().value.get_attr(name).map(str::to_string);
-    if node.borrow_mut().value.remove_attr(name).is_some() {
+    let name = qualified_attribute_name(vm, &args[0], name)?;
+    let old_value = node.borrow_mut().value.remove_attr(&name);
+    if let Some(old_value) = old_value {
+        super::attributes::detach(&args[0], &name, &old_value);
         if let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) {
-            fire_attribute_changed_callback(vm, dom_id, name, old_value.as_deref(), None);
+            fire_attribute_changed_callback(vm, dom_id, &name, Some(&old_value), None);
         }
         mark_dom_dirty(vm);
     }

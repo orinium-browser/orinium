@@ -299,6 +299,9 @@ pub struct JsHost {
     pub(crate) link_events: Vec<(u64, bool)>,
     /// Registered custom element definitions keyed by lowercase tag name.
     pub(crate) custom_elements: HashMap<String, CustomElementDefinition>,
+    /// Active upgrades by constructor. The HTMLElement constructor takes the
+    /// existing node once, even when a base class uses Reflect.construct.
+    pub(crate) element_construction_stack: Vec<(JSValue, Option<JSValue>)>,
     /// Shadow root associations: host_dom_id -> shadow_root_dom_id.
     pub(crate) shadow_roots: HashMap<u64, u64>,
     // TODO: Persist localStorage per origin and sessionStorage per top-level browsing context.
@@ -309,8 +312,8 @@ pub struct JsHost {
     /// DOM id of the script currently being evaluated, exposed as
     /// `document.currentScript`.
     pub(crate) current_script_dom_id: Option<u64>,
-    /// User-supplied `document.adoptedStyleSheets` array.
-    pub(crate) adopted_style_sheets: Option<JSValue>,
+    /// Each Document and ShadowRoot exposes its own live list.
+    pub(crate) adopted_style_sheets: HashMap<u64, JSValue>,
     /// Stable `document.fonts` (`FontFaceSet`) singleton.
     pub(crate) document_fonts: Option<Rc<RefCell<JSObject>>>,
     pub(crate) document_url: DocumentUrl,
@@ -455,12 +458,13 @@ impl JsRuntime {
             link_loads_started: HashSet::new(),
             link_events: Vec::new(),
             custom_elements: HashMap::new(),
+            element_construction_stack: Vec::new(),
             shadow_roots: HashMap::new(),
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
             document_cookies: HashMap::new(),
             current_script_dom_id: None,
-            adopted_style_sheets: None,
+            adopted_style_sheets: HashMap::new(),
             document_fonts: None,
             document_url: DocumentUrl::default(),
             history_state: JSValue::null(),
