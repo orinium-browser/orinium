@@ -544,6 +544,9 @@ impl JsRuntime {
         engine
             .eval(include_str!("web_apis/performance_observer.js"))
             .expect("built-in PerformanceObserver must initialize");
+        engine
+            .eval(include_str!("web_apis/readable_stream.js"))
+            .expect("built-in ReadableStream must initialize");
 
         Self {
             engine,
