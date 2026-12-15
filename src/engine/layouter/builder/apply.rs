@@ -471,10 +471,25 @@ pub fn hoisted_font_declaration<'a>(
     }
 }
 
-/// Sort key ordering a declaration block: the hoisted font declaration first,
-/// then the original source order.
+/// Resolve writing mode before logical sides, then the hoisted font and
+/// the remaining declarations in source order.
 pub fn declaration_apply_key(name: &str, order: usize, hoisted: Option<&str>) -> (u8, usize) {
-    (u8::from(hoisted != Some(name)), order)
+    let priority = if name == "writing-mode" {
+        0
+    } else if hoisted == Some(name) {
+        1
+    } else {
+        2
+    };
+    (priority, order)
+}
+
+fn block_edges<T>(mode: WritingMode, [top, right, bottom, left]: [T; 4]) -> (T, T) {
+    match mode {
+        WritingMode::HorizontalTb => (top, bottom),
+        WritingMode::VerticalRl => (right, left),
+        WritingMode::VerticalLr => (left, right),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1661,6 +1676,31 @@ pub fn apply_declaration(
         ("margin-left", _) => {
             style.spacing.margin_left = resolve_css_len_auto(name, value, text_flow_style)?;
         }
+        ("margin-block" | "margin-block-start" | "margin-block-end", _) => {
+            let spacing = &mut style.spacing;
+            let (start, end) = block_edges(
+                container_style.writing_mode,
+                [
+                    &mut spacing.margin_top,
+                    &mut spacing.margin_right,
+                    &mut spacing.margin_bottom,
+                    &mut spacing.margin_left,
+                ],
+            );
+            match name {
+                "margin-block-start" => {
+                    *start = resolve_css_len_auto(name, value, text_flow_style)?
+                }
+                "margin-block-end" => *end = resolve_css_len_auto(name, value, text_flow_style)?,
+                _ => {
+                    let (a, b) = one_or_two_values(value)?;
+                    (*start, *end) = (
+                        resolve_css_len_auto(name, a, text_flow_style)?,
+                        resolve_css_len_auto(name, b, text_flow_style)?,
+                    );
+                }
+            }
+        }
         ("margin-inline", _) => {
             let values = one_or_two_values(value)?;
             style.spacing.margin_left = resolve_css_len_auto(name, values.0, text_flow_style)?;
@@ -1954,6 +1994,28 @@ pub fn apply_declaration(
         ("padding-left", _) => {
             style.spacing.padding_left =
                 resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?;
+        }
+        ("padding-block" | "padding-block-start" | "padding-block-end", _) => {
+            let spacing = &mut style.spacing;
+            let (start, end) = block_edges(
+                container_style.writing_mode,
+                [
+                    &mut spacing.padding_top,
+                    &mut spacing.padding_right,
+                    &mut spacing.padding_bottom,
+                    &mut spacing.padding_left,
+                ],
+            );
+            let resolve =
+                |val: &CssValue| resolve_css_len(name, std::slice::from_ref(val), text_flow_style);
+            match name {
+                "padding-block-start" => *start = resolve(value)?,
+                "padding-block-end" => *end = resolve(value)?,
+                _ => {
+                    let (a, b) = one_or_two_values(value)?;
+                    (*start, *end) = (resolve(a)?, resolve(b)?);
+                }
+            }
         }
         ("padding-inline", _) => {
             let values = one_or_two_values(value)?;

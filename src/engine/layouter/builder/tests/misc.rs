@@ -333,6 +333,43 @@ fn shadow_dom_slot_projection_does_not_panic() {
 }
 
 #[test]
+fn block_spacing_uses_both_sides_and_respects_longhand_order() {
+    let (layout, _) = layout_and_info_for(
+        "<div>x</div><p>after</p>",
+        "div { padding:12px; padding-block:0; margin-block:5px 8px; margin-block-end:9px }",
+    );
+    let spacing = &body_layout_children(&layout)
+        .iter()
+        .find_map(|child| child.node())
+        .expect("div")
+        .style()
+        .spacing;
+    assert_eq!(spacing.padding_top, Length::Px(0.0));
+    assert_eq!(spacing.padding_bottom, Length::Px(0.0));
+    assert_eq!(spacing.padding_left, Length::Px(12.0));
+    assert_eq!(spacing.margin_top, LengthOrAuto::Length(Length::Px(5.0)));
+    assert_eq!(spacing.margin_bottom, LengthOrAuto::Length(Length::Px(9.0)));
+}
+
+#[test]
+fn block_spacing_follows_vertical_writing_mode_even_when_declared_last() {
+    let (layout, _) = layout_and_info_for(
+        "<div>x</div><p>after</p>",
+        "div { padding-block:1px 2px; padding-block-start:3px; margin-block:auto 4px; writing-mode:vertical-rl }",
+    );
+    let spacing = &body_layout_children(&layout)
+        .iter()
+        .find_map(|child| child.node())
+        .expect("div")
+        .style()
+        .spacing;
+    assert_eq!(spacing.padding_right, Length::Px(3.0));
+    assert_eq!(spacing.padding_left, Length::Px(2.0));
+    assert_eq!(spacing.margin_right, LengthOrAuto::Auto);
+    assert_eq!(spacing.margin_left, LengthOrAuto::Length(Length::Px(4.0)));
+}
+
+#[test]
 fn em_margin_uses_the_elements_own_font_size() {
     // `em` lengths resolve against the element's own `font-size` (CSS 2.1
     // §4.3.2) even when `font-size` comes later in the same block.
