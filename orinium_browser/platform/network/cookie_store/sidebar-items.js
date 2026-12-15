@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"struct":["Cookie","CookieStore"]};
+window.SIDEBAR_ITEMS = {"struct":["CookieStore"]};
