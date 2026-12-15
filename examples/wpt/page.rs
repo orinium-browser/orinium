@@ -116,7 +116,7 @@ fn settle(suite: &Suite, view: &mut WebView) -> Result<()> {
                 WebViewTask::Fetch { url, kind } => {
                     fetch(view, suite, &url, kind).with_context(|| format!("loading {url}"))?
                 }
-                WebViewTask::Navigate { url } => bail!("unsupported navigation to {url}"),
+                WebViewTask::Navigate { url, .. } => bail!("unsupported navigation to {url}"),
                 WebViewTask::AskTabHtml => bail!("unexpected HTML request"),
                 WebViewTask::DevToolsRequest { .. } => bail!("unexpected DevTools request"),
             }

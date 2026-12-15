@@ -41,6 +41,10 @@ pub enum NetworkCommand {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NetworkRequest {
     pub url: String,
+    /// The browser has authorized session cookies for this origin. Never
+    /// forward this permission to a different origin during a redirect.
+    #[serde(default)]
+    pub use_cookies: bool,
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -50,6 +54,7 @@ impl NetworkRequest {
     pub fn get(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            use_cookies: false,
             method: "GET".to_string(),
             headers: Vec::new(),
             body: Vec::new(),

@@ -94,6 +94,9 @@ pub struct Tab {
     state: TabState,
     /// Monotonically increasing generation for the current document.
     document_generation: u64,
+    /// Source of a page-initiated navigation. Consume the body once so
+    /// reload and history traversal can never resubmit a form silently.
+    pending_navigation: Option<(Origin, Permissions, Option<Vec<u8>>)>,
     /// Previously visited URLs, most recent last. Used by the back button.
     history: Vec<Url>,
 
@@ -148,6 +151,7 @@ impl Tab {
 
             state: TabState::Loading,
             document_generation: 0,
+            pending_navigation: None,
             history: Vec::new(),
 
             hovered: None,
@@ -242,7 +246,7 @@ impl Tab {
 
         // Handle navigations after the loop: they replace the webview, which
         // would invalidate the `wv` borrow mid-iteration.
-        let mut navigation: Option<Url> = None;
+        let mut navigation = None;
         for task in wv.tick() {
             match task {
                 WebViewTask::Fetch { url, kind } => {
@@ -255,18 +259,22 @@ impl Tab {
                         generation: self.document_generation,
                     });
                 }
-                WebViewTask::Navigate { url } => {
+                WebViewTask::Navigate { url, post_body } => {
                     // Script-initiated navigation (form submit): replace the
                     // document URL and restart the load cycle.
                     log::info!("Navigating (script): {url}");
-                    navigation = Some(url);
+                    navigation = Some((url, post_body));
                 }
                 WebViewTask::AskTabHtml => {
+                    let (origin, permissions, body) = self
+                        .pending_navigation
+                        .take()
+                        .unwrap_or_else(|| (page_origin.clone(), page_permissions, None));
                     tasks.push(TabTask::Fetch {
                         url: self.document_url.as_ref().unwrap().clone(),
-                        kind: FetchKind::Html,
-                        origin: page_origin.clone(),
-                        permissions: page_permissions,
+                        kind: body.map_or(FetchKind::Html, |body| FetchKind::FormPost { body }),
+                        origin,
+                        permissions,
                         generation: self.document_generation,
                     });
                 }
@@ -282,8 +290,9 @@ impl Tab {
 
         // Apply the navigation last: it drops `wv`, so this must be after all
         // other uses of the borrow above.
-        if let Some(url) = navigation {
+        if let Some((url, body)) = navigation {
             self.navigate(url);
+            self.pending_navigation = Some((page_origin, page_permissions, body));
             return tasks;
         }
 
@@ -319,7 +328,18 @@ impl Tab {
         }
         match response {
             Ok(resp) => match kind {
-                FetchKind::Html => {
+                FetchKind::Html | FetchKind::FormPost { .. } => {
+                    // Resolve scripts, links, and the new document's origin
+                    // against the response URL after HTTP redirects.
+                    if matches!(url.scheme(), "http" | "https")
+                        && let Ok(mut final_url) = Url::parse(&resp.url)
+                        && matches!(final_url.scheme(), "http" | "https")
+                    {
+                        if final_url.fragment().is_none() {
+                            final_url.set_fragment(url.fragment());
+                        }
+                        self.document_url = Some(final_url);
+                    }
                     let html = String::from_utf8_lossy(&resp.body).to_string();
                     self.on_fetch_succeeded_html(html);
                 }
@@ -427,7 +447,9 @@ impl Tab {
                 FetchKind::JavaScript { request_id, .. } => {
                     self.on_fetch_failed_js(request_id, err.to_string());
                 }
-                FetchKind::Html | FetchKind::Css => self.on_fetch_failed(err, url),
+                FetchKind::Html | FetchKind::FormPost { .. } | FetchKind::Css => {
+                    self.on_fetch_failed(err, url)
+                }
             },
         }
     }
@@ -984,6 +1006,7 @@ impl Tab {
     }
 
     fn navigate_internal(&mut self, url: Url, record_history: bool) {
+        self.pending_navigation = None;
         if record_history
             && self.document_url.as_ref() != Some(&url)
             && let Some(previous) = self.document_url.clone()
@@ -1012,7 +1035,9 @@ impl Tab {
             return;
         };
 
-        let url = super::webview::resolve_url(&base_url, href).unwrap();
+        let Ok(url) = super::webview::resolve_url(&base_url, href) else {
+            return;
+        };
 
         // Same-document anchor navigation (`<a href="#id">`): scroll in place
         // instead of reloading the page, and record the new URL with a history
@@ -1030,8 +1055,9 @@ impl Tab {
             return;
         }
 
-        // navigate と同じ扱い
-        self.navigate(url)
+        let source = (self.root_origin(), self.root_permissions(), None);
+        self.navigate(url);
+        self.pending_navigation = Some(source);
     }
 
     pub fn relayout(&mut self, viewport: (f32, f32)) {

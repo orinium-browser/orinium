@@ -75,6 +75,14 @@ pub struct JsFetchRequest {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub(crate) use_cookies: bool,
+}
+
+/// A document navigation. The body is kept out of the URL and history.
+#[derive(Debug)]
+pub(crate) struct JsNavigation {
+    pub url: String,
+    pub post_body: Option<Vec<u8>>,
 }
 
 /// An `<iframe src="...">` whose content has to be fetched and parsed.
@@ -259,7 +267,7 @@ pub struct JsHost {
     pub(crate) iframe_fetch_requests: Vec<JsIframeFetchRequest>,
     /// Top-level navigation URLs requested by scripts (e.g. `form.submit()`),
     /// drained after each task and dispatched by the browser chrome.
-    pub(crate) navigation_requests: Vec<String>,
+    pub(crate) navigation_requests: Vec<JsNavigation>,
     /// DOM ids of iframes whose content is already queued for loading, to avoid
     /// re-queuing a fetch on every `contentDocument` access.
     pub(crate) pending_iframe_fetches: std::collections::HashSet<u64>,
@@ -1658,9 +1666,17 @@ impl JsRuntime {
         .unwrap_or_default()
     }
 
-    /// Takes top-level navigation URLs queued by scripts since the previous
-    /// call (`form.requestSubmit()` / `form.submit()` on GET forms).
+    /// Drain navigations for URL-only embedders. A POST must never be
+    /// silently converted into a GET by a read-only caller.
     pub fn take_navigation_requests(&mut self) -> Vec<String> {
+        self.take_navigations()
+            .into_iter()
+            .filter(|request| request.post_body.is_none())
+            .map(|request| request.url)
+            .collect()
+    }
+
+    pub(crate) fn take_navigations(&mut self) -> Vec<JsNavigation> {
         with_host_mut(self.engine.vm(), |host| {
             std::mem::take(&mut host.navigation_requests)
         })
@@ -1795,6 +1811,20 @@ impl JsRuntime {
 
     /// Dispatches a non-bubbling event to a dynamically inserted element.
     pub(crate) fn dispatch_element_event(&mut self, node_id: u64, event_type: &str) {
+        if event_type == "submit"
+            && let Some(form) = with_host(self.engine.vm(), |host| {
+                host.refs.get(&node_id).and_then(|node| node.upgrade())
+            })
+            .flatten()
+        {
+            if let Err(err) =
+                web_apis::dom::element::request_submit(self.engine.vm_mut(), &form, None)
+            {
+                log::info!("JS error in submit listener: {err}");
+            }
+            self.perform_microtask_checkpoint();
+            return;
+        }
         let Some((target, listeners)) = with_host(self.engine.vm(), |host| {
             let target = host.objects.get(&node_id).cloned()?;
             let listeners = host
@@ -1861,7 +1891,7 @@ impl JsRuntime {
                 format!("{url} — HTTP {} {}", response.status, response.status_text),
                 None,
             );
-            let response = make_fetch_response(response);
+            let response = make_fetch_response(self.engine.vm(), response);
             let error = match self.engine.call(
                 capability.resolve,
                 JSValue::undefined(),
@@ -2076,6 +2106,7 @@ impl JsRuntime {
         );
         let mut first_error = None;
         let mut ran_handler = false;
+        let mut canceled = false;
         for current_target in path {
             let Some(dom_id) = node_dom_id(&JSValue::from_object(Rc::clone(&current_target)))
             else {
@@ -2122,8 +2153,17 @@ impl JsRuntime {
                     }
                 }
             }
+            canceled |= event_flag(&event, "defaultPrevented");
             if event_flag(&event, "cancelBubble") {
                 break;
+            }
+        }
+        if !canceled {
+            match web_apis::dom::element::activate_submit_button(self.engine.vm_mut(), node) {
+                Ok(activated) => ran_handler |= activated,
+                Err(err) => {
+                    first_error.get_or_insert_with(|| err.to_string());
+                }
             }
         }
         let stack = self.trace_error_stack(&first_error);
@@ -3865,6 +3905,62 @@ mod tests {
         let result = dom.get_element_by_id("result").unwrap();
         assert_eq!(DomTree::inner_text(&result), "clicked!");
         assert_eq!(result.borrow().value.get_attr("data-clicked"), Some("true"));
+    }
+
+    #[test]
+    fn submit_button_click_uses_the_current_controls_and_only_its_own_value() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"
+            <form action="/search?old=1#results">
+              <input name="q" id="q">
+              <input type="checkbox" checked name="archived">
+              <button name="choice" value="other">Other</button>
+              <button name="choice" value="new"><span id="inner">New</span></button>
+            </form>"#,
+        );
+        runtime.set_document_url("https://app.test/index");
+        runtime.run_script(r#"document.getElementById("q").value = "a + b";"#, None);
+        assert!(runtime.click(&dom.get_element_by_id("inner").unwrap()));
+        assert_eq!(
+            runtime.take_navigation_requests(),
+            ["https://app.test/search?q=a+%2B+b&archived=on&choice=new#results"]
+        );
+    }
+
+    #[test]
+    fn canceled_click_or_submit_does_not_navigate() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"
+            <form id="f" method="post" action="/send">
+              <button id="cancel">Cancel</button><button id="submit">Submit</button>
+            </form>"#,
+        );
+        runtime.set_document_url("https://app.test/new");
+        runtime.run_script(
+            r#"
+            const f = document.getElementById("f");
+            document.getElementById("cancel").onclick = e => e.preventDefault();
+            f.addEventListener("submit", e => {
+                e.preventDefault();
+                f.setAttribute("data-seen", e.submitter.id);
+            });
+        "#,
+            None,
+        );
+        let form = dom.get_element_by_id("f").unwrap();
+        for id in ["cancel", "submit"] {
+            assert!(runtime.click(&dom.get_element_by_id(id).unwrap()));
+            assert!(runtime.take_navigations().is_empty());
+            assert_eq!(
+                form.borrow().value.get_attr("data-seen"),
+                (id == "submit").then_some("submit")
+            );
+        }
+        runtime.run_script("f.submit()", None);
+        let posts = runtime.take_navigations();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].url, "https://app.test/send");
+        assert_eq!(posts[0].post_body.as_deref(), Some(&[][..]));
     }
 
     #[test]

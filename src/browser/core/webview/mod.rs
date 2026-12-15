@@ -59,6 +59,7 @@ pub enum WebViewTask {
     /// the tab must re-fetch the page at this URL.
     Navigate {
         url: Url,
+        post_body: Option<Vec<u8>>,
     },
     /// A page asked the DevTools bridge to inspect rendered state.
     DevToolsRequest {
@@ -73,6 +74,9 @@ mod inspector;
 #[derive(Debug, Clone, PartialEq)]
 pub enum FetchKind {
     Html,
+    FormPost {
+        body: Vec<u8>,
+    },
     Css,
     Script {
         index: usize,
@@ -102,6 +106,7 @@ pub enum FetchKind {
     },
     JavaScript {
         request_id: u64,
+        use_cookies: bool,
         method: String,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
@@ -369,7 +374,7 @@ pub struct WebView {
     /// Images created or populated by scripts, awaiting network scheduling.
     pending_dynamic_images: Vec<JsDynamicImageRequest>,
     /// Script-initiated top-level navigation URLs awaiting dispatch.
-    pending_navigations: Vec<String>,
+    pending_navigations: Vec<crate::engine::js::JsNavigation>,
     /// `<iframe src="...">` requests queued by JS results, awaiting fetch.
     pending_iframe_fetches: Vec<JsIframeFetchRequest>,
     /// Classic scripts in document order. Execution starts after CSS is applied.
@@ -1846,6 +1851,7 @@ impl WebView {
                             &url,
                             FetchKind::JavaScript {
                                 request_id: request.id,
+                                use_cookies: request.use_cookies,
                                 method: request.method.clone(),
                                 headers: request.headers.clone(),
                                 body: request.body.clone(),
@@ -1856,6 +1862,7 @@ impl WebView {
                         url,
                         kind: FetchKind::JavaScript {
                             request_id: request.id,
+                            use_cookies: request.use_cookies,
                             method: request.method,
                             headers: request.headers,
                             body: request.body,
@@ -1872,14 +1879,18 @@ impl WebView {
     /// Each navigation restarts the page-load cycle for the target URL.
     fn schedule_navigations(&mut self, tasks: &mut Vec<WebViewTask>) {
         let requests = std::mem::take(&mut self.pending_navigations);
-        for url_text in requests {
+        for crate::engine::js::JsNavigation {
+            url: url_text,
+            post_body,
+        } in requests
+        {
             match self.resolve_url(&url_text) {
                 Ok(url) => {
                     log::info!("Script navigation requested: {url}");
                     if let Some(cb) = &self.on_navigation {
                         cb(&url);
                     }
-                    tasks.push(WebViewTask::Navigate { url });
+                    tasks.push(WebViewTask::Navigate { url, post_body });
                 }
                 Err(error) => {
                     log::warn!("Dropping script navigation to {url_text}: {error}");

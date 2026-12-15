@@ -127,7 +127,7 @@ pub struct JsTaskResult {
     /// Images created or populated while running this task.
     pub(crate) dynamic_image_requests: Vec<JsDynamicImageRequest>,
     /// Top-level navigation URLs requested by scripts while running this task.
-    pub(crate) navigation_requests: Vec<String>,
+    pub(crate) navigation_requests: Vec<super::JsNavigation>,
     /// Milliseconds until the JS runtime's next timer deadline, or `None` when
     /// no timers are scheduled. `Some(0)` means a timer is already due.
     pub next_timer_due_in_ms: Option<u64>,
@@ -232,7 +232,7 @@ impl JsProcessor {
                 let dynamic_script_requests = runtime.take_dynamic_script_requests();
                 let dynamic_style_requests = runtime.take_dynamic_style_requests();
                 let dynamic_image_requests = runtime.take_dynamic_image_requests();
-                let navigation_requests = runtime.take_navigation_requests();
+                let navigation_requests = runtime.take_navigations();
                 // A host callback run while collecting (or a reaction queued by
                 // one) can also queue follow-up work; settle once more so the
                 // next task starts from an idle page.

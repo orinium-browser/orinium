@@ -127,6 +127,7 @@ pub struct SharedNetState {
     insecure_tls_config: Arc<ClientConfig>,
     network_config: RwLock<Arc<NetworkConfig>>,
     cache: super::Cache,
+    cookies: super::CookieStore,
 }
 
 impl SharedNetState {
@@ -136,12 +137,17 @@ impl SharedNetState {
             insecure_tls_config: Arc::new(Self::build_tls_config(false)),
             network_config: RwLock::new(Arc::new(NetworkConfig::default())),
             cache: super::Cache::new(),
+            cookies: super::CookieStore::new(),
         }
     }
 
     pub fn set_network_config(&self, config: NetworkConfig) {
+        let mut active = self.network_config.write().unwrap();
         self.cache.set_enabled(config.enable_cache);
-        *self.network_config.write().unwrap() = Arc::new(config);
+        if !config.enable_cookies || !config.verify_tls {
+            self.cookies.clear();
+        }
+        *active = Arc::new(config);
     }
 
     /// Removes all cached responses.
@@ -204,12 +210,30 @@ impl AsyncNetworkCore {
             .map_err(|_| NetworkError::HttpRequestFailed)?;
         let mut body = request.body.clone();
         let mut headers = request.headers.clone();
-        let user_agent = self.inner.network_config.read().unwrap().user_agent.clone();
+        let mut use_cookies = request.use_cookies;
         let mut redirects = 0usize;
 
         loop {
-            let cache_headers = effective_cache_headers(&headers, &user_agent);
-            if method == Method::GET
+            let config = self.inner.network_config.read().unwrap().clone();
+            let cookie_url = if use_cookies && config.enable_cookies && config.verify_tls {
+                url::Url::parse(&current.to_string()).ok()
+            } else {
+                None
+            };
+            let mut outgoing = headers.clone();
+            if let Some(url) = &cookie_url
+                && let Some(value) = self.inner.cookies.get_cookie_header(url)
+            {
+                outgoing.push(("Cookie".into(), value));
+            }
+            // Keep session identifiers and personalized bodies out of the shared cache.
+            let cacheable = method == Method::GET
+                && !outgoing.iter().any(|(name, _)| {
+                    name.eq_ignore_ascii_case("cookie")
+                        || name.eq_ignore_ascii_case("authorization")
+                });
+            let cache_headers = effective_cache_headers(&outgoing, &config.user_agent);
+            if cacheable
                 && let Some(cached) = self
                     .inner
                     .cache
@@ -219,32 +243,29 @@ impl AsyncNetworkCore {
                 return Ok(cached);
             }
 
-            let read_timeout = self.inner.network_config.read().unwrap().read_timeout;
-            let mut attempt = 0;
-            let resp = loop {
-                let sent = tokio::time::timeout(
-                    read_timeout,
-                    self.send_request(&current, &method, &headers, &body),
-                )
-                .await
-                .map_err(|_| NetworkError::Timeout)?;
-                match sent {
-                    Ok(resp) => break resp,
-                    Err(NetworkError::HttpRequestFailed) if attempt == 0 => {
-                        // A pooled connection can outlive its driver task. Drop
-                        // the pool and retry once on a fresh connection.
-                        self.sender_pool.write().unwrap().clear();
-                        attempt = 1;
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
+            let resp = tokio::time::timeout(
+                config.read_timeout,
+                self.send_request(&current, &method, &outgoing, &body),
+            )
+            .await
+            .map_err(|_| NetworkError::Timeout)??;
 
-            if self.inner.network_config.read().unwrap().follow_redirects
-                && hyper::StatusCode::try_from(resp.status.0)
-                    .map_err(|_| NetworkError::InvalidIpcStatusCode)?
-                    .is_redirection()
+            let cookies: Vec<_> = resp
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, value)| value.clone())
+                .collect();
+            if !cookies.is_empty()
+                && let Some(url) = &cookie_url
             {
+                let active = self.inner.network_config.read().unwrap();
+                if Arc::ptr_eq(&active, &config) {
+                    self.inner.cookies.set_cookies(url, &cookies);
+                }
+            }
+            let status = resp.status.as_u16();
+            if config.follow_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if redirects >= 10 {
                     return Err(NetworkError::TooManyRedirects);
                 }
@@ -256,25 +277,37 @@ impl AsyncNetworkCore {
                     .map(|(_, v)| v)
                 {
                     let next = resolve_redirect(&current, loc)?;
-                    strip_origin_bound_headers_on_cross_origin_redirect(
+                    let same_origin = strip_origin_bound_headers_on_cross_origin_redirect(
                         &current,
                         &next,
                         &mut headers,
                     );
+                    use_cookies &= same_origin;
                     current = next;
-                    if resp.status.as_u16() == 303
-                        || ((resp.status.as_u16() == 301 || resp.status.as_u16() == 302)
-                            && method == Method::POST)
+                    if (status == 303 && method != Method::GET && method != Method::HEAD)
+                        || (matches!(status, 301 | 302) && method == Method::POST)
                     {
                         method = Method::GET;
                         body.clear();
+                        headers.retain(|(name, _)| {
+                            !matches!(
+                                name.to_ascii_lowercase().as_str(),
+                                "content-encoding"
+                                    | "content-language"
+                                    | "content-location"
+                                    | "content-type"
+                                    | "content-length"
+                            )
+                        });
+                    } else if !same_origin && !body.is_empty() {
+                        return Err(NetworkError::CrossOriginBodyRedirect);
                     }
                     redirects += 1;
                     continue;
                 }
             }
 
-            if method == Method::GET && resp.status.is_success() {
+            if cacheable && cookies.is_empty() && resp.status.is_success() {
                 self.inner
                     .cache
                     .set_for_request(&current.to_string(), &resp, &cache_headers);
@@ -337,7 +370,8 @@ impl AsyncNetworkCore {
                 self.inner.network_config.read().unwrap().user_agent.clone(),
             );
         if !is_h2 {
-            request = request.header("Host", host);
+            let authority = uri.authority().ok_or(NetworkError::MissingHost)?.as_str();
+            request = request.header("Host", authority.rsplit('@').next().unwrap_or(host));
         }
         if !headers
             .iter()
@@ -375,13 +409,7 @@ impl AsyncNetworkCore {
             method,
             request_uri,
             if is_h2 { "h2" } else { "http1" },
-            req.headers()
-                .iter()
-                .map(|(name, value)| format!(
-                    "{name}: {}",
-                    value.to_str().unwrap_or("<binary>")
-                ))
-                .collect::<Vec<_>>()
+            req.headers().keys().collect::<Vec<_>>()
         );
 
         let mut res = match &mut sender {
@@ -396,6 +424,11 @@ impl AsyncNetworkCore {
         };
 
         let response = Self::collect_response(uri.to_string(), &mut res).await?;
+
+        self.sender_pool
+            .write()
+            .unwrap()
+            .add_connection(key, sender);
 
         Ok(response)
     }
@@ -482,9 +515,16 @@ impl AsyncNetworkCore {
     }
 
     async fn get_or_create_sender(&self, key: &HostKey) -> Result<HttpSender, NetworkError> {
-        // Pooled senders can outlive their driver task and then fail with
-        // "operation was canceled". A fresh connection per request keeps one
-        // request path for every host.
+        loop {
+            let pooled = self.sender_pool.write().unwrap().get_connection(key);
+            let Some(mut sender) = pooled else { break };
+            // Check before dispatch. A request that has already been sent
+            // must never be replayed just because its transport failed.
+            if sender.ready().await.is_ok() {
+                return Ok(sender);
+            }
+        }
+
         self.create_connection(key).await
     }
 
@@ -539,7 +579,8 @@ impl AsyncNetworkCore {
         let pool = Arc::clone(&self.sender_pool);
         tokio::task::spawn_local(async move {
             let _ = conn.await;
-            pool.write().unwrap().remove_connection(&key);
+            // Another connection to the same host may have completed first.
+            pool.write().unwrap().prune_closed(&key);
         });
     }
 }
@@ -625,7 +666,7 @@ fn strip_origin_bound_headers_on_cross_origin_redirect(
     current: &Uri,
     next: &Uri,
     headers: &mut Vec<(String, String)>,
-) {
+) -> bool {
     let origins_match = matches!(
         (uri_origin(current), uri_origin(next)),
         (Some(current), Some(next)) if current == next
@@ -633,6 +674,7 @@ fn strip_origin_bound_headers_on_cross_origin_redirect(
     if !origins_match {
         strip_origin_bound_headers(headers);
     }
+    origins_match
 }
 
 fn effective_cache_headers(
@@ -820,6 +862,7 @@ mod tests {
         let response = core
             .fetch_request_blocking(&NetworkRequest {
                 url: format!("http://{address}/submit"),
+                use_cookies: false,
                 method: "POST".to_string(),
                 headers: vec![("X-Orinium-Test".to_string(), "yes".to_string())],
                 body: b"hello".to_vec(),
@@ -832,6 +875,66 @@ mod tests {
         assert!(request.to_ascii_lowercase().contains("x-orinium-test: yes"));
         assert!(request.to_ascii_lowercase().contains("accept-language: "));
         assert!(request.ends_with("\r\n\r\nhello"));
+    }
+
+    #[test]
+    fn session_requests_bypass_cache_and_disabling_cookies_clears_the_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = spawn_keep_alive_server(listener);
+        let url = url::Url::parse(&format!("http://{address}/feed")).unwrap();
+        let state = Arc::new(SharedNetState::new());
+        let core = AsyncNetworkCore::new(Arc::clone(&state));
+        state
+            .cookies
+            .set_cookies(&url, &["sid=fixture; HttpOnly".into()]);
+        let mut request = NetworkRequest::get(url.as_str());
+        request.use_cookies = true;
+        core.fetch_request_blocking(&request).unwrap();
+        assert!(state.cache.is_empty());
+        state.set_network_config(NetworkConfig {
+            enable_cookies: false,
+            ..Default::default()
+        });
+        assert!(state.cookies.get_cookie_header(&url).is_none());
+        core.fetch_request_blocking(&request).unwrap();
+        assert_eq!(state.cache.len(), 1);
+    }
+
+    #[test]
+    fn same_worker_fetches_again_after_connection_close() {
+        use std::io::{BufRead, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for path in ["page", "script"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    format!("GET /{path} HTTP/1.1")
+                );
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{path}",
+                    path.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let core = AsyncNetworkCore::new(Arc::new(SharedNetState::new()));
+        for path in ["page", "script"] {
+            let response = core
+                .fetch_request_blocking(&NetworkRequest::get(format!("http://{address}/{path}")))
+                .unwrap_or_else(|error| panic!("GET /{path} failed: {error:?}"));
+            assert_eq!(response.body, path.as_bytes());
+        }
+        server.join().unwrap();
     }
 
     #[test]
@@ -849,6 +952,7 @@ mod tests {
             .fetch_request_blocking(&NetworkRequest::get(format!("http://{address}/first")))
             .unwrap();
         assert_eq!(first.body, b"ok:GET /first HTTP/1.1");
+        assert!(!core_a.sender_pool.read().unwrap().is_empty());
 
         // Worker B must open its own connection for the same host instead of
         // checking out the sender parked on A's idle runtime, where nobody

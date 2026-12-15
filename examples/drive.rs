@@ -7,7 +7,7 @@
 //! ```sh
 //! cargo run --example drive
 //! cargo run --example drive https://www.youtube.com/watch?v=dQw4w9WgXcQ
-//! YT_RUN_SECS=60 cargo run --example drive https://www.youtube.com/
+//! DRIVE_RUN_SECS=60 cargo run --example drive https://www.youtube.com/
 //! ```
 //!
 //! The probe collects, in a single pass:
@@ -334,7 +334,14 @@ impl Probe {
                 self.wv.on_devtools_response(id, "{}".to_string());
             }
             WebViewTask::Fetch { url, kind } => self.answer_fetch(url, kind),
-            WebViewTask::Navigate { url } => {
+            // The read-only probe must not submit forms on live sites.
+            WebViewTask::Navigate {
+                post_body: Some(_), ..
+            } => self.bump("skipped-post"),
+            WebViewTask::Navigate {
+                url,
+                post_body: None,
+            } => {
                 if let Some(r) = fetch_ok(&self.core, &url) {
                     self.bump("nav");
                     let text = String::from_utf8_lossy(&r.body).to_string();
@@ -346,8 +353,26 @@ impl Probe {
     }
 
     fn answer_fetch(&mut self, url: Url, kind: FetchKind) {
+        // The live-site probe has no profile and never submits writes. This
+        // applies to XHR and fetch() as well as form navigations.
+        if let FetchKind::JavaScript {
+            request_id, method, ..
+        } = &kind
+            && method != "GET"
+        {
+            self.bump("skipped-write");
+            log::info!(
+                target: "ytprobe",
+                "skipped-write: {method} to {}",
+                url.origin().ascii_serialization()
+            );
+            self.wv
+                .on_js_fetch_failed(*request_id, "Read-only page probe".into());
+            return;
+        }
         let label: &'static str = match &kind {
             FetchKind::Html => "html",
+            FetchKind::FormPost { .. } => "skipped-post",
             FetchKind::Css => "css",
             FetchKind::Script { .. } => "script",
             FetchKind::DynamicScript { .. } => "dyn-script",
@@ -362,6 +387,7 @@ impl Probe {
         self.bump(label);
 
         match kind {
+            FetchKind::FormPost { .. } => {}
             FetchKind::Html => {
                 if let Some(r) = fetch_ok(&self.core, &url) {
                     let text = String::from_utf8_lossy(&r.body).to_string();
@@ -461,7 +487,9 @@ impl Probe {
                 method,
                 headers,
                 body,
+                ..
             } => match self.core.fetch_request_blocking(&NetworkRequest {
+                use_cookies: false,
                 url: url.to_string(),
                 method,
                 headers,
@@ -484,6 +512,7 @@ impl Probe {
             FetchKind::JsModule { request_id } => {
                 match self.core.fetch_request_blocking(&NetworkRequest {
                     url: url.to_string(),
+                    use_cookies: false,
                     method: "GET".to_string(),
                     headers: Vec::new(),
                     body: Vec::new(),
@@ -659,6 +688,7 @@ fn fetch_ok(core: &AsyncNetworkCore, url: &Url) -> Option<Response> {
         return None;
     }
     core.fetch_request_blocking(&NetworkRequest {
+        use_cookies: false,
         url: url.to_string(),
         method: "GET".to_string(),
         headers: vec![
@@ -689,6 +719,7 @@ fn fetch_document(core: &AsyncNetworkCore, url: &Url) -> Response {
         };
     }
     core.fetch_request_blocking(&NetworkRequest {
+        use_cookies: false,
         url: url.to_string(),
         method: "GET".to_string(),
         headers: vec![

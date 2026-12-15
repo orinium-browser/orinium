@@ -533,6 +533,7 @@ mod tests {
         loader.fetch_request_async(
             NetworkRequest {
                 url: "data:text/plain,hi".to_string(),
+                use_cookies: false,
                 method: "POST".to_string(),
                 headers: Vec::new(),
                 body: b"request body".to_vec(),

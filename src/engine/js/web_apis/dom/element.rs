@@ -543,7 +543,7 @@ pub(crate) fn make_element(
             );
             obj.set(
                 "submit".to_string(),
-                JSValue::from_native_function(form_request_submit),
+                JSValue::from_native_function(form_submit),
             );
         }
         "input" | "select" | "textarea" | "button" => {
@@ -1939,81 +1939,190 @@ fn form_elements_named_item(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
     Ok(JSValue::null())
 }
 
-/// `form.requestSubmit()` / `form.submit()` — queues a top-level navigation to
-/// the form's `action` URL with its controls serialized as query parameters
-/// (GET forms). Reddit's challenge page uses this to submit its solution.
-fn form_request_submit(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(form_value) = args.first().cloned() else {
-        return Ok(JSValue::undefined());
-    };
-    let Some(form) = dom_node(vm, &form_value) else {
-        return Ok(JSValue::undefined());
-    };
-    let (action, method, query) = {
-        let borrowed = form.borrow();
-        let action = borrowed.value.get_attr("action").unwrap_or("").to_string();
-        let method = borrowed
-            .value
-            .get_attr("method")
-            .unwrap_or("get")
-            .to_ascii_lowercase();
-        let pairs: Vec<(String, String)> = form_controls_of(&form)
-            .iter()
-            .filter_map(|control| {
-                let borrowed = control.borrow();
-                let name = borrowed.value.get_attr("name")?.to_string();
-                let value = if borrowed
-                    .value
-                    .tag_name()
-                    .map(str::to_ascii_lowercase)
-                    .as_deref()
-                    == Some("select")
-                {
-                    select_form_value(&borrowed)
-                } else {
-                    borrowed.value.get_attr("value").unwrap_or("").to_string()
-                };
-                Some((name, value))
-            })
-            .collect();
-        let query = if pairs.is_empty() {
-            String::new()
-        } else {
-            let encoded: Vec<String> = pairs
-                .iter()
-                .map(|(name, value)| {
-                    format!(
-                        "{}={}",
-                        crate::engine::js::web_apis::encoding::encode_query_component(name),
-                        crate::engine::js::web_apis::encoding::encode_query_component(value)
-                    )
-                })
-                .collect();
-            format!("?{}", encoded.join("&"))
-        };
-        (action, method, query)
-    };
-    if action.is_empty() {
-        return Ok(JSValue::undefined());
-    }
-    // Resolve the action against the document URL and queue the navigation.
-    let base = with_host(vm, |host| host.document_url.clone()).unwrap_or_default();
-    let target = url::Url::parse(&action)
-        .or_else(|_| url::Url::parse(&base).and_then(|base| base.join(&action)))
-        .map(|url| {
-            if method == "get" && !query.is_empty() {
-                url::Url::parse(&format!("{url}{query}")).unwrap_or(url)
-            } else {
-                url
-            }
-        });
-    if let Ok(target) = target {
-        with_host_mut(vm, |host| {
-            host.navigation_requests.push(target.to_string());
-        });
-        log::info!(target: "FormNav", "form submit -> {target}");
+fn form_submit(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    if let Some(form) = args.first().and_then(|v| dom_node(vm, v)) {
+        queue_form(vm, &form, None);
     }
     Ok(JSValue::undefined())
+}
+
+fn form_request_submit(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    if let Some(form) = args.first().and_then(|v| dom_node(vm, v)) {
+        let submitter = args.get(1).and_then(|v| dom_node(vm, v));
+        request_submit(vm, &form, submitter.as_ref())?;
+    }
+    Ok(JSValue::undefined())
+}
+
+pub(crate) fn request_submit(
+    vm: &mut VM,
+    form: &NodeRef<HtmlNodeType>,
+    submitter: Option<&NodeRef<HtmlNodeType>>,
+) -> JSResult<()> {
+    let Some(target) = expose_node(vm, Rc::clone(form)) else {
+        return Ok(());
+    };
+    let mut event = JSObject::new();
+    event.set("type".into(), JSValue::from_string("submit".into()));
+    event.set("bubbles".into(), JSValue::from_bool(true));
+    event.set("cancelable".into(), JSValue::from_bool(true));
+    event.set("defaultPrevented".into(), JSValue::from_bool(false));
+    event.set(
+        "preventDefault".into(),
+        JSValue::from_native_function(super::events::event_prevent_default),
+    );
+    event.set(
+        "stopPropagation".into(),
+        JSValue::from_native_function(super::events::event_stop_propagation),
+    );
+    event.set(
+        "submitter".into(),
+        submitter
+            .and_then(|s| expose_node(vm, Rc::clone(s)))
+            .unwrap_or(JSValue::null()),
+    );
+    let event = JSValue::from_object(Rc::new(RefCell::new(event)));
+    if element_dispatch_event(vm, vec![target, event])?.to_boolean() {
+        queue_form(vm, form, submitter);
+    }
+    Ok(())
+}
+
+/// Activate the nearest submit button even when the click hit an inner span.
+pub(crate) fn activate_submit_button(
+    vm: &mut VM,
+    target: &NodeRef<HtmlNodeType>,
+) -> JSResult<bool> {
+    let mut current = Some(Rc::clone(target));
+    let mut button = None;
+    while let Some(node) = current {
+        current = node.borrow().parent();
+        let tag = node.borrow().value.tag_name().map(str::to_owned);
+        match tag.as_deref() {
+            Some("button" | "input") => {
+                let control = node.borrow();
+                let default = if tag.as_deref() == Some("button") {
+                    "submit"
+                } else {
+                    "text"
+                };
+                if control.value.has_attr("disabled")
+                    || !control
+                        .value
+                        .get_attr("type")
+                        .unwrap_or(default)
+                        .eq_ignore_ascii_case("submit")
+                {
+                    break;
+                }
+                button = Some(Rc::clone(&node));
+            }
+            Some("form") => {
+                if button.is_some() {
+                    request_submit(vm, &node, button.as_ref())?;
+                    return Ok(true);
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+fn queue_form(
+    vm: &mut VM,
+    form: &NodeRef<HtmlNodeType>,
+    submitter: Option<&NodeRef<HtmlNodeType>>,
+) {
+    let Some(base) = with_host(vm, |host| url::Url::parse(&host.document_url).ok()).flatten()
+    else {
+        return;
+    };
+    let form_node = form.borrow();
+    let field = |name: &str, default: &str| {
+        submitter
+            .and_then(|button| {
+                button
+                    .borrow()
+                    .value
+                    .get_attr(&format!("form{name}"))
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                form_node
+                    .value
+                    .get_attr(name)
+                    .unwrap_or(default)
+                    .to_string()
+            })
+    };
+    let action = field("action", "");
+    let Ok(mut target) = base.join(&action) else {
+        return;
+    };
+    let method = field("method", "get").to_ascii_lowercase();
+    if !matches!(target.scheme(), "http" | "https") || method == "dialog" {
+        return;
+    }
+    let post = method == "post";
+    // This navigation path supports first-party URL-encoded forms only.
+    if post
+        && (base.origin() != target.origin()
+            || !field("enctype", "application/x-www-form-urlencoded")
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+    {
+        return;
+    }
+    let mut data = url::form_urlencoded::Serializer::new(String::new());
+    for control in form_controls_of(form) {
+        let node = control.borrow();
+        let Some(name) = node.value.get_attr("name") else {
+            continue;
+        };
+        if name.is_empty() || node.value.has_attr("disabled") {
+            continue;
+        }
+        let tag = node.value.tag_name().unwrap_or("");
+        let ty = node
+            .value
+            .get_attr("type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let active = submitter.is_some_and(|s| Rc::ptr_eq(s, &control));
+        let value = match (tag, ty.as_str()) {
+            ("button", _) | ("input", "submit" | "image") if !active => continue,
+            ("input", "file" | "button" | "reset") => continue,
+            ("input", "checkbox" | "radio") => {
+                if !crate::engine::html::parser::checkedness(&control) {
+                    continue;
+                }
+                node.value.get_attr("value").unwrap_or("on").to_string()
+            }
+            ("select", _) => select_form_value(&node),
+            ("textarea", _) if !node.value.has_attr("value") => DomTree::inner_text(&control),
+            _ => node.value.get_attr("value").unwrap_or("").to_string(),
+        };
+        let value = value
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n");
+        data.append_pair(name, &value);
+    }
+    let encoded = data.finish();
+    let post_body = if post {
+        Some(encoded.into_bytes())
+    } else {
+        target.set_query(Some(&encoded));
+        None
+    };
+    with_host_mut(vm, |host| {
+        host.navigation_requests
+            .push(crate::engine::js::JsNavigation {
+                url: target.to_string(),
+                post_body,
+            });
+    });
 }
 
 fn element_closest(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -2429,8 +2538,8 @@ fn element_click(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     // A checkbox or radio updates its checkedness as part of the activation
     // behaviour, which is what makes it observable through `:checked`.
     let clicked = dom_node(vm, args.first().unwrap_or(&JSValue::undefined()));
-    if let Some(node) = clicked {
-        run_form_control_activation(&node);
+    if let Some(node) = &clicked {
+        run_form_control_activation(node);
         mark_dom_dirty(vm);
     }
     let mut event = JSObject::new();
@@ -2473,7 +2582,13 @@ fn element_click(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
             }
         }
     }
-    propagate_event(vm, &target_obj, &event, path, false)
+    let allowed = propagate_event(vm, &target_obj, &event, path, false)?;
+    if allowed.to_boolean()
+        && let Some(node) = clicked
+    {
+        activate_submit_button(vm, &node)?;
+    }
+    Ok(allowed)
 }
 
 pub(crate) fn element_contains(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
