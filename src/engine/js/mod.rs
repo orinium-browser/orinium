@@ -338,6 +338,7 @@ pub struct JsHost {
     pub(crate) next_fetch_id: u64,
     pub(crate) next_timer_id: u64,
     pub(crate) time_origin: Instant,
+    pub(crate) user_timing: Vec<web_apis::performance::Entry>,
     pub(crate) dom_content_loaded_fired: bool,
     pub(crate) window_load_fired: bool,
     pub(crate) next_id: u64,
@@ -473,6 +474,7 @@ impl JsRuntime {
             next_fetch_id: 0,
             next_timer_id: 0,
             time_origin: Instant::now(),
+            user_timing: Vec::new(),
             dom_content_loaded_fired: false,
             window_load_fired: false,
             next_id: 0,
@@ -539,6 +541,9 @@ impl JsRuntime {
                 return out;
             };"#,
         );
+        engine
+            .eval(include_str!("web_apis/performance_observer.js"))
+            .expect("built-in PerformanceObserver must initialize");
 
         Self {
             engine,
