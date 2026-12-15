@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use smol_str::SmolStr;
 
 use crate::engine::css::values::{CssValue, Unit};
-use crate::engine::layouter::builder::css_resolve::parse_grid_template;
+use crate::engine::layouter::builder::css_resolve::{parse_grid, parse_grid_template};
 use crate::engine::layouter::types::{
     CssAspectRatio, CursorKeyword, CursorStyle, CustomCursor, ObjectFit,
 };
@@ -1036,6 +1036,33 @@ pub fn apply_declaration(
     }
 
     match (name, value) {
+        ("all", v) => {
+            let keyword = match v {
+                CssValue::Keyword(k) => k.as_str(),
+                _ => return None,
+            };
+            let saved_direction = container_style.direction;
+            match keyword {
+                "initial" | "unset" | "revert" | "revert-layer" => {
+                    *style = DEFAULT_STYLE.clone();
+                    *container_style = DEFAULT_CONTAINER_STYLE.clone();
+                    *text_style = DEFAULT_TEXT_STYLE.clone();
+                    *text_flow_style = DEFAULT_TEXT_FLOW_STYLE.clone();
+                    overflow.x = false;
+                    overflow.y = false;
+                }
+                "inherit" => {
+                    *style = parent_style.clone();
+                    *container_style = parent_container_style.clone();
+                    *text_style = parent_text_style.clone();
+                    *text_flow_style = parent_text_flow_style.clone();
+                }
+                _ => return None,
+            }
+            container_style.direction = saved_direction;
+            return Some(());
+        }
+
         /* ======================
          * Display
          * ====================== */
@@ -1153,17 +1180,14 @@ pub fn apply_declaration(
         }
 
         ("cursor", _) => {
-            container_style.cursor = if let CssValue::Keyword(v) = value
-                && v == "initial"
-            {
-                DEFAULT_CONTAINER_STYLE.cursor.clone()
-            } else if let CssValue::Keyword(v) = value
-                && v == "inherit"
-            {
-                parent_container_style.cursor.clone()
-            } else {
+            apply_property!(
+                cursor,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
                 parse_cursor_value(value, text_flow_style.font_size)
-            };
+            );
         }
 
         /* ======================
@@ -1186,8 +1210,14 @@ pub fn apply_declaration(
         }
 
         ("background", _) => {
-            container_style.background =
-                parse_background_shorthand(name, value, text_style, text_flow_style, color_scheme);
+            apply_property!(
+                background,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                parse_background_shorthand(name, value, text_style, text_flow_style, color_scheme)
+            );
             apply_background_shorthand_geometry(value, text_flow_style.font_size, container_style);
         }
 
@@ -1260,27 +1290,40 @@ pub fn apply_declaration(
         ("color-scheme", _) => {}
 
         ("font-size", _) => {
-            let px = match value {
-                CssValue::Keyword(k) => match k.to_ascii_lowercase().as_str() {
-                    // CSS 2.1 §15.7 absolute sizes, keyed to a 16px medium.
-                    "xx-small" => Some(9.0),
-                    "x-small" => Some(10.0),
-                    "small" => Some(13.0),
-                    "medium" => Some(16.0),
-                    "large" => Some(18.0),
-                    "x-large" => Some(24.0),
-                    "xx-large" => Some(32.0),
-                    // Relative to the inherited size.
-                    "smaller" => Some(text_flow_style.font_size * 5.0 / 6.0),
-                    "larger" => Some(text_flow_style.font_size * 6.0 / 5.0),
-                    _ => None,
-                },
-                _ => {
-                    let len = resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?;
-                    Some(resolve_font_size_px(&len, text_flow_style.font_size)?)
+            apply_property!(
+                font_size,
+                text_flow_style,
+                parent_text_flow_style,
+                DEFAULT_TEXT_FLOW_STYLE,
+                value,
+                {
+                    let px = match value {
+                        CssValue::Keyword(k) => match k.to_ascii_lowercase().as_str() {
+                            // CSS 2.1 §15.7 absolute sizes, keyed to a 16px medium.
+                            "xx-small" => Some(9.0),
+                            "x-small" => Some(10.0),
+                            "small" => Some(13.0),
+                            "medium" => Some(16.0),
+                            "large" => Some(18.0),
+                            "x-large" => Some(24.0),
+                            "xx-large" => Some(32.0),
+                            // Relative to the inherited size.
+                            "smaller" => Some(text_flow_style.font_size * 5.0 / 6.0),
+                            "larger" => Some(text_flow_style.font_size * 6.0 / 5.0),
+                            _ => None,
+                        },
+                        _ => {
+                            let len = resolve_css_len(
+                                name,
+                                std::slice::from_ref(value),
+                                text_flow_style,
+                            )?;
+                            Some(resolve_font_size_px(&len, text_flow_style.font_size)?)
+                        }
+                    }?;
+                    px
                 }
-            }?;
-            text_flow_style.font_size = px;
+            );
         }
 
         ("line-height", _) => {
@@ -1338,10 +1381,14 @@ pub fn apply_declaration(
         }
 
         ("font-family", _) => {
-            let families = extract_font_families(value);
-            if !families.is_empty() {
-                text_style.font_families = families;
-            }
+            apply_property!(
+                font_families,
+                text_style,
+                parent_text_style,
+                DEFAULT_TEXT_STYLE,
+                value,
+                extract_font_families(value)
+            );
         }
 
         ("font", v) => {
@@ -1485,9 +1532,14 @@ pub fn apply_declaration(
         }
 
         ("text-decoration-color", _) => {
-            if let Some(c) = resolve_css_color(name, value, color_scheme) {
-                text_style.text_decoration_color = Some(c);
-            }
+            apply_property!(
+                text_decoration_color,
+                text_style,
+                parent_text_style,
+                DEFAULT_TEXT_STYLE,
+                value,
+                resolve_css_color(name, value, color_scheme).map(Some)?
+            );
         }
 
         ("vertical-align", _) => {
@@ -1730,11 +1782,25 @@ pub fn apply_declaration(
         }
 
         ("clip-path", _) => {
-            container_style.clip_path = parse_clip_path(name, value, text_flow_style)?;
+            apply_property!(
+                clip_path,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                parse_clip_path(name, value, text_flow_style)?
+            );
         }
 
         ("transform", _) => {
-            container_style.transform = parse_transform(name, value, style, text_flow_style);
+            apply_property!(
+                transform,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                parse_transform(name, value, style, text_flow_style)
+            );
         }
 
         ("border-style", v) => {
@@ -1965,15 +2031,14 @@ pub fn apply_declaration(
             );
         }
         ("object-position", _) => {
-            // Unlike background-position, object-position is inherited and
-            // only accepts a single position.
-            container_style.object_position = match value {
-                CssValue::Keyword(k) if k == "initial" => DEFAULT_CONTAINER_STYLE.object_position,
-                CssValue::Keyword(k) if k == "inherit" || k == "unset" => {
-                    parent_container_style.object_position
-                }
-                _ => super::background::parse_object_position(value, text_flow_style.font_size)?,
-            };
+            apply_property!(
+                object_position,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                super::background::parse_object_position(value, text_flow_style.font_size)?
+            );
         }
 
         /* ======================
@@ -2410,11 +2475,25 @@ pub fn apply_declaration(
         }
 
         ("column-gap", _) => {
-            style.column_gap = resolve_css_len_auto(name, value, text_flow_style)?;
+            apply_property!(
+                column_gap,
+                style,
+                parent_style,
+                DEFAULT_STYLE,
+                value,
+                resolve_css_len_auto(name, value, text_flow_style)?
+            );
         }
 
         ("row-gap", _) => {
-            style.row_gap = resolve_css_len_auto(name, value, text_flow_style)?;
+            apply_property!(
+                row_gap,
+                style,
+                parent_style,
+                DEFAULT_STYLE,
+                value,
+                resolve_css_len_auto(name, value, text_flow_style)?
+            );
         }
 
         /* ======================
@@ -2433,6 +2512,15 @@ pub fn apply_declaration(
             // A shorthand resets every longhand it covers, so the areas are
             // overwritten even when the value names none.
             let template = parse_grid_template(value, text_flow_style)?;
+
+            style.grid_template_rows = template.rows;
+            style.grid_template_columns = template.columns;
+            style.grid_template_areas = template.areas;
+        }
+
+        ("grid", _) => {
+            // A shorthand resets every longhand it covers.
+            let template = parse_grid(value, text_flow_style)?;
 
             style.grid_template_rows = template.rows;
             style.grid_template_columns = template.columns;

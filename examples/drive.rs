@@ -357,6 +357,7 @@ impl Probe {
             FetchKind::JavaScript { .. } => "js-fetch",
             FetchKind::Iframe { .. } => "iframe",
             FetchKind::CssImport { .. } => "css-import",
+            FetchKind::JsModule { .. } => "js-module",
         };
         self.bump(label);
 
@@ -480,6 +481,20 @@ impl Probe {
                 Err(e) => self.wv.on_js_fetch_failed(request_id, e.to_string()),
             },
             FetchKind::Iframe { dom_id } => self.wv.on_iframe_fetch_failed(dom_id),
+            FetchKind::JsModule { request_id } => {
+                match self.core.fetch_request_blocking(&NetworkRequest {
+                    url: url.to_string(),
+                    method: "GET".to_string(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }) {
+                    Ok(r) => self.wv.on_module_fetched(
+                        request_id,
+                        String::from_utf8_lossy(&r.body).to_string(),
+                    ),
+                    Err(e) => self.wv.on_module_fetch_failed(request_id, e.to_string()),
+                }
+            }
         }
     }
 
@@ -543,8 +558,10 @@ impl Probe {
         let mut external = 0;
         for script in &self.wv.classic_scripts {
             match script {
-                ClassicScript::Inline(_) => inline += 1,
-                ClassicScript::External { .. } => external += 1,
+                ClassicScript::Inline(_) | ClassicScript::InlineModule { .. } => inline += 1,
+                ClassicScript::External { .. } | ClassicScript::ExternalModule { .. } => {
+                    external += 1
+                }
             }
         }
         (inline, external)

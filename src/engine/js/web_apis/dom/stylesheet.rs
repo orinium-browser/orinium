@@ -94,9 +94,9 @@ fn edit_rules<const INSERT: bool>(vm: &mut VM, args: Vec<JSValue>) -> JSResult<J
             "IndexSizeError",
         ));
     }
-    let new_len;
+
     let mut rules = rules.borrow_mut();
-    if INSERT {
+    let new_len = if INSERT {
         let rule = args
             .get(1)
             .and_then(JSValue::as_string)
@@ -107,15 +107,15 @@ fn edit_rules<const INSERT: bool>(vm: &mut VM, args: Vec<JSValue>) -> JSResult<J
             rules.set_index(i + 1, value);
         }
         rules.set_index(index, rule);
-        new_len = len + 1;
+        len + 1
     } else {
         for i in index + 1..len {
             let value = rules.get_index(i);
             rules.set_index(i - 1, value);
         }
         rules.delete_index(len - 1);
-        new_len = len - 1;
-    }
+        len - 1
+    };
     rules.set("length".into(), JSValue::from_number(new_len as f64));
     let owner = sheet.borrow().get("ownerNode");
     if let Some(node) = dom_node(vm, &owner)

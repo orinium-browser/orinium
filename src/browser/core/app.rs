@@ -458,7 +458,12 @@ impl BrowserHost for BrowserApp {
         self.default_window_title.clone()
     }
 
-    fn open_window(&mut self, window_id: WindowId, geometry: WindowGeometry) {
+    fn open_window(
+        &mut self,
+        window_id: WindowId,
+        geometry: WindowGeometry,
+        clipboard_reader: Box<dyn Fn() -> Option<String>>,
+    ) {
         // The first window shows the UI handed to `set_default_ui`; any later
         // window (Ctrl+N) starts empty.
         let root_ui = self
@@ -466,6 +471,11 @@ impl BrowserHost for BrowserApp {
             .take()
             .unwrap_or_else(|| BrowserUi::with_tab(super::Tab::default()));
         self.open_window_with_ui(window_id, geometry, root_ui);
+        // Wire the clipboard reader onto the freshly registered UI so Ctrl+V
+        // paste works in focused text fields.
+        if let Some(ui) = self.windows.get_mut(&window_id) {
+            ui.set_clipboard_reader(clipboard_reader);
+        }
     }
 
     fn has_pending_default_window(&self) -> bool {

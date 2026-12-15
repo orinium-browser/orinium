@@ -281,8 +281,77 @@ pub(crate) fn intl_date_time_format_constructor(
     Ok(JSValue::undefined())
 }
 
-pub(crate) fn intl_date_time_format_format(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_string("1/1/1970".to_string()))
+pub(crate) fn intl_date_time_format_format(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    // `format(date)` must validate the date like a real engine: an invalid
+    // time value (NaN) throws RangeError, a valid one formats from its
+    // epoch milliseconds. Previously this returned a fixed "1/1/1970"
+    // without inspecting the argument, which masked invalid dates and
+    // produced wrong text for valid ones.
+    let input = args
+        .get(1)
+        .filter(|v| !v.is_undefined())
+        .cloned()
+        .unwrap_or_else(|| JSValue::from_number(vm_now_ms()));
+    let milliseconds = if let Some(object) = input.as_object() {
+        // Read the engine's internal time slot (with prototype walk via the
+        // ordinary property lookup) so subclass instances wrapped by
+        // Svelte's reactive Date forward correctly.
+        let value = object.borrow().get("__date_value__");
+        if value.kind() == pixi_byte::value::jsvalue::JsValueKind::Number {
+            value.as_number().unwrap_or(f64::NAN)
+        } else {
+            // Plain objects/strings without a time slot: coerce via valueOf
+            // if present, else NaN (invalid date).
+            let value_of = object.borrow().get("valueOf");
+            if value_of.kind() == pixi_byte::value::jsvalue::JsValueKind::NativeFunction
+                || value_of.kind() == pixi_byte::value::jsvalue::JsValueKind::Function
+            {
+                match vm.call(value_of, input, vec![]) {
+                    Ok(v) => v.as_number().unwrap_or(f64::NAN),
+                    Err(_) => f64::NAN,
+                }
+            } else {
+                f64::NAN
+            }
+        }
+    } else if input.kind() == pixi_byte::value::jsvalue::JsValueKind::Number {
+        input.as_number().unwrap_or(f64::NAN)
+    } else if input.kind() == pixi_byte::value::jsvalue::JsValueKind::String {
+        // `new Date(string)` coercion path is handled by the Date
+        // constructor; a bare string argument to `format` number-coerces.
+        input.to_string().trim().parse::<f64>().unwrap_or(f64::NAN)
+    } else {
+        f64::NAN
+    };
+    if !milliseconds.is_finite() {
+        return Err(JSError::RangeError("Invalid time value".to_string()));
+    }
+    Ok(JSValue::from_string(format_epoch_date(milliseconds)))
+}
+
+fn vm_now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+/// Formats epoch milliseconds as `M/D/YYYY` in UTC (the en-US numeric
+/// shape the previous stub used for the epoch). Month/day are not padded.
+fn format_epoch_date(milliseconds: f64) -> String {
+    let days = (milliseconds / 86_400_000.0).floor() as i64;
+    // Howard Hinnant's civil_from_days, matching pixi_byte's date module.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{}/{}/{}", m, d, year)
 }
 
 pub(crate) fn intl_date_time_format_to_parts(

@@ -58,7 +58,6 @@ pub(super) fn run(suite: &Suite, id: &str) -> Result<Outcome> {
     let dom = Rc::new(Parser::new("<!doctype html><meta charset=utf-8><body></body>").parse());
     let mut js = JsRuntime::new(dom);
     js.set_document_url(&url.as_str().replace(".js", ".test262-test.html"));
-    js.set_page_origin(&url.origin().ascii_serialization());
     script(
         &mut js,
         "var __orinium262=null; window.parent=window; window.test262HarnessDone=function(code, msg){__orinium262=JSON.stringify([code,msg]);};",

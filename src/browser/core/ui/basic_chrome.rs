@@ -788,6 +788,10 @@ impl Chrome for BasicChrome {
         self.dispatch_text_input(event)
     }
 
+    fn paste(&mut self, text: &str) -> ChromeAction {
+        self.dispatch_text_input(InputTextEvent::Paste(text.to_string()))
+    }
+
     fn on_devtools_response(&mut self, id: u64, result: String) {
         self.debug_pane.on_devtools_response(id, result);
     }

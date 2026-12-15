@@ -288,6 +288,18 @@ pub(crate) fn make_node_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSObje
         JSValue::from_native_function(clone_node),
     );
     prototype.set(
+        "before".to_string(),
+        JSValue::from_native_function(node_before),
+    );
+    prototype.set(
+        "after".to_string(),
+        JSValue::from_native_function(node_after),
+    );
+    prototype.set(
+        "replaceWith".to_string(),
+        JSValue::from_native_function(node_replace_with),
+    );
+    prototype.set(
         "dispatchEvent".to_string(),
         JSValue::from_native_function(element_dispatch_event),
     );
@@ -560,6 +572,10 @@ pub(crate) fn make_element(
     obj.define_property(
         "innerHTML".to_string(),
         accessor_property(get_inner_html, set_inner_html),
+    );
+    obj.define_property(
+        "outerHTML".to_string(),
+        read_only_accessor_property(get_outer_html),
     );
     obj.define_property(
         "parentNode".to_string(),
@@ -1264,14 +1280,133 @@ pub(crate) fn append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
 
 fn element_append(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let receiver = args.first().cloned().unwrap_or(JSValue::undefined());
-    for value in args.into_iter().skip(1) {
-        let child = if dom_node(vm, &value).is_some() {
-            value
-        } else {
-            create_text_node(vm, vec![JSValue::undefined(), value])?
-        };
-        append_child(vm, vec![receiver.clone(), child])?;
+    insert_nodes(vm, &receiver, None, args.into_iter().skip(1))
+}
+
+/// Converts a `Node` or a string to a node. Strings become text nodes.
+pub(crate) fn to_node(vm: &mut VM, value: JSValue) -> JSResult<JSValue> {
+    if dom_node(vm, &value).is_some() {
+        Ok(value)
+    } else {
+        create_text_node(vm, vec![JSValue::undefined(), value])
     }
+}
+
+/// The single insertion routine behind `append`, `prepend`, `before`, `after`
+/// and `replaceWith`.
+///
+/// `before` is the node to insert in front of, or `None` to append. Strings in
+/// `nodes` are converted with [`to_node`].
+pub(crate) fn insert_nodes(
+    vm: &mut VM,
+    parent: &JSValue,
+    before: Option<&JSValue>,
+    nodes: impl IntoIterator<Item = JSValue>,
+) -> JSResult<JSValue> {
+    if dom_node(vm, parent).is_none() {
+        return Ok(JSValue::undefined());
+    }
+    for value in nodes {
+        // A DocumentFragment is not inserted itself: its children move in
+        // order and the fragment is left empty. Svelte 5 inserts whole
+        // fragments with `before()`/`append()`, so missing this left the
+        // rendered content inside a detached fragment.
+        if let Some(fragment) = dom_node(vm, &value)
+            .filter(|node| matches!(node.borrow().value, HtmlNodeType::DocumentFragment))
+        {
+            let children: Vec<_> = fragment.borrow().children().to_vec();
+            for child in children {
+                let Some(child_value) = expose_node(vm, Rc::clone(&child)) else {
+                    continue;
+                };
+                let mut args = vec![parent.clone(), child_value];
+                if let Some(before) = before {
+                    args.push(before.clone());
+                } else {
+                    args.push(JSValue::null());
+                }
+                insert_before(vm, args)?;
+            }
+            continue;
+        }
+        let child = to_node(vm, value)?;
+        let mut args = vec![parent.clone(), child];
+        if let Some(before) = before {
+            args.push(before.clone());
+        } else {
+            args.push(JSValue::null());
+        }
+        insert_before(vm, args)?;
+    }
+    Ok(JSValue::undefined())
+}
+
+/// `node.before(...nodes)` — inserts nodes before this node.
+fn node_before(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let Some(node) = dom_node(vm, &this) else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(parent) = node.borrow().parent() else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(parent_value) = expose_node(vm, parent) else {
+        return Ok(JSValue::undefined());
+    };
+    insert_nodes(vm, &parent_value, Some(&this), args.into_iter().skip(1))
+}
+
+/// `node.after(...nodes)` — inserts nodes after this node.
+fn node_after(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let Some(node) = dom_node(vm, &this) else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(parent) = node.borrow().parent() else {
+        return Ok(JSValue::undefined());
+    };
+    // The reference is the next sibling; multiple nodes insert before it in
+    // argument order, which places them all after `this`.
+    let reference = {
+        let children = parent.borrow().children().to_vec();
+        children
+            .iter()
+            .position(|child| Rc::ptr_eq(child, &node))
+            .and_then(|index| children.get(index + 1).cloned())
+    };
+    let Some(parent_value) = expose_node(vm, parent) else {
+        return Ok(JSValue::undefined());
+    };
+    match reference {
+        Some(reference) => {
+            let Some(reference_value) = expose_node(vm, reference) else {
+                return Ok(JSValue::undefined());
+            };
+            insert_nodes(
+                vm,
+                &parent_value,
+                Some(&reference_value),
+                args.into_iter().skip(1),
+            )
+        }
+        None => insert_nodes(vm, &parent_value, None, args.into_iter().skip(1)),
+    }
+}
+
+/// `node.replaceWith(...nodes)` — inserts nodes before this node, then removes it.
+fn node_replace_with(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let Some(node) = dom_node(vm, &this) else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(parent) = node.borrow().parent() else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(parent_value) = expose_node(vm, parent) else {
+        return Ok(JSValue::undefined());
+    };
+    insert_nodes(vm, &parent_value, Some(&this), args.into_iter().skip(1))?;
+    remove_child(vm, vec![parent_value, this])?;
     Ok(JSValue::undefined())
 }
 
@@ -3032,7 +3167,7 @@ fn get_iframe_content_document(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVa
     let (document_url, origin, permissions) = with_host(vm, |host| {
         let resolved = resolved_iframe_url(&host.document_url, &src).unwrap_or_else(|| src.clone());
         (
-            host.document_url.clone(),
+            host.document_url.as_str().to_string(),
             Origin::from_url_string(&resolved),
             host.permissions.for_child_frame(&resolved),
         )
@@ -4516,13 +4651,33 @@ pub(crate) fn get_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     ))
 }
 
-pub(crate) fn set_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+/// `element.outerHTML` — serializes the element itself and its children.
+pub(crate) fn get_outer_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::null());
+    };
+    Ok(JSValue::from_string(serialize_html_node(&node)))
+}
+
+pub(crate) fn set_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let Some(mut node) = dom_node(vm, &this) else {
         return Ok(JSValue::undefined());
     };
+    // `template.innerHTML` writes into the template's `content` fragment, not
+    // into the template element's own children.
+    if node.borrow().value.tag_name() == Some("template") {
+        let content = get_template_content(vm, vec![this])?;
+        let Some(fragment) = dom_node(vm, &content) else {
+            return Ok(JSValue::undefined());
+        };
+        node = fragment;
+    }
     if !matches!(
         node.borrow().value,
-        HtmlNodeType::Element { .. } | HtmlNodeType::ShadowRoot { .. }
+        HtmlNodeType::Element { .. }
+            | HtmlNodeType::ShadowRoot { .. }
+            | HtmlNodeType::DocumentFragment
     ) {
         return Ok(JSValue::undefined());
     }
@@ -4542,19 +4697,15 @@ pub(crate) fn set_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     }
     node.borrow_mut().clear_children();
 
+    // `innerHTML` is fragment parsing, not document parsing: parsing as a
+    // document wrapped the markup in implied html/head/body and dropped
+    // whitespace-only text nodes, which shifted Svelte's counted
+    // `nextSibling` steps between comment anchors onto the wrong nodes.
     let mut parser = HtmlParser::new(&html);
-    let fragment = parser.parse();
-    if let Some(head) = fragment.get_elements_by_tag_name("head").into_iter().next() {
-        let children = head.borrow().children().to_vec();
-        for child in children {
-            TreeNode::append_child(&node, child);
-        }
-    }
-    if let Some(body) = fragment.get_elements_by_tag_name("body").into_iter().next() {
-        let children = body.borrow().children().to_vec();
-        for child in children {
-            TreeNode::append_child(&node, child);
-        }
+    let fragment = parser.parse_fragment();
+    let children = fragment.root.borrow().children().to_vec();
+    for child in children {
+        TreeNode::append_child(&node, child);
     }
     // `innerHTML` markup is parsed into elements that have no class yet; on a
     // connected element they are upgraded and connected here, like the parser's
@@ -4573,6 +4724,50 @@ fn reflected_string_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSRes
     };
     let value = node.borrow().value.get_attr(name).unwrap_or("").to_string();
     Ok(JSValue::from_string(value))
+}
+
+/// `href` and `src` reflect absolute URLs, as browsers do.
+///
+/// Sites compare `<link>.href` with `new URL(dep, import.meta.url).href` to
+/// decide whether a stylesheet or preload is already in the document, so a raw
+/// attribute value here makes them append duplicate `<link>` elements and wait
+/// on `load` events that never come.
+fn reflected_url_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::from_string(String::new()));
+    };
+    let raw = node
+        .borrow()
+        .value
+        .get_attr(name)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if raw.is_empty() {
+        return Ok(JSValue::from_string(String::new()));
+    }
+    let base = with_host(vm, |host| {
+        let document_url = host.document_url.as_str().to_string();
+        let base_href = host
+            .dom
+            .query_selector_all("base")
+            .into_iter()
+            .find_map(|node| node.borrow().value.get_attr("href").map(str::to_string));
+        match base_href {
+            Some(href) => url::Url::parse(&document_url)
+                .and_then(|base| base.join(&href))
+                .map(|url| url.to_string())
+                .unwrap_or(document_url),
+            None => document_url,
+        }
+    })
+    .unwrap_or_default();
+    let resolved = url::Url::parse(&base)
+        .ok()
+        .and_then(|base| base.join(&raw).ok())
+        .map(|url| url.to_string())
+        .unwrap_or(raw);
+    Ok(JSValue::from_string(resolved))
 }
 
 fn set_reflected_string_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
@@ -5035,8 +5230,21 @@ macro_rules! reflected_string_accessors {
     };
 }
 
-reflected_string_accessors!(get_element_src, set_element_src, "src");
-reflected_string_accessors!(get_element_href, set_element_href, "href");
+fn get_element_src(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    reflected_url_property(vm, &args, "src")
+}
+
+fn set_element_src(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    set_reflected_string_property(vm, &args, "src")
+}
+
+fn get_element_href(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    reflected_url_property(vm, &args, "href")
+}
+
+fn set_element_href(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    set_reflected_string_property(vm, &args, "href")
+}
 reflected_string_accessors!(get_element_rel, set_element_rel, "rel");
 reflected_string_accessors!(get_meta_content, set_meta_content, "content");
 reflected_string_accessors!(get_element_charset, set_element_charset, "charset");

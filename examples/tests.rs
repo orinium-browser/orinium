@@ -8,7 +8,10 @@ use orinium_browser::{
             HtmlNodeType,
             parser::{ClassicScriptExecution, DomTree, Parser as HtmlParser},
         },
-        js::{JsRuntime, missing_api_detector},
+        js::{
+            JsFetchResponse, JsRuntime, ModuleFetcher, loader::DocumentScriptRunner,
+            missing_api_detector,
+        },
         layouter::{
             InheritedCss, build_layout_and_info, constrain_auto_grid_track_items,
             correct_atomic_inline_spacing_with_info,
@@ -33,7 +36,100 @@ use anyhow::Result;
 use std::{env, rc::Rc, sync::Arc};
 use ui_layout::{LayoutBox, LayoutChild, LayoutEngine, LayoutNode};
 
+/// Fetches script and module source synchronously through the browser network
+/// stack. The headless harnesses are single-threaded, so a blocking fetch is
+/// the correct shape here.
+struct NetworkScriptFetcher {
+    loader: std::rc::Rc<BrowserResourceLoader>,
+}
+
+impl ModuleFetcher for NetworkScriptFetcher {
+    fn fetch(&mut self, url: &str) -> Result<String, String> {
+        let url: url::Url = url
+            .parse()
+            .map_err(|error| format!("invalid script URL {url:?}: {error}"))?;
+        let response = self
+            .loader
+            .fetch_blocking(url.clone())
+            .map_err(|error| format!("script fetch failed: {error} url={}", url.as_str()))?;
+        Ok(String::from_utf8_lossy(&response.body).to_string())
+    }
+}
+
+/// Dispatches the `fetch()` calls a document's scripts made. The headless
+/// harness has no browser thread to do it, so the dump/test commands resolve
+/// them synchronously through the same loader that fetched the scripts.
+fn pump_fetches(runtime: &mut JsRuntime, loader: &BrowserResourceLoader) {
+    loop {
+        let requests = runtime.take_fetch_requests();
+        if requests.is_empty() {
+            break;
+        }
+        for request in requests {
+            let Ok(url) = request.url.parse() else {
+                continue;
+            };
+            match loader.fetch_blocking(url) {
+                Ok(response) => runtime.resolve_fetch(
+                    request.id,
+                    JsFetchResponse {
+                        url: response.url,
+                        status: response.status.as_u16(),
+                        status_text: response.status_text,
+                        redirected: false,
+                        body: response.body,
+                        headers: response.headers,
+                    },
+                ),
+                Err(error) => log::info!("fetch failed for {}: {error}", request.url),
+            }
+        }
+    }
+
+    // `<link>` resources: stylesheets and module preloads load as soon as the
+    // element is in the document. The host fetches them here and the runtime
+    // queues the element's load/error event as a later task.
+    for link in runtime.take_link_loads() {
+        let wanted = matches!(link.rel.as_str(), "stylesheet" | "modulepreload");
+        if !wanted {
+            continue;
+        }
+        let result = link
+            .url
+            .parse()
+            .ok()
+            .and_then(|url| loader.fetch_blocking(url).ok());
+        match result {
+            Some(response) => {
+                let source = String::from_utf8_lossy(&response.body).to_string();
+                runtime.complete_link_load(link.dom_id, &link.rel, &link.url, true, Some(source));
+            }
+            None => {
+                runtime.complete_link_load(link.dom_id, &link.rel, &link.url, false, None);
+            }
+        }
+    }
+    runtime.run_link_events();
+}
+
 fn main() -> Result<()> {
+    // JS execution recurses natively per JS frame (the bytecode interpreter
+    // is one large match), and deep component trees (e.g. a Svelte app)
+    // exceed both the default 8 MiB main-thread stack and pixi_byte's old
+    // 256-frame call-depth guard. Run the harness on a thread with a large
+    // stack so the VM's own depth guard (2048) is the limiting factor.
+    let child = std::thread::Builder::new()
+        .name("orinium-tests".to_string())
+        .stack_size(512 * 1024 * 1024)
+        .spawn(run)
+        .expect("failed to spawn test harness thread");
+    match child.join() {
+        Ok(result) => result,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn run() -> Result<()> {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
@@ -244,24 +340,109 @@ fn main() -> Result<()> {
 
                     let parsed_url: url::Url = raw_url.parse()?;
                     let net = NetworkCore::new().expect("Failed to create NetworkCore instansce");
-                    let loader = BrowserResourceLoader::with_network(net);
+                    let loader = Rc::new(BrowserResourceLoader::with_network(net));
                     let resp = loader
-                        .fetch_blocking(parsed_url)
+                        .fetch_blocking(parsed_url.clone())
                         .expect("Failed to fetch URL");
                     let html = String::from_utf8_lossy(&resp.body).to_string();
 
                     let mut parser = HtmlParser::new(&html);
                     let dom = Rc::new(parser.parse());
 
-                    // Run inline scripts so DOM mutations are inspectable.
+                    // Run the document's scripts in browser order, including
+                    // module scripts and dynamic imports.
                     let mut js_runtime = JsRuntime::new(Rc::clone(&dom));
-                    for script in dom.collect_inline_scripts() {
-                        js_runtime.run_script(&script, Some("inline script"));
+                    js_runtime.set_document_url(parsed_url.as_str());
+                    let runner = DocumentScriptRunner::new(
+                        dom.collect_scripts(),
+                        parsed_url.to_string(),
+                        Box::new(NetworkScriptFetcher {
+                            loader: Rc::clone(&loader),
+                        }),
+                    );
+                    if let Err(error) = runner.run(&mut js_runtime) {
+                        eprintln!("script runner failed: {error}");
+                    }
+                    // Pump fetches, timers/rAF and microtasks so SvelteKit's
+                    // async boot can replace the shell before the tree is
+                    // dumped.
+                    pump_fetches(&mut js_runtime, &loader);
+                    for _ in 0..50 {
+                        let ran_timers = js_runtime.run_due_timers();
+                        pump_fetches(&mut js_runtime, &loader);
+                        js_runtime.settle();
+                        if !ran_timers {
+                            // Give 16ms animation-frame timers a chance to
+                            // become due.
+                            std::thread::sleep(std::time::Duration::from_millis(16));
+                        }
+                    }
+                    js_runtime.dispatch_window_load();
+                    for _ in 0..50 {
+                        let ran_timers = js_runtime.run_due_timers();
+                        pump_fetches(&mut js_runtime, &loader);
+                        js_runtime.settle();
+                        if !ran_timers {
+                            // Give 16ms animation-frame timers a chance to
+                            // become due.
+                            std::thread::sleep(std::time::Duration::from_millis(16));
+                        }
                     }
 
                     println!("DOM Tree:\n{}", dom);
                 } else {
                     eprintln!("Please provide a URL for dump_domnode test.");
+                }
+            }
+            "probe_js" => {
+                if args.len() >= 4 {
+                    let raw_url = &args[2];
+                    let script = args[3..].join(" ");
+                    let parsed_url: url::Url = raw_url.parse()?;
+                    let net = NetworkCore::new().expect("Failed to create NetworkCore instance");
+                    let loader = Rc::new(BrowserResourceLoader::with_network(net));
+                    let resp = loader
+                        .fetch_blocking(parsed_url.clone())
+                        .expect("Failed to fetch URL");
+                    let html = String::from_utf8_lossy(&resp.body).to_string();
+                    let mut parser = HtmlParser::new(&html);
+                    let dom = Rc::new(parser.parse());
+                    let mut js_runtime = JsRuntime::new(Rc::clone(&dom));
+                    js_runtime.set_document_url(parsed_url.as_str());
+                    let runner = DocumentScriptRunner::new(
+                        dom.collect_scripts(),
+                        parsed_url.to_string(),
+                        Box::new(NetworkScriptFetcher {
+                            loader: Rc::clone(&loader),
+                        }),
+                    );
+                    if let Ok(pre) = std::env::var("ORINIUM_PRE_SCRIPT") {
+                        js_runtime.eval_value(&pre);
+                    }
+                    if let Err(error) = runner.run(&mut js_runtime) {
+                        eprintln!("script runner failed: {error}");
+                    }
+                    for _ in 0..60 {
+                        js_runtime.run_due_timers();
+                        pump_fetches(&mut js_runtime, &loader);
+                        js_runtime.settle();
+                    }
+                    let first = js_runtime.eval_value(&script);
+                    for _ in 0..200 {
+                        js_runtime.run_due_timers();
+                        pump_fetches(&mut js_runtime, &loader);
+                        js_runtime.settle();
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    let after = js_runtime.eval_value("window.__probe");
+                    println!("probe first: {first}");
+                    println!("probe after: {after}");
+                    println!(
+                        "probe body text len: {}",
+                        js_runtime.eval_value("document.body.textContent.length")
+                    );
+                } else {
+                    eprintln!("usage: probe_js URL SCRIPT");
                 }
             }
             "dump_layoutnode" => {
@@ -988,7 +1169,7 @@ fn build_layout_info_inner(
     let parsed_url: url::Url = raw_url.parse()?;
 
     let net = NetworkCore::new().expect("Failed to create NetworkCore instansce");
-    let loader = BrowserResourceLoader::with_network(net);
+    let loader = Rc::new(BrowserResourceLoader::with_network(net));
     let resp = loader
         .fetch_blocking(parsed_url.clone())
         .expect("Failed to fetch URL");
@@ -997,30 +1178,42 @@ fn build_layout_info_inner(
     let mut parser = HtmlParser::new(&html);
     let dom = Rc::new(parser.parse());
 
-    // Run inline scripts so layout dumps reflect JS mutations.
+    // Run the document's scripts in browser order so layout dumps reflect JS
+    // mutations, including module scripts and dynamic imports.
     let mut js_runtime = JsRuntime::new(Rc::clone(&dom));
     js_runtime.set_document_url(parsed_url.as_str());
-    for script in dom.collect_inline_scripts() {
-        js_runtime.run_script(&script, Some("inline script"));
+    let runner = DocumentScriptRunner::new(
+        dom.collect_scripts(),
+        parsed_url.to_string(),
+        Box::new(NetworkScriptFetcher {
+            loader: Rc::clone(&loader),
+        }),
+    );
+    if let Err(error) = runner.run(&mut js_runtime) {
+        eprintln!("script runner failed: {error}");
     }
-    js_runtime.dispatch_dom_content_loaded();
     // Pump the JS event loop so async-bootstrapped SPAs (setTimeout /
     // Promise / requestAnimationFrame based) mutate the DOM before layout.
     // Mirrors what the live webview does over multiple frames, but in a
     // bounded one-shot pass for the dump path.
+    pump_fetches(&mut js_runtime, &loader);
     for _ in 0..50 {
         let ran_timers = js_runtime.run_due_timers();
-        js_runtime.drain_microtasks();
+        pump_fetches(&mut js_runtime, &loader);
+        js_runtime.settle();
         if !ran_timers {
-            break;
+            // Give 16ms animation-frame timers a chance to become due.
+            std::thread::sleep(std::time::Duration::from_millis(16));
         }
     }
     js_runtime.dispatch_window_load();
     for _ in 0..50 {
         let ran_timers = js_runtime.run_due_timers();
-        js_runtime.drain_microtasks();
+        pump_fetches(&mut js_runtime, &loader);
+        js_runtime.settle();
         if !ran_timers {
-            break;
+            // Give 16ms animation-frame timers a chance to become due.
+            std::thread::sleep(std::time::Duration::from_millis(16));
         }
     }
     // Script-initiated top-level navigations (anti-bot challenge pages):
@@ -1774,11 +1967,6 @@ fn run_webcompat_depth(raw_url: &str, depth: usize) -> Result<()> {
     }
     let mut js = JsRuntime::new(Rc::clone(&dom));
     js.set_document_url(parsed_url.as_str());
-    js.set_page_origin(&format!(
-        "{}://{}",
-        parsed_url.scheme(),
-        parsed_url.host_str().unwrap_or("")
-    ));
     js.run_script(WEBCOMPAT_COLLECTOR, None);
     missing_api_detector::install_missing_api_report(&mut js);
 
@@ -2134,7 +2322,7 @@ fn print_js_stmt(stmt: &pixi_byte::parser::Statement, indent: usize) {
     let pad = "  ".repeat(indent);
     match stmt {
         Statement::Empty => println!("{pad}Empty"),
-        Statement::Block(body) => {
+        Statement::Block(body) | Statement::DeclarationList(body) => {
             println!("{pad}Block");
             print_js_body(body, indent + 1);
         }
@@ -3073,10 +3261,7 @@ fn run_hit_test_audit(
 
     let total = points.len();
     println!("\nsampled points: {total}");
-    println!(
-        "{:<22} {:>8} {:>8}  {}",
-        "class", "points", "share", "meaning"
-    );
+    println!("{:<22} {:>8} {:>8}  meaning", "class", "points", "share");
     for class in AuditClass::ALL {
         let count = *counts.get(class.name()).unwrap_or(&0);
         let meaning = match class {

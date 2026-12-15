@@ -26,8 +26,13 @@ pub use devtools::JsDevToolsRequest;
 pub use processor::{JsProcessor, JsTask, JsTaskResult};
 
 mod common;
+mod document_url;
+pub mod loader;
+pub(crate) mod module;
 pub(crate) mod runtime;
 mod trace;
+pub use document_url::DocumentUrl;
+pub use module::{ChannelModuleFetcher, ImportMap, JsModuleFetchRequest, ModuleFetcher, ModuleMap};
 pub use trace::{JsActiveTrace, JsTraceBatch, JsTraceEvent, JsTraceKind};
 pub(crate) mod web_apis;
 pub use web_apis::missing_api_detector;
@@ -65,11 +70,11 @@ pub(crate) struct JsFetchCapability {
 /// A fetch request waiting to be dispatched by the browser network layer.
 #[derive(Debug)]
 pub struct JsFetchRequest {
-    pub(crate) id: u64,
-    pub(crate) url: String,
-    pub(crate) method: String,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) body: Vec<u8>,
+    pub id: u64,
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 /// An `<iframe src="...">` whose content has to be fetched and parsed.
@@ -89,6 +94,19 @@ pub struct IframeContentSnapshot {
     pub iframe_dom_id: u64,
     /// The iframe's content document tree, serialized as a movable snapshot.
     pub content: DomSnapshot,
+}
+
+/// An error from a script, module, promise reaction or event handler.
+///
+/// The browser layer converts these into `window.onerror` and
+/// `unhandledrejection` events; the runtime never does that conversion itself.
+#[derive(Debug, Clone)]
+pub struct JsErrorReport {
+    pub message: String,
+    /// Source URL of the code that failed, when known.
+    pub source: Option<String>,
+    /// True when the error came from a rejected promise nobody handled.
+    pub unhandled_rejection: bool,
 }
 
 /// A script element inserted by JavaScript after the initial HTML parse.
@@ -196,6 +214,8 @@ pub struct JsHost {
     pub(crate) element_constructor: Rc<RefCell<JSObject>>,
     pub(crate) node_prototype: Option<Rc<RefCell<JSObject>>>,
     pub(crate) fragment_prototype: Option<Rc<RefCell<JSObject>>>,
+    pub(crate) text_prototype: Option<Rc<RefCell<JSObject>>>,
+    pub(crate) comment_prototype: Option<Rc<RefCell<JSObject>>>,
     /// `ShadowRoot` interface prototype assigned to exposed shadow-root
     /// wrappers so `instanceof ShadowRoot` holds.
     pub(crate) shadow_root_prototype: Option<Rc<RefCell<JSObject>>>,
@@ -259,12 +279,24 @@ pub struct JsHost {
     /// settles or aborts.
     pub(crate) fetch_signals: HashMap<u64, Rc<RefCell<JSObject>>>,
     pub(crate) xhr_requests: HashMap<u64, Rc<RefCell<JSObject>>>,
-    pub(crate) constructing_fetch_capability: Option<JsFetchCapability>,
     pub(crate) devtools_requests: Vec<JsDevToolsRequest>,
     pub(crate) devtools_capabilities: HashMap<u64, devtools::JsDevToolsCapability>,
     pub(crate) constructing_devtools_capability: Option<devtools::JsDevToolsCapability>,
     pub(crate) next_devtools_id: u64,
     pub(crate) console_results: Vec<(u64, String)>,
+    /// Errors waiting for the browser layer to turn into `onerror` /
+    /// `unhandledrejection` events.
+    pub(crate) reported_errors: Vec<JsErrorReport>,
+    /// Dynamic `import()` calls waiting for their module graph.
+    pub(crate) pending_module_imports: Vec<module::ModuleImportRequest>,
+    /// Host-created promises (module imports, fetches) kept for diagnostics so
+    /// the harness can name a promise that never settles.
+    pub(crate) tracked_promises: Vec<(String, JSValue)>,
+    /// `<link>` elements whose resource fetch has already been handed to the
+    /// host, keyed by DOM id.
+    pub(crate) link_loads_started: HashSet<u64>,
+    /// Finished link loads waiting for their `load`/`error` event task.
+    pub(crate) link_events: Vec<(u64, bool)>,
     /// Registered custom element definitions keyed by lowercase tag name.
     pub(crate) custom_elements: HashMap<String, CustomElementDefinition>,
     /// Shadow root associations: host_dom_id -> shadow_root_dom_id.
@@ -281,9 +313,9 @@ pub struct JsHost {
     pub(crate) adopted_style_sheets: Option<JSValue>,
     /// Stable `document.fonts` (`FontFaceSet`) singleton.
     pub(crate) document_fonts: Option<Rc<RefCell<JSObject>>>,
-    pub(crate) document_url: String,
-    /// ASCII serialization of the document's origin (`"null"` when opaque).
-    pub(crate) origin: String,
+    pub(crate) document_url: DocumentUrl,
+    /// Value exposed by `history.state`; updated by `pushState`/`replaceState`.
+    pub(crate) history_state: JSValue,
     /// Effective capabilities of the top-level document, inherited by any child
     /// frame. Defaults to no capabilities until the browser sets them.
     pub(crate) permissions: Permissions,
@@ -347,6 +379,19 @@ impl JsHost {
 pub struct JsRuntime {
     engine: pixi_byte::JSEngine,
     needs_redraw: Rc<Cell<bool>>,
+    /// Module records, fetch configuration and import map.
+    module_map: ModuleMap,
+    /// Evaluated module namespaces keyed by resolved URL.
+    module_namespaces: HashMap<String, JSValue>,
+    /// Stylesheet sources fetched through `<link rel=stylesheet>`, keyed by URL.
+    loaded_stylesheets: HashMap<String, String>,
+}
+
+/// One `<link>` resource the host still has to fetch.
+pub struct JsLinkLoad {
+    pub dom_id: u64,
+    pub url: String,
+    pub rel: String,
 }
 
 impl JsRuntime {
@@ -367,6 +412,8 @@ impl JsRuntime {
             element_constructor,
             node_prototype: None,
             fragment_prototype: None,
+            text_prototype: None,
+            comment_prototype: None,
             shadow_root_prototype: None,
             slot_prototype: None,
             document: None,
@@ -396,12 +443,16 @@ impl JsRuntime {
             fetch_urls: HashMap::new(),
             fetch_signals: HashMap::new(),
             xhr_requests: HashMap::new(),
-            constructing_fetch_capability: None,
             devtools_requests: Vec::new(),
             devtools_capabilities: HashMap::new(),
             constructing_devtools_capability: None,
             next_devtools_id: 0,
             console_results: Vec::new(),
+            reported_errors: Vec::new(),
+            pending_module_imports: Vec::new(),
+            tracked_promises: Vec::new(),
+            link_loads_started: HashSet::new(),
+            link_events: Vec::new(),
             custom_elements: HashMap::new(),
             shadow_roots: HashMap::new(),
             local_storage: HashMap::new(),
@@ -410,8 +461,8 @@ impl JsRuntime {
             current_script_dom_id: None,
             adopted_style_sheets: None,
             document_fonts: None,
-            document_url: "about:blank".to_string(),
-            origin: "null".to_string(),
+            document_url: DocumentUrl::default(),
+            history_state: JSValue::null(),
             permissions: Permissions::none(),
             viewport: (800.0, 600.0),
             layout_metrics: HashMap::new(),
@@ -464,10 +515,37 @@ impl JsRuntime {
         web_apis::misc::install_misc_apis(&mut engine);
         web_apis::dom::custom_elements::install_custom_elements(&mut engine);
         web_apis::css::install_css(&mut engine);
+        module::install_dynamic_import(&mut engine);
+
+        // `structuredClone` over the value types scripts commonly pass around.
+        // DOM nodes are not cloneable here; the browser throws for those.
+        let _ = engine.eval(
+            r#"globalThis.structuredClone = function structuredClone(value) {
+                if (value === null || typeof value !== 'object') { return value; }
+                if (Array.isArray(value)) { return value.map(structuredClone); }
+                if (value instanceof Date) { return new Date(value.getTime()); }
+                if (value instanceof Map) {
+                    var map = new Map();
+                    value.forEach(function (v, k) { map.set(structuredClone(k), structuredClone(v)); });
+                    return map;
+                }
+                if (value instanceof Set) {
+                    var set = new Set();
+                    value.forEach(function (v) { set.add(structuredClone(v)); });
+                    return set;
+                }
+                var out = {};
+                Object.keys(value).forEach(function (k) { out[k] = structuredClone(value[k]); });
+                return out;
+            };"#,
+        );
 
         Self {
             engine,
             needs_redraw,
+            module_map: ModuleMap::new(),
+            module_namespaces: HashMap::new(),
+            loaded_stylesheets: HashMap::new(),
         }
     }
 
@@ -662,7 +740,11 @@ impl JsRuntime {
         let import_meta_url = label
             .filter(|label| label.starts_with("http://") || label.starts_with("https://"))
             .map(str::to_string)
-            .or_else(|| with_host(self.engine.vm(), |host| host.document_url.clone()));
+            .or_else(|| {
+                with_host(self.engine.vm(), |host| {
+                    host.document_url.as_str().to_string()
+                })
+            });
         if let Some(url) = import_meta_url {
             self.engine.vm_mut().set_import_meta_url(&url);
         }
@@ -699,8 +781,11 @@ impl JsRuntime {
             }
         }
         let stack = self.trace_error_stack(&error);
+        if let Some(error) = &error {
+            self.report_error(error.clone());
+        }
         self.end_trace(span, error, stack);
-        self.perform_microtask_checkpoint();
+        self.settle();
     }
 
     /// Evaluates a script, returning the first JS error (parse or compile
@@ -719,7 +804,7 @@ impl JsRuntime {
         let error = result.as_ref().err().map(ToString::to_string);
         let stack = self.trace_error_stack(&error);
         self.end_trace(span, error, stack);
-        self.perform_microtask_checkpoint();
+        self.settle();
         match result {
             Ok(_) => Ok(()),
             Err(err) => Err(err.to_string()),
@@ -728,7 +813,9 @@ impl JsRuntime {
 
     /// Evaluates an expression and returns its value, or `undefined` on error.
     pub fn eval_value(&mut self, source: &str) -> JSValue {
-        match self.engine.eval(source) {
+        let result = self.engine.eval(source);
+        self.settle();
+        match result {
             Ok(value) => value,
             Err(err) => {
                 log::info!("JS error evaluating {source:?}: {err}");
@@ -779,18 +866,422 @@ impl JsRuntime {
         .unwrap_or_default()
     }
 
-    /// Updates the URL exposed through the window's `location` object.
-    pub fn set_document_url(&mut self, url: &str) {
-        let _ = with_host_mut(self.engine.vm(), |host| {
-            host.document_url = url.to_string();
+    /// Sets the element exposed as `document.currentScript` while a classic
+    /// script runs. Module scripts pass `None`.
+    pub fn set_current_script(&mut self, node: Option<&NodeRef<HtmlNodeType>>) {
+        let dom_id = node.and_then(|node| {
+            with_host_mut(self.engine.vm(), |host| {
+                if let Some(dom_id) = host.dom_id_for_node(node) {
+                    return dom_id;
+                }
+                host.next_id += 1;
+                let dom_id = host.next_id;
+                host.register_ref(dom_id, node);
+                dom_id
+            })
+        });
+        with_host_mut(self.engine.vm(), |host| {
+            host.current_script_dom_id = dom_id;
         });
     }
 
-    /// Updates the serialized origin exposed through the window's
-    /// `location`/`window`/`document` objects.
-    pub fn set_page_origin(&mut self, origin: &str) {
+    /// Records a JavaScript error for the browser layer's error events.
+    ///
+    /// Every error path funnels through here: script/module evaluation,
+    /// promise reactions, timer callbacks and event handlers.
+    pub fn report_error(&mut self, message: impl Into<String>) {
+        self.report_error_kind(message, false);
+    }
+
+    /// Records an unhandled promise rejection for the browser layer.
+    pub fn report_unhandled_rejection(&mut self, message: impl Into<String>) {
+        self.report_error_kind(message, true);
+    }
+
+    fn report_error_kind(&mut self, message: impl Into<String>, unhandled_rejection: bool) {
+        let message = message.into();
+        let source = with_host(self.engine.vm(), |host| {
+            host.document_url.as_str().to_string()
+        });
+        log::info!("JS error: {message}");
         let _ = with_host_mut(self.engine.vm(), |host| {
-            host.origin = origin.to_string();
+            host.reported_errors.push(JsErrorReport {
+                message,
+                source,
+                unhandled_rejection,
+            });
+        });
+    }
+
+    /// Drains errors waiting to become `onerror` / `unhandledrejection` events.
+    pub fn take_reported_errors(&mut self) -> Vec<JsErrorReport> {
+        with_host_mut(self.engine.vm(), |host| {
+            std::mem::take(&mut host.reported_errors)
+        })
+        .unwrap_or_default()
+    }
+
+    /// Installs the module fetcher used for dependency graphs.
+    pub fn set_module_fetcher(&mut self, fetcher: Box<dyn ModuleFetcher>) {
+        self.module_map.set_fetcher(fetcher);
+    }
+
+    /// Installs the import map used to resolve bare specifiers.
+    pub fn set_import_map(&mut self, import_map: ImportMap) {
+        self.module_map.set_import_map(import_map);
+    }
+
+    /// Registers a module script whose source the caller already fetched, and
+    /// loads its dependencies through the configured fetcher.
+    pub fn import_module(&mut self, url: &str, source: &str) -> Result<(), String> {
+        self.module_map.load_root(url, source)
+    }
+
+    /// Fetches a module and its dependency graph.
+    pub fn load_module(&mut self, url: &str) -> Result<(), String> {
+        self.module_map.ensure_loaded(url)
+    }
+
+    /// Evaluates `url` and every dependency in post-order.
+    pub fn module_evaluate(&mut self, url: &str) -> Result<(), String> {
+        for module in self.module_map.evaluation_order(url) {
+            match self.module_map.record(&module).map(|record| record.state) {
+                Some(module::ModuleState::Evaluated) => continue,
+                Some(module::ModuleState::Failed) => {
+                    return Err(format!("module failed: {module}"));
+                }
+                _ => {}
+            }
+            self.evaluate_one_module(&module)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate_one_module(&mut self, url: &str) -> Result<(), String> {
+        let Some(record) = self.module_map.record(url).cloned() else {
+            return Err(format!("module not loaded: {url}"));
+        };
+
+        let imports = Rc::new(RefCell::new(JSObject::new()));
+        for (specifier, resolved) in &record.imports {
+            let namespace = self
+                .module_namespaces
+                .get(resolved)
+                .cloned()
+                .unwrap_or_else(JSValue::undefined);
+            imports.borrow_mut().set(specifier.clone(), namespace);
+        }
+        let exports = Rc::new(RefCell::new(JSObject::new()));
+        {
+            let mut global = self.engine.global_mut().borrow_mut();
+            global.set(
+                "__pixi_module_imports__".to_string(),
+                JSValue::from_object(Rc::clone(&imports)),
+            );
+            global.set(
+                "__pixi_module_exports__".to_string(),
+                JSValue::from_object(Rc::clone(&exports)),
+            );
+        }
+        let result = self.engine.eval_module_at(&record.source, Some(url));
+        if let Err(error) = result {
+            let message = format!("module {url}: {error}");
+            self.module_map.set_state(url, module::ModuleState::Failed);
+            self.report_error(message.clone());
+            return Err(message);
+        }
+
+        // `export * from` copies every enumerable export except `default`.
+        for (_, resolved) in &record.export_all {
+            let Some(namespace) = self.module_namespaces.get(resolved).cloned() else {
+                continue;
+            };
+            let Some(object) = namespace.as_object() else {
+                continue;
+            };
+            let keys = object.borrow().keys();
+            for key in keys {
+                if key == "default" {
+                    continue;
+                }
+                let value = object.borrow().get(&key);
+                exports.borrow_mut().set(key, value);
+            }
+        }
+
+        if log::log_enabled!(log::Level::Debug) {
+            let keys = exports.borrow().keys();
+            log::debug!("module evaluated: {url} exports={keys:?}");
+        }
+        self.module_namespaces
+            .insert(url.to_string(), JSValue::from_object(exports));
+        self.module_map
+            .set_state(url, module::ModuleState::Evaluated);
+        self.perform_microtask_checkpoint();
+        Ok(())
+    }
+
+    /// Runs one module script to completion, including dynamic imports that
+    /// its evaluation queues.
+    pub fn run_module_script(&mut self, url: &str, source: &str) -> Result<(), String> {
+        self.import_module(url, source)?;
+        self.module_evaluate(url)?;
+        self.settle();
+        Ok(())
+    }
+
+    fn take_module_import(&mut self) -> Option<module::ModuleImportRequest> {
+        with_host_mut(self.engine.vm(), |host| {
+            if host.pending_module_imports.is_empty() {
+                None
+            } else {
+                Some(host.pending_module_imports.remove(0))
+            }
+        })
+        .flatten()
+    }
+
+    fn has_pending_module_imports(&self) -> bool {
+        with_host(self.engine.vm(), |host| {
+            !host.pending_module_imports.is_empty()
+        })
+        .unwrap_or(false)
+    }
+
+    /// Resolves, fetches and evaluates queued dynamic imports, settling each
+    /// promise after its module graph has run.
+    pub fn pump_dynamic_imports(&mut self) {
+        for _ in 0..64 {
+            let Some(request) = self.take_module_import() else {
+                break;
+            };
+            log::debug!(
+                "dynamic import {:?} from {} (import.meta {})",
+                request.specifier,
+                request.base,
+                self.engine
+                    .vm()
+                    .global_object
+                    .borrow()
+                    .get(pixi_byte::vm::VM::IMPORT_META_GLOBAL)
+                    .as_object()
+                    .and_then(|meta| meta.borrow().get("url").as_string().map(str::to_string))
+                    .unwrap_or_default()
+            );
+            let outcome = self
+                .module_map
+                .resolve_from(&request.base, &request.specifier)
+                .and_then(|url| {
+                    self.module_map.ensure_loaded(&url)?;
+                    self.module_evaluate(&url)?;
+                    Ok(url)
+                });
+            match outcome {
+                Ok(url) => {
+                    let namespace = self
+                        .module_namespaces
+                        .get(&url)
+                        .cloned()
+                        .unwrap_or_else(JSValue::undefined);
+                    if let Err(error) =
+                        self.engine
+                            .call(request.resolve, JSValue::undefined(), vec![namespace])
+                    {
+                        self.report_unhandled_rejection(error.to_string());
+                    }
+                }
+                Err(error) => {
+                    self.report_error(error.clone());
+                    let _ = self.engine.call(
+                        request.reject,
+                        JSValue::undefined(),
+                        vec![JSValue::from_string(error)],
+                    );
+                }
+            }
+            self.perform_microtask_checkpoint();
+        }
+    }
+
+    /// Collects `<link>` elements whose resource has not been requested yet.
+    ///
+    /// Browsers fetch these as soon as the element is in the document, whether
+    /// the parser or a script put it there. The harness calls this after every
+    /// pump round so late `appendChild` calls are seen too.
+    pub fn take_link_loads(&mut self) -> Vec<JsLinkLoad> {
+        with_host_mut(self.engine.vm(), |host| {
+            let base = host.document_url.to_string();
+            let mut loads = Vec::new();
+            for node in host.dom.query_selector_all("link") {
+                let (href, rel) = {
+                    let borrowed = node.borrow();
+                    if !matches!(
+                        borrowed.value,
+                        crate::engine::html::HtmlNodeType::Element { .. }
+                    ) {
+                        continue;
+                    }
+                    (
+                        borrowed.value.get_attr("href").unwrap_or("").to_string(),
+                        borrowed
+                            .value
+                            .get_attr("rel")
+                            .unwrap_or("")
+                            .to_ascii_lowercase(),
+                    )
+                };
+                if href.trim().is_empty() {
+                    continue;
+                }
+                let url = match url::Url::parse(&base).and_then(|base| base.join(&href)) {
+                    Ok(url) => url.to_string(),
+                    Err(_) => continue,
+                };
+                let dom_id = match host.dom_id_for_node(&node) {
+                    Some(dom_id) => dom_id,
+                    None => {
+                        host.next_id += 1;
+                        let dom_id = host.next_id;
+                        host.register_ref(dom_id, &node);
+                        dom_id
+                    }
+                };
+                if !host.link_loads_started.insert(dom_id) {
+                    continue;
+                }
+                loads.push(JsLinkLoad { dom_id, url, rel });
+            }
+            loads
+        })
+        .unwrap_or_default()
+    }
+
+    /// Stores the fetched resource and queues the element's `load` (or `error`)
+    /// task. The event runs later in [`JsRuntime::run_link_events`], never
+    /// inside the fetch callback.
+    pub fn complete_link_load(
+        &mut self,
+        dom_id: u64,
+        rel: &str,
+        url: &str,
+        ok: bool,
+        source: Option<String>,
+    ) {
+        if ok {
+            if let Some(source) = &source {
+                match rel {
+                    "stylesheet" => {
+                        self.loaded_stylesheets
+                            .insert(url.to_string(), source.clone());
+                    }
+                    "modulepreload" => {
+                        let _ = self.module_map.load_root(url, source);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            self.report_error(format!("failed to load <link rel={rel}> {url}"));
+        }
+        if matches!(rel, "stylesheet" | "modulepreload") {
+            let _ = with_host_mut(self.engine.vm(), |host| {
+                host.link_events.push((dom_id, ok));
+            });
+        }
+    }
+
+    /// Dispatches the queued `load`/`error` events on their `<link>` elements,
+    /// then drains the microtasks their listeners queued.
+    pub fn run_link_events(&mut self) {
+        let events = with_host_mut(self.engine.vm(), |host| {
+            std::mem::take(&mut host.link_events)
+        })
+        .unwrap_or_default();
+        for (dom_id, ok) in events {
+            let node = with_host_mut(self.engine.vm(), |host| {
+                host.refs.get(&dom_id).and_then(std::rc::Weak::upgrade)
+            })
+            .flatten();
+            let Some(node) = node else {
+                continue;
+            };
+            let Some(element) =
+                crate::engine::js::web_apis::dom::document::expose_node(self.engine.vm(), node)
+            else {
+                continue;
+            };
+            let script = if ok {
+                "new Event('load')"
+            } else {
+                "new Event('error')"
+            };
+            let Ok(event) = self.engine.eval(script) else {
+                continue;
+            };
+            let _ = crate::engine::js::web_apis::dom::element::element_dispatch_event(
+                self.engine.vm_mut(),
+                vec![element, event],
+            );
+        }
+        self.perform_microtask_checkpoint();
+    }
+
+    /// Names of tracked host promises that are still pending.
+    pub fn pending_promise_labels(&mut self) -> Vec<String> {
+        with_host_mut(self.engine.vm(), |host| {
+            host.tracked_promises
+                .retain(|(_, promise)| pixi_byte::builtins::promise::is_pending_promise(promise));
+            host.tracked_promises
+                .iter()
+                .map(|(label, _)| label.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Diagnostic counters for headless harnesses: queued jobs and dynamic
+    /// imports still waiting at this moment.
+    pub fn pending_work_counts(&mut self) -> (usize, usize) {
+        (
+            usize::from(self.engine.has_pending_jobs()),
+            usize::from(self.has_pending_module_imports()),
+        )
+    }
+
+    /// Diagnostic counters for the most recent microtask checkpoint:
+    /// jobs it ran, jobs still queued, and jobs the VM dropped because its
+    /// queue was full. Lets harnesses tell "queue empty" apart from
+    /// "queue drained without progress".
+    pub fn last_checkpoint_stats(&self) -> (usize, usize, u64) {
+        (
+            self.engine.last_checkpoint_jobs(),
+            self.engine.last_checkpoint_pending(),
+            pixi_byte::vm::VM::dropped_jobs(),
+        )
+    }
+
+    /// Settles microtasks and dynamic imports until the runtime is idle.
+    pub fn settle(&mut self) {
+        for _ in 0..64 {
+            self.perform_microtask_checkpoint();
+            if !self.has_pending_module_imports() && !self.engine.has_pending_jobs() {
+                return;
+            }
+            self.pump_dynamic_imports();
+            if !self.has_pending_module_imports() && !self.engine.has_pending_jobs() {
+                return;
+            }
+        }
+        log::warn!("module/microtask settling stopped after 64 rounds");
+    }
+
+    /// Updates the URL exposed through the window's `location` object.
+    ///
+    /// The origin and every URL component read through `location` are derived
+    /// from this one value; there is no second place to keep in sync.
+    pub fn set_document_url(&mut self, url: &str) {
+        let _ = with_host_mut(self.engine.vm(), |host| {
+            host.document_url = DocumentUrl::new(url);
         });
     }
 
@@ -1022,6 +1513,43 @@ impl JsRuntime {
         .flatten()
     }
 
+    /// Advances the timer clock to the next pending deadline and runs due
+    /// callbacks, so headless harnesses do not need to wait in real time for
+    /// long (for example 5s) timers that gate rendering.
+    ///
+    /// Only forward-only: it sets an earliest deadline to now by shifting
+    /// that single deadline. Intervals are left alone.
+    pub fn run_next_timer_now(&mut self) -> bool {
+        let shifted = with_host_mut(self.engine.vm(), |host| {
+            let now = Instant::now();
+            let earliest = host
+                .timers
+                .iter()
+                .filter(|timer| timer.interval.is_none())
+                .map(|timer| timer.deadline)
+                .min();
+            let Some(deadline) = earliest else {
+                return false;
+            };
+            if deadline <= now {
+                return true;
+            };
+            for timer in &mut host.timers {
+                if timer.interval.is_none() && timer.deadline == deadline {
+                    timer.deadline = now;
+                    return true;
+                }
+            }
+            false
+        })
+        .unwrap_or(false);
+        if shifted {
+            self.run_due_timers()
+        } else {
+            false
+        }
+    }
+
     /// Runs timer callbacks whose deadlines have elapsed.
     ///
     /// Processes due callbacks within a time budget so timer-heavy pages make
@@ -1083,6 +1611,9 @@ impl JsRuntime {
                 }
             };
             let stack = self.trace_error_stack(&error);
+            if let Some(error) = &error {
+                self.report_error(error.clone());
+            }
             self.end_trace(span, error, stack);
             self.perform_microtask_checkpoint();
         }
@@ -1108,7 +1639,7 @@ impl JsRuntime {
     }
 
     /// Takes fetch requests queued by JavaScript since the previous call.
-    pub(crate) fn take_fetch_requests(&mut self) -> Vec<JsFetchRequest> {
+    pub fn take_fetch_requests(&mut self) -> Vec<JsFetchRequest> {
         with_host_mut(self.engine.vm(), |host| {
             std::mem::take(&mut host.fetch_requests)
         })
@@ -1302,7 +1833,7 @@ impl JsRuntime {
     }
 
     /// Resolves a pending JavaScript fetch and runs its microtask checkpoint.
-    pub(crate) fn resolve_fetch(&mut self, id: u64, response: JsFetchResponse) {
+    pub fn resolve_fetch(&mut self, id: u64, response: JsFetchResponse) {
         let url = with_host_mut(self.engine.vm(), |host| host.fetch_urls.remove(&id))
             .flatten()
             .unwrap_or_default();
@@ -1720,6 +2251,10 @@ impl JsRuntime {
         loop {
             rounds += 1;
             if rounds > MAX_ROUNDS {
+                log::warn!(
+                    "microtask checkpoint stopped after {rounds} rounds (limit {MAX_ROUNDS}); jobs still pending: {}",
+                    self.engine.has_pending_jobs()
+                );
                 break;
             }
             match self.engine.run_jobs() {
@@ -1739,6 +2274,7 @@ impl JsRuntime {
                     } else {
                         log::info!("JS error in microtask: {}", err);
                     }
+                    self.report_error(err.to_string());
                     first_error.get_or_insert_with(|| err.to_string());
                 }
             }
@@ -2614,7 +3150,7 @@ mod tests {
     #[test]
     fn browser_origin_exposed_consistently_across_window_location_and_document() {
         let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
-        runtime.set_page_origin("https://example.test");
+        runtime.set_document_url("https://example.test/");
         runtime.run_script(
             r#"document.getElementById("result").setAttribute(
                 "data-origins",
@@ -2633,7 +3169,7 @@ mod tests {
     #[test]
     fn opaque_page_reports_null_origin_everywhere() {
         let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
-        runtime.set_page_origin("null");
+        runtime.set_document_url("about:blank");
         runtime.run_script(
             r#"document.getElementById("result").setAttribute(
                 "data-origins",
@@ -4233,6 +4769,24 @@ mod tests {
         assert_eq!(target.value.get_attr("data-forced-off"), Some("false"));
         assert_eq!(target.value.get_attr("data-forced-on"), Some("true"));
         assert!(runtime.needs_redraw());
+    }
+
+    #[test]
+    fn run_next_timer_now_advances_long_timeout_without_real_wait() {
+        let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+        runtime.run_script(
+            r##"
+            setTimeout(function () {
+                document.querySelector("#result").setAttribute("data-value", "done");
+            }, 5000);
+            "##,
+            None,
+        );
+        assert!(!runtime.run_due_timers());
+        assert!(runtime.run_next_timer_now());
+        let result = dom.get_element_by_id("result").unwrap();
+        assert_eq!(result.borrow().value.get_attr("data-value"), Some("done"));
+        assert!(!runtime.run_next_timer_now());
     }
 
     #[test]

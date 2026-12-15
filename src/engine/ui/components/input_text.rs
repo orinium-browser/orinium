@@ -137,6 +137,7 @@ pub struct InputTextComponent {
     on_enter: Option<Arc<OnValueChange>>,
     on_copy: Option<Arc<OnValueChange>>,
     on_cut: Option<Arc<OnValueChange>>,
+    on_paste: Option<Arc<OnValueChange>>,
 }
 
 impl std::fmt::Debug for InputTextComponent {
@@ -187,6 +188,7 @@ impl InputTextComponent {
             on_enter: None,
             on_copy: None,
             on_cut: None,
+            on_paste: None,
         }
     }
 
@@ -220,6 +222,14 @@ impl InputTextComponent {
     /// pressing Enter submits the form instead of editing the value.
     pub fn set_on_enter(&mut self, on_enter: Arc<OnValueChange>) {
         self.on_enter = Some(on_enter);
+    }
+
+    /// Sets the paste callback on an already-constructed input.
+    ///
+    /// The callback receives the text read from the system clipboard and is
+    /// invoked before the pasted text is inserted into the field.
+    pub fn set_on_paste(&mut self, on_paste: Arc<OnValueChange>) {
+        self.on_paste = Some(on_paste);
     }
 
     /// Replaces the current value and moves the caret to the end.
@@ -471,9 +481,7 @@ impl CustomNode for InputTextComponent {
     fn handle_text_input(&self, event: InputTextEvent) -> bool {
         *self.blink_start.lock().unwrap() = None;
         match event {
-            InputTextEvent::Insert(text)
-            | InputTextEvent::Commit(text)
-            | InputTextEvent::Paste(text) => {
+            InputTextEvent::Insert(text) | InputTextEvent::Commit(text) => {
                 let text: String = text
                     .chars()
                     .filter(|character| !character.is_control())
@@ -484,6 +492,41 @@ impl CustomNode for InputTextComponent {
                 self.push_undo(self.snapshot());
                 let mut state = self.state.lock().unwrap();
                 // If a selection is active, replace it with the inserted text.
+                if let (Some(start), Some(end)) = (state.selection_start, state.selection_end) {
+                    let start = Self::clamp_caret(&state.value, start);
+                    let end = Self::clamp_caret(&state.value, end);
+                    if end > start {
+                        state.value.replace_range(start..end, "");
+                        state.selection_start = None;
+                        state.selection_end = None;
+                        state.caret = Self::clamp_caret(&state.value, start);
+                    }
+                }
+                let caret = Self::clamp_caret(&state.value, state.caret);
+                state.value.insert_str(caret, &text);
+                state.caret = Self::clamp_caret(&state.value, caret + text.len());
+                state.preedit.clear();
+                let value = state.value.clone();
+                drop(state);
+                self.dirty.store(true, Ordering::Relaxed);
+                if let Some(ref cb) = self.on_value_change {
+                    cb(&value);
+                }
+            }
+            InputTextEvent::Paste(text) => {
+                let text: String = text
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .collect();
+                if text.is_empty() {
+                    return true;
+                }
+                if let Some(ref cb) = self.on_paste {
+                    cb(&text);
+                }
+                self.push_undo(self.snapshot());
+                let mut state = self.state.lock().unwrap();
+                // If a selection is active, replace it with the pasted text.
                 if let (Some(start), Some(end)) = (state.selection_start, state.selection_end) {
                     let start = Self::clamp_caret(&state.value, start);
                     let end = Self::clamp_caret(&state.value, end);

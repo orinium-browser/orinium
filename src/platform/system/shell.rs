@@ -64,7 +64,12 @@ pub trait BrowserHost {
     /// The host decides what the window shows: the first call installs the UI
     /// it was given before the loop started, and any later call opens an
     /// empty window.
-    fn open_window(&mut self, window_id: WindowId, geometry: WindowGeometry);
+    fn open_window(
+        &mut self,
+        window_id: WindowId,
+        geometry: WindowGeometry,
+        clipboard_reader: Box<dyn Fn() -> Option<String>>,
+    );
 
     /// Whether a UI is still waiting to be installed in the first window.
     ///

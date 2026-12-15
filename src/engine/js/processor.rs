@@ -16,9 +16,9 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 use super::{
-    IframeContentSnapshot, JsDevToolsRequest, JsDynamicImageRequest, JsDynamicScriptRequest,
-    JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse, JsIframeFetchRequest, JsLayoutMetrics,
-    JsRuntime, JsTraceBatch,
+    ChannelModuleFetcher, IframeContentSnapshot, JsDevToolsRequest, JsDynamicImageRequest,
+    JsDynamicScriptRequest, JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse,
+    JsIframeFetchRequest, JsLayoutMetrics, JsModuleFetchRequest, JsRuntime, JsTraceBatch,
 };
 use crate::engine::layouter::dom_snapshot::DomSnapshot;
 use crate::engine::permissions::Permissions;
@@ -28,8 +28,6 @@ use crate::engine::permissions::Permissions;
 pub enum JsTask {
     /// Set the URL exposed through `document` and related browser APIs.
     SetDocumentUrl { url: String },
-    /// Set the serialized origin exposed through `window`/`location`/`document`.
-    SetOrigin { origin: String },
     /// Install the effective capabilities of the top-level document, inherited
     /// by any child frame.
     SetPermissions { permissions: Permissions },
@@ -52,6 +50,9 @@ pub enum JsTask {
         /// Human-readable source label shown in DevTools (e.g. script URL).
         label: Option<String>,
     },
+    /// Execute an ES module script whose source the UI already fetched.
+    /// Dependencies still go through the module fetcher.
+    RunModuleScript { url: String, source: String },
     /// Dispatch `DOMContentLoaded` to document listeners.
     DispatchDomContentLoaded,
     /// Dispatch the window `load` event (fires `window.onload`).
@@ -110,6 +111,7 @@ pub struct JsTaskResult {
     pub needs_redraw: bool,
     /// `fetch()` requests queued by scripts while running this task.
     pub fetch_requests: Vec<JsFetchRequest>,
+    pub module_requests: Vec<JsModuleFetchRequest>,
     /// `<iframe src="...">` fetch requests queued while running this task.
     pub iframe_fetch_requests: Vec<JsIframeFetchRequest>,
     /// DevTools inspection requests queued by scripts while running this task.
@@ -138,6 +140,8 @@ pub struct JsTaskResult {
 pub struct JsProcessor {
     cmd_tx: mpsc::Sender<JsCommand>,
     result_rx: mpsc::Receiver<JsTaskResult>,
+    module_request_rx: mpsc::Receiver<JsModuleFetchRequest>,
+    module_response_tx: mpsc::Sender<(u64, Result<String, String>)>,
     /// Latest task sequence number; shared with the background thread so it can
     /// detect and skip superseded timer pokes.
     latest: Arc<AtomicU64>,
@@ -155,6 +159,9 @@ impl JsProcessor {
     pub fn new(initial: DomSnapshot) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<JsCommand>();
         let (result_tx, result_rx) = mpsc::channel::<JsTaskResult>();
+        let (module_request_tx, module_request_rx) = mpsc::channel::<JsModuleFetchRequest>();
+        let (module_response_tx, module_response_rx) =
+            mpsc::channel::<(u64, Result<String, String>)>();
 
         let latest = Arc::new(AtomicU64::new(0));
         let thread_latest = Arc::clone(&latest);
@@ -163,6 +170,12 @@ impl JsProcessor {
             perf_scope!(init);
             let (tree, _dom_ids) = initial.into_tree();
             let mut runtime = JsRuntime::new(Rc::new(tree));
+            // Without a fetcher, `import()` and static module imports fail with
+            // "no module fetcher configured" and the page never mounts.
+            runtime.set_module_fetcher(Box::new(ChannelModuleFetcher::new(
+                module_request_tx,
+                module_response_rx,
+            )));
             perf_scope!(apply_dom);
             runtime.apply_dom(&initial);
             profile_log!(
@@ -196,16 +209,22 @@ impl JsProcessor {
                 if tree_may_have_new_iframes || did_work {
                     runtime.queue_markup_iframe_loads();
                 }
-                // Drain any microtasks queued during this task so that the
-                // snapshot collected below reflects all settled microtask work,
-                // regardless of whether the task itself executed JavaScript.
-                runtime.perform_microtask_checkpoint();
+                // Settle the page after every task, not just scripts: an event,
+                // timer or fetch response can resolve a promise whose
+                // continuation imports modules and mounts the app. A single
+                // checkpoint stops at the first `await`, which left SPAs like
+                // SvelteKit's half-bootstrapped in the GUI path while the
+                // headless harness (which settles in a loop) finished the load.
+                runtime.settle();
                 #[cfg(any(feature = "profile", debug_assertions))]
                 let run_time = run.elapsed();
 
                 perf_scope!(collect);
                 let needs_redraw = runtime.take_needs_redraw();
                 let fetch_requests = runtime.take_fetch_requests();
+                // Module requests block the JS thread, so they never arrive
+                // here; this stays empty until a non-blocking path exists.
+                let module_requests = Vec::new();
                 let iframe_fetch_requests = runtime.take_iframe_fetch_requests();
                 let devtools_requests = runtime.take_devtools_requests();
                 let js_trace = runtime.take_trace_batch();
@@ -214,6 +233,10 @@ impl JsProcessor {
                 let dynamic_style_requests = runtime.take_dynamic_style_requests();
                 let dynamic_image_requests = runtime.take_dynamic_image_requests();
                 let navigation_requests = runtime.take_navigation_requests();
+                // A host callback run while collecting (or a reaction queued by
+                // one) can also queue follow-up work; settle once more so the
+                // next task starts from an idle page.
+                runtime.settle();
                 let dom = if needs_redraw {
                     Some(runtime.snapshot())
                 } else {
@@ -232,6 +255,7 @@ impl JsProcessor {
                     iframe_documents,
                     needs_redraw,
                     fetch_requests,
+                    module_requests,
                     iframe_fetch_requests,
                     devtools_requests,
                     js_trace,
@@ -261,6 +285,8 @@ impl JsProcessor {
         Self {
             cmd_tx,
             result_rx,
+            module_request_rx,
+            module_response_tx,
             latest,
         }
     }
@@ -278,6 +304,20 @@ impl JsProcessor {
     pub fn try_receive(&self) -> Option<JsTaskResult> {
         self.result_rx.try_recv().ok()
     }
+
+    /// Drains module fetch requests the JS thread is blocked on.
+    pub fn try_receive_module_requests(&self) -> Vec<JsModuleFetchRequest> {
+        let mut requests = Vec::new();
+        while let Ok(request) = self.module_request_rx.try_recv() {
+            requests.push(request);
+        }
+        requests
+    }
+
+    /// Answers a module fetch request with the fetched source (or an error).
+    pub fn provide_module_source(&self, id: u64, result: Result<String, String>) {
+        let _ = self.module_response_tx.send((id, result));
+    }
 }
 
 /// Executes a task on the runtime, reporting whether page JavaScript ran.
@@ -288,10 +328,6 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
     match task {
         JsTask::SetDocumentUrl { url } => {
             runtime.set_document_url(&url);
-            false
-        }
-        JsTask::SetOrigin { origin } => {
-            runtime.set_page_origin(&origin);
             false
         }
         JsTask::SetPermissions { permissions } => {
@@ -320,6 +356,12 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
         }
         JsTask::RunScript { source, label } => {
             runtime.run_script(&source, label.as_deref());
+            true
+        }
+        JsTask::RunModuleScript { url, source } => {
+            if let Err(error) = runtime.run_module_script(&url, &source) {
+                log::warn!("module script failed ({url}): {error}");
+            }
             true
         }
         JsTask::DispatchDomContentLoaded => runtime.dispatch_dom_content_loaded(),

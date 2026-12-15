@@ -55,12 +55,15 @@ Cargo を使って実行可能です。
 cargo run
 ```
 
-> [!NOTE]
-> Ubuntu で以下のパッケージのインストールが必要になることが確認されています。
->
-> ```bash
-> sudo apt install pkg-config libasound2-dev
-> ```
+### 使い方
+
+URL を指定して、以下のようにコマンドを実行します。
+
+```bash
+cargo run [URL]
+```
+
+引数を空にすると、URL に [`resource:///test/test.html`](./resource/test/test.html) が指定されたものとして読み込まれます。
 
 ### 開発用テスト
 
@@ -72,9 +75,6 @@ cargo run --example tests help
 
 # URLを指定してDOMをパース
 cargo run --example tests parse_dom https://example.com
-
-# フルレンダリング（ウィンドウ表示）
-cargo run --example tests simple_render https://example.com
 ```
 
 ### セキュリティ監査

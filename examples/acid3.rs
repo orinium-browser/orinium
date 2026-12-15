@@ -41,7 +41,6 @@ fn run_acid3(raw_url: &str) -> Result<()> {
 
     let mut js = JsRuntime::new(Rc::clone(&dom));
     js.set_document_url(raw_url);
-    js.set_page_origin(&parsed_url.origin().ascii_serialization());
 
     // Execute all inline scripts (the main Acid3 harness among them).
     for script in dom.collect_inline_scripts() {

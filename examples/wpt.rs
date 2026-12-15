@@ -160,7 +160,8 @@ fn supervise(mut cmd: Command, timeout: Duration) -> Result<Outcome> {
 }
 
 fn run(args: &[String]) -> Result<bool> {
-    if args.iter().any(|s| s == "-h" || s == "--help") {
+    if args.iter().any(|s| s == "-h" || s == "--help") || args.first().is_some_and(|s| s == "help")
+    {
         println!("{HELP}");
         return Ok(true);
     }
@@ -173,7 +174,10 @@ fn run(args: &[String]) -> Result<bool> {
         return Ok(true);
     }
     let opt = Options::parse(args)?;
-    let suite = Suite::new(&opt.root).context("Set up .local/wpt as described in tests/wpt/README.md or use --root tests/wpt for the sample")?;
+    let suite = Suite::new(&opt.root)
+        .context("
+            WPT checkout not found. Set up .local/wpt as described in tests/wpt/README.md, or use --root tests/wpt to run the bundled sample
+        ")?;
     let tests = catalog::discover(&suite, &opt)?;
     println!("{} tests in {}", tests.len(), opt.root.display());
     let mut report = Report::default();
@@ -261,6 +265,7 @@ fn main() -> ExitCode {
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("wpt: {e:#}");
+            eprintln!("\nUse `help` or `--help` for usage information.");
             ExitCode::from(2)
         }
     }

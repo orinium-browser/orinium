@@ -28,7 +28,7 @@ use crate::engine::{
     js::{
         JsDevToolsRequest, JsDynamicImageRequest, JsDynamicScriptRequest, JsDynamicScriptSource,
         JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse, JsIframeFetchRequest,
-        JsLayoutMetrics, JsProcessor, JsTask, JsTaskResult, JsTraceEvent,
+        JsLayoutMetrics, JsModuleFetchRequest, JsProcessor, JsTask, JsTaskResult, JsTraceEvent,
     },
     layouter::{
         self, InheritedCss, LayoutResult, NodeId,
@@ -79,6 +79,11 @@ pub enum FetchKind {
     },
     DynamicScript {
         node_id: u64,
+    },
+    /// A module source requested by the JS thread while evaluating. The JS
+    /// thread blocks until the response arrives; the UI thread keeps ticking.
+    JsModule {
+        request_id: u64,
     },
     DynamicCss {
         node_id: u64,
@@ -337,6 +342,10 @@ pub struct WebView {
     window_load_dispatched: bool,
     /// `fetch()` requests collected from applied JS results.
     pending_js_fetches: Vec<JsFetchRequest>,
+    /// Module sources the JS thread is blocked waiting for.
+    pending_module_fetches: Vec<JsModuleFetchRequest>,
+    /// In-flight module fetches, by JS-thread request id.
+    pending_module_fetch_urls: HashMap<u64, Url>,
     /// DevTools inspection requests collected from applied JS results.
     pending_devtools_requests: Vec<JsDevToolsRequest>,
     /// JavaScript execution trace events collected from applied JS results.
@@ -368,6 +377,8 @@ pub struct WebView {
     scripts_awaiting_layout: Vec<JsTask>,
     next_script_index: usize,
     pending_script_fetches: HashMap<usize, ClassicScriptExecution>,
+    /// Module scripts already sent to the JS thread or queued for fetching.
+    pending_module_scripts_sent: std::collections::HashSet<usize>,
     non_blocking_scripts_scheduled: bool,
     deferred_script_results: HashMap<usize, (Option<String>, Option<String>)>,
     next_deferred_script_index: usize,
@@ -392,6 +403,16 @@ pub enum ClassicScript {
         url: Url,
         execution: ClassicScriptExecution,
     },
+    /// An inline ES module. The synthetic URL is its identity in the module
+    /// graph (`import()` calls inside resolve against it).
+    InlineModule {
+        url: Url,
+        source: String,
+    },
+    /// An external ES module. Evaluated through the module graph once fetched.
+    ExternalModule {
+        url: Url,
+    },
 }
 
 impl ClassicScript {
@@ -399,7 +420,17 @@ impl ClassicScript {
         match self {
             Self::Inline(_) => Some("inline script".to_string()),
             Self::External { url, .. } => Some(url.as_str().to_string()),
+            Self::InlineModule { url, .. } => Some(url.as_str().to_string()),
+            Self::ExternalModule { url } => Some(url.as_str().to_string()),
         }
+    }
+
+    /// Whether this script is an ES module (deferred by default).
+    fn is_module(&self) -> bool {
+        matches!(
+            self,
+            Self::InlineModule { .. } | Self::ExternalModule { .. }
+        )
     }
 }
 
@@ -586,6 +617,8 @@ impl WebView {
             next_js_timer_due: None,
             window_load_dispatched: false,
             pending_js_fetches: Vec::new(),
+            pending_module_fetches: Vec::new(),
+            pending_module_fetch_urls: HashMap::new(),
             pending_devtools_requests: Vec::new(),
             js_trace_events: Vec::new(),
             js_trace_active: Vec::new(),
@@ -603,6 +636,7 @@ impl WebView {
             scripts_awaiting_layout: Vec::new(),
             next_script_index: 0,
             pending_script_fetches: HashMap::new(),
+            pending_module_scripts_sent: std::collections::HashSet::new(),
             non_blocking_scripts_scheduled: false,
             deferred_script_results: HashMap::new(),
             next_deferred_script_index: 0,
@@ -646,15 +680,9 @@ impl WebView {
                 .as_ref()
                 .map(|info| info.document_url.to_string())
                 .unwrap_or_default();
-            let origin = self
-                .docment_info
-                .as_ref()
-                .map(|info| info.origin.ascii_serialization())
-                .unwrap_or_else(|| "null".to_string());
             let (snapshot, dom_ids) = js_snapshot_from_tree(&dom);
             let processor = JsProcessor::new(snapshot);
             processor.send(JsTask::SetDocumentUrl { url: document_url });
-            processor.send(JsTask::SetOrigin { origin });
             let permissions = self
                 .docment_info
                 .as_ref()
@@ -767,6 +795,9 @@ impl WebView {
         self.next_script_index = 0;
         self.pending_script_fetches.clear();
         self.scripts_awaiting_layout.clear();
+        self.pending_module_scripts_sent.clear();
+        self.pending_module_fetches.clear();
+        self.pending_module_fetch_urls.clear();
         self.non_blocking_scripts_scheduled = false;
         self.deferred_script_results.clear();
         self.next_deferred_script_index = 0;
@@ -877,6 +908,8 @@ impl WebView {
         }
 
         self.try_apply_js_results();
+        self.collect_module_fetch_requests();
+        self.schedule_module_fetches(&mut tasks);
         self.schedule_js_fetches(&mut tasks);
         self.schedule_iframe_fetches(&mut tasks);
         self.schedule_navigations(&mut tasks);
@@ -942,6 +975,9 @@ impl WebView {
         self.next_script_index = 0;
         self.pending_script_fetches.clear();
         self.scripts_awaiting_layout.clear();
+        self.pending_module_scripts_sent.clear();
+        self.pending_module_fetches.clear();
+        self.pending_module_fetch_urls.clear();
         self.non_blocking_scripts_scheduled = false;
         self.deferred_script_results.clear();
         self.next_deferred_script_index = 0;
@@ -963,9 +999,6 @@ impl WebView {
             processor.send(JsTask::SetDocumentUrl {
                 url: parsed.document_url.to_string(),
             });
-            processor.send(JsTask::SetOrigin {
-                origin: Origin::from_url(&parsed.document_url).ascii_serialization(),
-            });
             processor.send(JsTask::SetPermissions {
                 permissions: self.page_permissions_for(&parsed.document_url),
             });
@@ -976,7 +1009,7 @@ impl WebView {
             processor.send(JsTask::SetLanguage {
                 language: locale::preferred_language(),
             });
-            initial_js_tasks = 5;
+            initial_js_tasks = 4;
             Some(processor)
         } else {
             None
@@ -1273,6 +1306,19 @@ impl WebView {
             return;
         }
         self.pending_script_fetches.remove(&index);
+        if self
+            .classic_scripts
+            .get(index)
+            .is_some_and(ClassicScript::is_module)
+        {
+            let url = self
+                .classic_scripts
+                .get(index)
+                .and_then(ClassicScript::label)
+                .unwrap_or_default();
+            self.send_module_script(&url, &source);
+            return;
+        }
         let label = self
             .classic_scripts
             .get(index)
@@ -1353,6 +1399,22 @@ impl WebView {
                 reason,
             });
             self.pending_js_tasks += 1;
+        }
+    }
+
+    /// Answers a blocked JS-thread module fetch with its source.
+    pub fn on_module_fetched(&mut self, request_id: u64, source: String) {
+        self.pending_module_fetch_urls.remove(&request_id);
+        if let Some(processor) = self.js_processor.as_ref() {
+            processor.provide_module_source(request_id, Ok(source));
+        }
+    }
+
+    /// Fails a blocked JS-thread module fetch.
+    pub fn on_module_fetch_failed(&mut self, request_id: u64, reason: String) {
+        self.pending_module_fetch_urls.remove(&request_id);
+        if let Some(processor) = self.js_processor.as_ref() {
+            processor.provide_module_source(request_id, Err(reason));
         }
     }
 
@@ -1526,6 +1588,7 @@ impl WebView {
         }
 
         self.schedule_non_blocking_scripts(tasks);
+        self.schedule_module_scripts(tasks);
 
         while self.next_script_index < self.classic_scripts.len() {
             let script = self.classic_scripts[self.next_script_index].clone();
@@ -1534,6 +1597,11 @@ impl WebView {
                 ClassicScript::Inline(source) => {
                     self.next_script_index += 1;
                     self.send_script(&source, label.as_deref());
+                }
+                ClassicScript::InlineModule { .. } | ClassicScript::ExternalModule { .. } => {
+                    // Modules are deferred: scheduled above, before
+                    // DOMContentLoaded, and never block the classic order.
+                    self.next_script_index += 1;
                 }
                 ClassicScript::External { url, execution } => {
                     if execution != ClassicScriptExecution::Default {
@@ -1578,6 +1646,37 @@ impl WebView {
                 url: url.clone(),
                 kind: FetchKind::Script { index },
             });
+        }
+    }
+
+    /// Sends inline modules to the JS thread and fetches external modules.
+    ///
+    /// Module evaluation is deferred by default; this runs before
+    /// `DOMContentLoaded`, in document order. External sources arrive through
+    /// `on_script_fetched` and are evaluated there.
+    fn schedule_module_scripts(&mut self, tasks: &mut Vec<WebViewTask>) {
+        let scripts = self.classic_scripts.clone();
+        for (index, script) in scripts.iter().enumerate() {
+            match script {
+                ClassicScript::InlineModule { url, source } => {
+                    if self.pending_module_scripts_sent.insert(index) {
+                        let (url, source) = (url.clone(), source.clone());
+                        self.send_module_script(url.as_str(), &source);
+                    }
+                }
+                ClassicScript::ExternalModule { url } => {
+                    let url = url.clone();
+                    if self.pending_module_scripts_sent.insert(index) {
+                        tasks.push(WebViewTask::Fetch {
+                            url,
+                            kind: FetchKind::Script { index },
+                        });
+                        self.pending_script_fetches
+                            .insert(index, ClassicScriptExecution::Defer);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1630,6 +1729,17 @@ impl WebView {
         }
     }
 
+    /// Sends a module script to the JS thread for module evaluation.
+    fn send_module_script(&mut self, url: &str, source: &str) {
+        if let Some(processor) = self.js_processor.as_ref() {
+            processor.send(JsTask::RunModuleScript {
+                url: url.to_string(),
+                source: source.to_string(),
+            });
+            self.pending_js_tasks += 1;
+        }
+    }
+
     fn dispatch_js_element_event(&mut self, dom_id: u64, event_type: &str) {
         if let Some(processor) = self.js_processor.as_ref() {
             processor.send(JsTask::DispatchElementEvent {
@@ -1659,6 +1769,8 @@ impl WebView {
     /// matches the committed tree and the page can be considered fully loaded.
     fn has_pending_subresource_work(&self) -> bool {
         !self.pending_script_fetches.is_empty()
+            || !self.pending_module_fetches.is_empty()
+            || !self.pending_module_fetch_urls.is_empty()
             || !self.pending_js_fetches.is_empty()
             || !self.pending_iframe_fetches.is_empty()
             || !self.pending_dynamic_scripts.is_empty()
@@ -1681,6 +1793,45 @@ impl WebView {
         if let Some(processor) = self.js_processor.as_ref() {
             let version = processor.send(JsTask::RunTimers);
             self.in_flight_timer_version = Some(version);
+        }
+    }
+
+    /// Drains module fetch requests the blocked JS thread is waiting on.
+    fn collect_module_fetch_requests(&mut self) {
+        let Some(processor) = self.js_processor.as_ref() else {
+            return;
+        };
+        self.pending_module_fetches
+            .extend(processor.try_receive_module_requests());
+    }
+
+    fn schedule_module_fetches(&mut self, tasks: &mut Vec<WebViewTask>) {
+        let requests = std::mem::take(&mut self.pending_module_fetches);
+        for request in requests {
+            match self.resolve_url(&request.url) {
+                Ok(url) => {
+                    self.pending_module_fetch_urls
+                        .insert(request.id, url.clone());
+                    if let Some(cb) = &self.on_fetch {
+                        cb(
+                            &url,
+                            FetchKind::JsModule {
+                                request_id: request.id,
+                            },
+                        );
+                    }
+                    tasks.push(WebViewTask::Fetch {
+                        url,
+                        kind: FetchKind::JsModule {
+                            request_id: request.id,
+                        },
+                    });
+                }
+                Err(error) => self.on_module_fetch_failed(
+                    request.id,
+                    format!("Failed to parse module URL: {error}"),
+                ),
+            }
         }
     }
 
@@ -2147,6 +2298,7 @@ impl WebView {
         for result in results {
             self.pending_js_tasks = self.pending_js_tasks.saturating_sub(1);
             self.pending_js_fetches.extend(result.fetch_requests);
+            self.pending_module_fetches.extend(result.module_requests);
             self.pending_devtools_requests
                 .extend(result.devtools_requests);
             let trace = result.js_trace;
@@ -2508,6 +2660,9 @@ impl WebView {
         self.next_script_index = 0;
         self.pending_script_fetches.clear();
         self.scripts_awaiting_layout.clear();
+        self.pending_module_scripts_sent.clear();
+        self.pending_module_fetches.clear();
+        self.pending_module_fetch_urls.clear();
         self.non_blocking_scripts_scheduled = false;
         self.deferred_script_results.clear();
         self.next_deferred_script_index = 0;
@@ -2865,6 +3020,7 @@ fn collect_js_layout_metrics(
         js_dom_ids,
         (0.0, 0.0),
         (0.0, 0.0),
+        (0.0, 0.0),
         true,
         root_viewport,
         containing,
@@ -2882,6 +3038,7 @@ fn collect_js_layout_metrics_inner(
     js_dom_ids: &HashMap<usize, u64>,
     parent_content_origin: (f32, f32),
     inherited_scroll: (f32, f32),
+    offset_parent_padding_origin: (f32, f32),
     is_root: bool,
     sticky_viewport: StickyViewport,
     containing: (f32, f32),
@@ -2944,11 +3101,20 @@ fn collect_js_layout_metrics_inner(
         {
             let node_key = Rc::as_ptr(&node) as usize;
             if let Some(dom_id) = js_dom_ids.get(&node_key).copied() {
+                // `offsetLeft/Top` are relative to the offsetParent padding edge.
+                // The offsetParent is the nearest positioned ancestor, or the
+                // root (initial containing block) when none exists. `fixed`
+                // elements use the viewport as their reference.
+                let (offset_origin_x, offset_origin_y) = if is_fixed {
+                    (0.0, 0.0)
+                } else {
+                    offset_parent_padding_origin
+                };
                 metrics.insert(
                     dom_id,
                     JsLayoutMetrics {
-                        offset_left: first.border_box.x as f64,
-                        offset_top: first.border_box.y as f64,
+                        offset_left: (page_left - offset_origin_x) as f64,
+                        offset_top: (page_top - offset_origin_y) as f64,
                         offset_width: (page_right - page_left) as f64,
                         offset_height: (page_bottom - page_top) as f64,
                         client_width: first.padding_box.width as f64,
@@ -3005,6 +3171,17 @@ fn collect_js_layout_metrics_inner(
             parent_content_origin.0 + first.content_box.x + sticky_push.0,
             parent_content_origin.1 + first.content_box.y + sticky_push.1,
         );
+        // Positioned elements (and the root) form the offsetParent for static
+        // descendants; their padding edge is the reference for offsetLeft/Top.
+        let is_positioned = !matches!(layout.style().position.kind, ui_layout::Position::Static);
+        let child_offset_parent_padding_origin = if is_root || is_positioned {
+            (
+                parent_content_origin.0 + first.padding_box.x + sticky_push.0,
+                parent_content_origin.1 + first.padding_box.y + sticky_push.1,
+            )
+        } else {
+            offset_parent_padding_origin
+        };
         for (child_layout, child_info) in layout.children.iter().zip(&info.children) {
             if let Some(child_layout) = child_layout.node() {
                 collect_js_layout_metrics_inner(
@@ -3014,6 +3191,7 @@ fn collect_js_layout_metrics_inner(
                     js_dom_ids,
                     child_origin,
                     child_scroll,
+                    child_offset_parent_padding_origin,
                     false,
                     child_viewport,
                     child_containing,
@@ -3888,15 +4066,25 @@ fn parse_html(html: &str, document_url: Url, scripting_mode: ScriptingMode) -> P
     let scripts = dom
         .collect_classic_script_descriptors()
         .into_iter()
-        .filter_map(|script| match script.source {
+        .enumerate()
+        .filter_map(|(index, script)| match script.source {
+            ClassicScriptSource::Inline(source) if script.is_module => {
+                Some(ClassicScript::InlineModule {
+                    url: Url::parse(&format!("{document_url}#inline-module-{index}")).ok()?,
+                    source,
+                })
+            }
             ClassicScriptSource::Inline(source) => Some(ClassicScript::Inline(source)),
             ClassicScriptSource::External(source) => {
-                resolve_url(&base_url, &source)
-                    .ok()
-                    .map(|url| ClassicScript::External {
+                let url = resolve_url(&base_url, &source).ok()?;
+                if script.is_module {
+                    Some(ClassicScript::ExternalModule { url })
+                } else {
+                    Some(ClassicScript::External {
                         url,
                         execution: script.execution,
                     })
+                }
             }
         })
         .collect();
@@ -4551,8 +4739,8 @@ mod tests {
         assert_eq!(
             measurements.get(&42),
             Some(&JsLayoutMetrics {
-                offset_left: 30.0,
-                offset_top: 40.0,
+                offset_left: 40.0,
+                offset_top: 60.0,
                 offset_width: 120.0,
                 offset_height: 80.0,
                 client_width: 116.0,
@@ -4620,7 +4808,7 @@ mod tests {
             measurements.get(&42),
             Some(&JsLayoutMetrics {
                 offset_left: 0.0,
-                offset_top: 5.0,
+                offset_top: 10.0,
                 offset_width: 60.0,
                 offset_height: 40.0,
                 client_width: 60.0,
@@ -5432,6 +5620,159 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn inline_module_dynamic_import_mounts_dom_via_gui_path() {
+        let mut webview = WebView::default();
+        webview.on_html_fetched(
+            r#"<html><body><main id="root"></main><script type="module">
+                import("/mod.js").then((m) => {
+                    document.getElementById("root").innerHTML = "<article>" + m.label + "</article>";
+                });
+            </script></body></html>"#
+                .to_string(),
+            Url::parse("https://example.test/").unwrap(),
+        );
+        // GUI path: drive tasks, answer module fetches, until the article lands.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            for task in webview.tick() {
+                if let WebViewTask::Fetch {
+                    kind: FetchKind::JsModule { request_id },
+                    ..
+                } = task
+                {
+                    webview.on_module_fetched(
+                        request_id,
+                        "export const label = \"body\";".to_string(),
+                    );
+                }
+            }
+            let has_article = webview
+                .document_info()
+                .map(|info| info.dom.get_elements_by_tag_name("article").len() == 1)
+                .unwrap_or(false);
+            if has_article {
+                break;
+            }
+            assert!(Instant::now() < deadline, "module body never mounted");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let info = webview.document_info().unwrap();
+        assert_eq!(info.dom.get_elements_by_tag_name("article").len(), 1);
+        let mains = info.dom.get_elements_by_tag_name("main");
+        let main = mains.first().unwrap();
+        assert!(
+            DomTree::inner_text(main).contains("body"),
+            "mainText={:?}",
+            DomTree::inner_text(main)
+        );
+    }
+
+    #[test]
+    fn conditional_with_awaits_runs_only_the_taken_branch() {
+        // Regression: the async lowering hoisted `await` out of a `?:` branch,
+        // so both branches ran. SvelteKit's start has exactly this shape:
+        // `r ? wait -> Or(...) : wait -> mr(...)`.
+        let mut webview = WebView::default();
+        webview.on_html_fetched(
+            r#"<html><body><main id="root"></main><script>
+                let taken = 0;
+                let skipped = 0;
+                async function consequent() { taken += 1; }
+                async function alternate() { skipped += 1; }
+                async function pick(flag) {
+                    flag ? await consequent() : await alternate();
+                }
+                pick(false).then(() => {
+                    document.getElementById("root").textContent =
+                        taken + "/" + skipped;
+                });
+            </script></body></html>"#
+                .to_string(),
+            Url::parse("https://example.test/").unwrap(),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut text = String::new();
+        loop {
+            for _task in webview.tick() {}
+            if let Some(info) = webview.document_info()
+                && let Some(main) = info.dom.get_elements_by_tag_name("main").first()
+            {
+                text = DomTree::inner_text(main);
+            }
+            if !text.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "async conditional never finished"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(text.trim(), "0/1", "both branches ran: {text:?}");
+    }
+
+    #[test]
+    fn module_function_keeps_its_own_import_meta_url_for_later_dynamic_import() {
+        // Regression: `import.meta.url` used to be one global for every script,
+        // so a relative `import()` inside a module callback resolved against
+        // the document URL instead of the module URL.
+        let mut webview = WebView::default();
+        webview.on_html_fetched(
+            r#"<html><body><main id="root"></main><script type="module">
+                import("/page/app/a.js")
+                    .then((m) => m.later())
+                    .then((m) => {
+                        document.getElementById("root").innerHTML =
+                            "<article>" + m.label + "</article>";
+                    });
+            </script></body></html>"#
+                .to_string(),
+            Url::parse("https://example.test/page/index.html").unwrap(),
+        );
+
+        let mut requested: Vec<String> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            for task in webview.tick() {
+                if let WebViewTask::Fetch {
+                    url,
+                    kind: FetchKind::JsModule { request_id },
+                } = task
+                {
+                    let target = url.to_string();
+                    requested.push(target.clone());
+                    let source = if target.ends_with("/page/app/a.js") {
+                        "export function later() { return import(\"./sub/b.js\"); }"
+                    } else if target.ends_with("/page/app/sub/b.js") {
+                        "export const label = \"body\";"
+                    } else {
+                        "export const label = \"wrong base\";"
+                    };
+                    webview.on_module_fetched(request_id, source.to_string());
+                }
+            }
+            let mounted = webview
+                .document_info()
+                .map(|info| info.dom.get_elements_by_tag_name("article").len() == 1)
+                .unwrap_or(false);
+            if mounted {
+                break;
+            }
+            assert!(Instant::now() < deadline, "module body never mounted");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(
+            !requested.iter().any(|url| url.ends_with("/page/sub/b.js")),
+            "relative import used the document URL: {requested:?}"
+        );
+        let info = webview.document_info().unwrap();
+        let articles = info.dom.get_elements_by_tag_name("article");
+        assert_eq!(articles.len(), 1);
     }
 
     #[test]

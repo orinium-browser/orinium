@@ -12,7 +12,7 @@ use crate::engine::js::common::{UNDEFINED, dom_node, mark_dom_dirty, with_host, 
 use crate::engine::js::web_apis::dom::custom_elements::notify_subtree_disconnected;
 use crate::engine::js::web_apis::dom::document::{create_text_node, expose_node};
 use crate::engine::js::web_apis::dom::element::{
-    append_child, insert_before, read_only_accessor_property,
+    append_child, insert_nodes, read_only_accessor_property,
 };
 use crate::engine::tree::TreeNode;
 use pixi_byte::value::jsobject::JSObject;
@@ -23,15 +23,7 @@ use std::rc::Rc;
 /// `parentNode.append(...nodes)` — appends nodes or strings at the end.
 pub(crate) fn parent_node_append(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let receiver = args.first().cloned().unwrap_or(JSValue::undefined());
-    for value in args.into_iter().skip(1) {
-        let child = if dom_node(vm, &value).is_some() {
-            value
-        } else {
-            create_text_node(vm, vec![JSValue::undefined(), value])?
-        };
-        let _ = append_child(vm, vec![receiver.clone(), child]);
-    }
-    Ok(JSValue::undefined())
+    insert_nodes(vm, &receiver, None, args.into_iter().skip(1))
 }
 
 /// `parentNode.prepend(...nodes)` — inserts nodes or strings before the first
@@ -45,19 +37,7 @@ pub(crate) fn parent_node_prepend(vm: &mut VM, args: Vec<JSValue>) -> JSResult<J
     let reference = first_child
         .as_ref()
         .and_then(|fc| expose_node(vm, Rc::clone(fc)));
-    for value in args.into_iter().skip(1) {
-        let child = if dom_node(vm, &value).is_some() {
-            value
-        } else {
-            create_text_node(vm, vec![JSValue::undefined(), value])?
-        };
-        let mut call_args = vec![receiver.clone(), child];
-        if let Some(ref_js) = &reference {
-            call_args.push(ref_js.clone());
-        }
-        let _ = insert_before(vm, call_args);
-    }
-    Ok(JSValue::undefined())
+    insert_nodes(vm, &receiver, reference.as_ref(), args.into_iter().skip(1))
 }
 
 /// `parentNode.replaceChildren(...nodes)` — replaces all children with the
