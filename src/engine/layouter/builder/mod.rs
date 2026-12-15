@@ -547,6 +547,14 @@ pub fn build_layout_and_info_from_snapshot(
                 container_style.tag = Some(tag_name.clone());
             }
             let mut style = Style::default();
+            // Custom elements have no tag-specific UA rule. Start them at
+            // CSS's initial inline display before applying the cascade.
+            if html_node.tag_name().is_some_and(|tag| tag.contains('-')) {
+                style.display = Display::OutsideInner {
+                    outer: OuterDisplay::Inline,
+                    inner: InnerDisplay::Flow,
+                };
+            }
             let mut overflow = Overflow::default();
             let parent_style = stack[top_idx].parent_style.clone();
             let parent_container_style = stack[top_idx].parent_container_style.clone();
@@ -1502,7 +1510,7 @@ pub fn build_layout_and_info_from_snapshot(
 
                         // Non-slot shadow content: render as element child.
                         // Text nodes are skipped for now (inline handling TBD).
-                        if !matches!(sc_node, HtmlNodeType::Text(_)) {
+                        if matches!(sc_node, HtmlNodeType::Element { .. }) {
                             child_slots.push(ChildSlot::Element(element_kids.len()));
                             element_kids.push(sc);
                         }
@@ -1576,11 +1584,10 @@ pub fn build_layout_and_info_from_snapshot(
                             && scripting_mode == ScriptingMode::Enabled
                         {
                             // Skip
-                        } else if child_node.tag_name() == Some("template")
-                            || matches!(child_node, HtmlNodeType::DocumentFragment)
+                        } else if matches!(child_node, HtmlNodeType::Element { tag_name, .. } if tag_name != "template")
                         {
-                            // Skip: template contents are inert and never rendered.
-                        } else {
+                            // Inert templates and non-elements such as comments
+                            // must not introduce boxes between inline runs.
                             child_slots.push(ChildSlot::Element(element_kids.len()));
                             element_kids.push(child);
                         }
@@ -1619,6 +1626,16 @@ pub fn build_layout_and_info_from_snapshot(
                 // ── No element children → leaf, build immediately ──
                 perf_scope!(leaf_assemble);
                 perf_scope!(whitespace_keep);
+                // The fast path bypasses block-boundary trimming below.
+                // Indentation around an inert template must not create a
+                // line box. An inline span can still separate adjacent words.
+                if style.display.outer() == Some(OuterDisplay::Block)
+                    && child_slots.iter().all(|slot| {
+                        matches!(slot, ChildSlot::Inline(_, info) if is_collapsible_whitespace_text(info))
+                    })
+                {
+                    child_slots.clear();
+                }
                 let keep = compute_whitespace_keep(&child_slots, &[]);
                 #[cfg(any(feature = "profile", debug_assertions))]
                 {
@@ -1726,7 +1743,7 @@ pub fn build_layout_and_info_from_snapshot(
 
             let frame = stack.swap_remove(top_idx);
 
-            let style = frame.style.as_ref().unwrap().clone();
+            let mut style = frame.style.as_ref().unwrap().clone();
             let kind = frame.kind.as_ref().unwrap().clone();
 
             // Collect element children results.
@@ -1826,6 +1843,29 @@ pub fn build_layout_and_info_from_snapshot(
                 .zip(keep)
                 .filter_map(|(info, keep)| keep.then_some(info))
                 .collect();
+
+            // In the block-in-inline case with only in-flow block children
+            // there are no inline runs before or after the blocks. Represent
+            // the group as a block so ui_layout doesn't add a line for it.
+            if matches!(
+                style.display,
+                Display::OutsideInner {
+                    outer: OuterDisplay::Inline,
+                    inner: InnerDisplay::Flow,
+                }
+            ) && !all_layout.is_empty()
+                && all_layout.iter().all(|child| {
+                    child.node().is_some_and(|node| {
+                        node.style().display.outer() == Some(OuterDisplay::Block)
+                            && !node.style().position.kind.is_out_of_flow()
+                    })
+                })
+            {
+                style.display = Display::OutsideInner {
+                    outer: OuterDisplay::Block,
+                    inner: InnerDisplay::Flow,
+                };
+            }
 
             // Grid and flex items are blockified by CSS Display. Keeping an
             // inline direct child makes its text-flow coordinates remain in
