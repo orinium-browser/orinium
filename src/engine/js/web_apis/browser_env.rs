@@ -209,6 +209,7 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
         "Locale".to_string(),
         JSValue::from_object(Rc::new(RefCell::new(locale))),
     );
+    intl.set("Segmenter".into(), super::segmenter::constructor());
     intl.set(
         "PluralRules".to_string(),
         make_intl_constructor(

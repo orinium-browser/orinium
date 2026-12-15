@@ -46,6 +46,7 @@ pub mod missing_api_detector;
 pub(crate) mod network;
 pub(crate) mod observers;
 pub(crate) mod performance;
+mod segmenter;
 pub(crate) mod storage;
 pub(crate) mod timers;
 pub(crate) mod url;
