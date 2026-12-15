@@ -57,7 +57,11 @@ fn fetch(view: &mut WebView, suite: &Suite, url: &Url, kind: FetchKind) -> Resul
                     status_text: "OK".into(),
                     redirected: false,
                     body: bytes,
-                    headers: vec![],
+                    headers: if url.path().ends_with(".js") || url.path().ends_with(".mjs") {
+                        vec![("Content-Type".into(), "text/javascript".into())]
+                    } else {
+                        vec![]
+                    },
                 },
             );
         }
@@ -224,9 +228,6 @@ pub(super) fn crash_check(suite: &Suite, id: &str) -> Result<Outcome> {
     loop {
         settle(suite, &mut page)?;
         let dom = &page.document_info().context("missing document")?.dom;
-        if dom.query_selector("script[type=module]").is_some() {
-            return Ok(Outcome::new(Status::Skip, "requires modules"));
-        }
         if dom.query_selector(".reftest-wait, .test-wait").is_none() {
             break;
         }
@@ -265,7 +266,7 @@ pub fn run(suite: &Suite, id: &str, artifacts: Option<&Path>) -> Result<Outcome>
     let view = load(&url, html);
     let dom = &view.document_info().context("missing document")?.dom;
     if dom
-        .query_selector("meta[name=variant], meta[name=fuzzy], script[type=module], .reftest-wait")
+        .query_selector("meta[name=variant], meta[name=fuzzy], .reftest-wait")
         .is_some()
     {
         return Ok(Outcome::new(
