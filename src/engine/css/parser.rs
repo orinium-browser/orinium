@@ -475,6 +475,75 @@ impl std::error::Error for ParserError {}
 /// Result type for parser functions
 pub type ParseResult<T> = Result<T, ParserError>;
 
+/// Accumulates parsed selector parts and builds complex selectors.
+///
+/// Parts are collected left-to-right while parsing and reversed when a
+/// complex selector is finished, because [`ComplexSelector`] stores parts
+/// from right to left.
+#[derive(Default)]
+struct SelectorListBuilder {
+    selectors: Vec<ComplexSelector>,
+    parts: Vec<SelectorPart>,
+    current_selector: Option<Selector>,
+    current_combinator: Option<Combinator>,
+}
+
+impl SelectorListBuilder {
+    fn current_selector_mut(&mut self) -> &mut Selector {
+        self.current_selector.get_or_insert_with(|| Selector {
+            is_nesting: false,
+            tag: None,
+            id: None,
+            classes: Vec::new(),
+            attributes: Vec::new(),
+            pseudo_classes: Vec::new(),
+            pseudo_element: None,
+        })
+    }
+
+    fn flush_current_selector(&mut self) {
+        if let Some(selector) = self.current_selector.take() {
+            self.parts.push(SelectorPart {
+                selector,
+                combinator: self.current_combinator.take(),
+            });
+        }
+    }
+
+    fn push_combinator(&mut self, combinator: Combinator) {
+        self.flush_current_selector();
+        self.current_combinator = Some(combinator);
+    }
+
+    fn consume_whitespace_combinator(&mut self) {
+        self.flush_current_selector();
+        if self.current_combinator.is_none() {
+            self.current_combinator = Some(Combinator::Descendant);
+        }
+    }
+
+    fn finish_complex_selector(&mut self) {
+        self.flush_current_selector();
+        if !self.parts.is_empty() {
+            self.parts.reverse();
+            self.selectors.push(ComplexSelector {
+                parts: std::mem::take(&mut self.parts),
+            });
+        }
+    }
+
+    /// Finish the current item at a comma, including an empty selector when
+    /// the list starts with or repeats a comma.
+    fn finish_comma_item(&mut self) {
+        self.flush_current_selector();
+        self.parts.reverse();
+        self.selectors.push(ComplexSelector {
+            parts: std::mem::take(&mut self.parts),
+        });
+        self.current_combinator = None;
+    }
+}
+
 impl Parser {
     /// Create a new CSS parser from a source string.
     pub fn new(input: &str) -> Self {
@@ -1250,477 +1319,73 @@ impl Parser {
     /// Parse a selector list up to a rule block or a functional pseudo-class
     /// closing delimiter.
     fn parse_selector_list_until(&mut self, terminator: Option<char>) -> Vec<ComplexSelector> {
-        let mut selectors = vec![];
-        let mut parts = vec![];
-
-        let mut current_selector: Option<Selector> = None;
-        let mut current_combinator: Option<Combinator> = None;
+        let mut builder = SelectorListBuilder::default();
 
         loop {
             let token = self.peek_token().clone();
             match token {
                 Token::Ident(name) => {
-                    let sel = current_selector.get_or_insert_with(|| Selector {
-                        is_nesting: false,
-                        tag: None,
-                        id: None,
-                        classes: vec![],
-                        attributes: vec![],
-                        pseudo_classes: vec![],
-                        pseudo_element: None,
-                    });
-
-                    if sel.tag.is_none() {
-                        sel.tag = Some(name);
+                    let selector = builder.current_selector_mut();
+                    if selector.tag.is_none() {
+                        selector.tag = Some(name);
                     }
-
                     self.consume_token();
                 }
 
                 Token::Hash(id) => {
-                    let sel = current_selector.get_or_insert_with(|| Selector {
-                        is_nesting: false,
-                        tag: None,
-                        id: None,
-                        classes: vec![],
-                        attributes: vec![],
-                        pseudo_classes: vec![],
-                        pseudo_element: None,
-                    });
-                    sel.id = Some(id);
+                    builder.current_selector_mut().id = Some(id);
                     self.consume_token();
                 }
 
-                Token::Delim('.') => {
-                    self.consume_token();
-                    if let Token::Ident(class) = self.consume_token() {
-                        let sel = current_selector.get_or_insert_with(|| Selector {
-                            is_nesting: false,
-                            tag: None,
-                            id: None,
-                            classes: vec![],
-                            attributes: vec![],
-                            pseudo_classes: vec![],
-                            pseudo_element: None,
-                        });
-                        sel.classes.push(class);
-                    }
-                }
+                Token::Delim('.') => self.parse_class_selector(&mut builder),
 
-                Token::Delim(':') => {
-                    self.consume_token();
-                    if self.peek_token() == &Token::Delim(':') {
-                        // pseudo-element
-                        self.consume_token();
-                        let name_token = self.consume_token();
-                        let is_function = matches!(name_token, Token::Function(_));
-                        let name = match name_token {
-                            Token::Ident(n) => n,
-                            Token::Function(n) => n,
-                            _ => {
-                                // Not a valid pseudo-element name; skip.
-                                continue;
-                            }
-                        };
-                        let sel = current_selector.get_or_insert_with(|| Selector {
-                            is_nesting: false,
-                            tag: None,
-                            id: None,
-                            classes: vec![],
-                            attributes: vec![],
-                            pseudo_classes: vec![],
-                            pseudo_element: None,
-                        });
-                        // If the name came as a Function token, consume the
-                        // opening '(' (left by the tokenizer) and then the
-                        // remaining arguments up to the matching ')'.
-                        if is_function {
-                            if self.peek_token() == &Token::Delim('(') {
-                                self.consume_token(); // consume '(' left by tokenizer
-                            }
-                            let mut arg = String::new();
-                            let mut depth = 1u32;
-                            while depth > 0 {
-                                match self.peek_token().clone() {
-                                    Token::EOF => break,
-                                    Token::Delim('(') => {
-                                        depth += 1;
-                                        arg.push('(');
-                                        self.consume_token();
-                                    }
-                                    Token::Delim(')') => {
-                                        depth -= 1;
-                                        if depth == 0 {
-                                            self.consume_token();
-                                            break;
-                                        }
-                                        arg.push(')');
-                                        self.consume_token();
-                                    }
-                                    Token::Ident(s) => {
-                                        arg.push_str(&s);
-                                        self.consume_token();
-                                    }
-                                    Token::String(s) => {
-                                        arg.push_str(&s);
-                                        self.consume_token();
-                                    }
-                                    Token::Delim(c) => {
-                                        arg.push(c);
-                                        self.consume_token();
-                                    }
-                                    Token::Whitespace => {
-                                        arg.push(' ');
-                                        self.consume_token();
-                                    }
-                                    Token::Comment(s) => {
-                                        arg.push_str(&s);
-                                        self.consume_token();
-                                    }
-                                    t => {
-                                        arg.push_str(&format!("{:?}", t));
-                                        self.consume_token();
-                                    }
-                                }
-                            }
-                            sel.pseudo_element = Some(format!("{}({})", name, arg.trim()));
-                        } else {
-                            // ::name without arguments — check for optional (args)
-                            if self.peek_token() == &Token::Delim('(') {
-                                self.consume_token(); // consume '('
-                                let mut arg = String::new();
-                                let mut depth = 1u32;
-                                while depth > 0 {
-                                    match self.peek_token().clone() {
-                                        Token::EOF => break,
-                                        Token::Delim('(') => {
-                                            depth += 1;
-                                            arg.push('(');
-                                            self.consume_token();
-                                        }
-                                        Token::Delim(')') => {
-                                            depth -= 1;
-                                            if depth == 0 {
-                                                self.consume_token();
-                                                break;
-                                            }
-                                            arg.push(')');
-                                            self.consume_token();
-                                        }
-                                        Token::Ident(s) => {
-                                            arg.push_str(&s);
-                                            self.consume_token();
-                                        }
-                                        Token::String(s) => {
-                                            arg.push_str(&s);
-                                            self.consume_token();
-                                        }
-                                        Token::Delim(c) => {
-                                            arg.push(c);
-                                            self.consume_token();
-                                        }
-                                        Token::Whitespace => {
-                                            arg.push(' ');
-                                            self.consume_token();
-                                        }
-                                        Token::Comment(s) => {
-                                            arg.push_str(&s);
-                                            self.consume_token();
-                                        }
-                                        t => {
-                                            arg.push_str(&format!("{:?}", t));
-                                            self.consume_token();
-                                        }
-                                    }
-                                }
-                                sel.pseudo_element = Some(format!("{}({})", name, arg.trim()));
-                            } else {
-                                sel.pseudo_element = Some(name);
-                            }
-                        }
-                    } else {
-                        let pseudo_class = match self.consume_token() {
-                            Token::Ident(name)
-                                // Legacy single-colon pseudo-element syntax
-                                // (`:before`, `:after`) — normalized to the
-                                // pseudo-element field.
-                                if matches!(
-                                    name.to_ascii_lowercase().as_str(),
-                                    "before" | "after" | "first-line" | "first-letter"
-                                ) =>
-                            {
-                                let sel = current_selector.get_or_insert_with(|| Selector {
-                                    is_nesting: false,
-                                    tag: None,
-                                    id: None,
-                                    classes: vec![],
-                                    attributes: vec![],
-                                    pseudo_classes: vec![],
-                                    pseudo_element: None,
-                                });
-                                sel.pseudo_element = Some(name);
-                                continue;
-                            }
-                            Token::Ident(name) => Some(PseudoClass::Simple(name)),
-                            Token::Function(name) => {
-                                if self.peek_token() == &Token::Delim('(') {
-                                    self.consume_token();
-                                }
-                                let lower_name = name.to_ascii_lowercase();
-                                let pseudo = match lower_name.as_str() {
-                                    "is" | "where" | "not" => PseudoClass::SelectorList {
-                                        name: lower_name,
-                                        selectors: self.parse_selector_list_until(Some(')')),
-                                    },
-                                    "lang" => {
-                                        let mut language = String::new();
-                                        // A language tag is a single ident, but
-                                        // tolerate whitespace so
-                                        // `:lang( en )` still parses.
-                                        while let Token::Ident(part) = self.peek_token().clone() {
-                                            self.consume_token();
-                                            if !language.is_empty() {
-                                                language.push('-');
-                                            }
-                                            language.push_str(&part);
-                                        }
-                                        PseudoClass::Lang(language)
-                                    }
-                                    "nth-child" | "nth-last-child" | "nth-of-type"
-                                    | "nth-last-of-type" => {
-                                        let tokens = self.consume_until_closing_parenthesis();
-                                        let (a, b) =
-                                            parse_an_plus_b(&tokens).unwrap_or((0, i32::MIN));
-                                        PseudoClass::Nth {
-                                            name: lower_name,
-                                            a,
-                                            b,
-                                        }
-                                    }
-                                    _ => {
-                                        self.consume_until_closing_parenthesis();
-                                        PseudoClass::SelectorList {
-                                            name: lower_name,
-                                            selectors: Vec::new(),
-                                        }
-                                    }
-                                };
-                                if self.peek_token() == &Token::Delim(')') {
-                                    self.consume_token();
-                                }
-                                Some(pseudo)
-                            }
-                            _ => None,
-                        };
-                        if let Some(pseudo_class) = pseudo_class {
-                            let sel = current_selector.get_or_insert_with(|| Selector {
-                                is_nesting: false,
-                                tag: None,
-                                id: None,
-                                classes: vec![],
-                                attributes: vec![],
-                                pseudo_classes: vec![],
-                                pseudo_element: None,
-                            });
-                            sel.pseudo_classes.push(pseudo_class);
-                        }
-                    }
-                }
+                Token::Delim(':') => self.parse_pseudo_selector(&mut builder),
 
-                Token::Delim('[') => {
-                    self.consume_token();
-                    while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
-                        self.consume_token();
-                    }
-
-                    let name = match self.consume_token() {
-                        Token::Ident(name) => name,
-                        _ => continue,
-                    };
-
-                    while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
-                        self.consume_token();
-                    }
-
-                    let operator = match self.peek_token() {
-                        Token::Delim('=') => {
-                            self.consume_token();
-                            AttributeSelectorOperator::Equals
-                        }
-                        Token::Delim('~')
-                        | Token::Delim('|')
-                        | Token::Delim('^')
-                        | Token::Delim('$')
-                        | Token::Delim('*') => {
-                            let operator = match self.consume_token() {
-                                Token::Delim(c) => c,
-                                _ => unreachable!(),
-                            };
-
-                            if self.peek_token() != &Token::Delim('=') {
-                                continue;
-                            }
-                            self.consume_token();
-
-                            match operator {
-                                '~' => AttributeSelectorOperator::Includes,
-                                '|' => AttributeSelectorOperator::DashMatch,
-                                '^' => AttributeSelectorOperator::Prefix,
-                                '$' => AttributeSelectorOperator::Suffix,
-                                '*' => AttributeSelectorOperator::Substring,
-                                _ => unreachable!(),
-                            }
-                        }
-                        _ => AttributeSelectorOperator::Exists,
-                    };
-
-                    let value = if operator == AttributeSelectorOperator::Exists {
-                        None
-                    } else {
-                        while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
-                            self.consume_token();
-                        }
-
-                        match self.consume_token() {
-                            Token::Ident(value) | Token::String(value) => Some(value),
-                            _ => continue,
-                        }
-                    };
-
-                    while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
-                        self.consume_token();
-                    }
-                    if self.peek_token() == &Token::Delim(']') {
-                        self.consume_token();
-                        let sel = current_selector.get_or_insert_with(|| Selector {
-                            is_nesting: false,
-                            tag: None,
-                            id: None,
-                            classes: vec![],
-                            attributes: vec![],
-                            pseudo_classes: vec![],
-                            pseudo_element: None,
-                        });
-                        sel.attributes.push(AttributeSelector {
-                            name,
-                            operator,
-                            value,
-                        });
-                    }
-                }
+                Token::Delim('[') => self.parse_attribute_selector(&mut builder),
 
                 Token::Whitespace | Token::Comment(_) => {
-                    // descendant combinator
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    if current_combinator.is_none() {
-                        current_combinator = Some(Combinator::Descendant);
-                    }
+                    builder.consume_whitespace_combinator();
                     self.consume_token();
                 }
 
                 Token::Delim('>') => {
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    current_combinator = Some(Combinator::Child);
+                    builder.push_combinator(Combinator::Child);
                     self.consume_token();
                 }
 
                 Token::Delim('+') | Token::Delim('~') => {
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    current_combinator = Some(if token == Token::Delim('+') {
+                    let combinator = if token == Token::Delim('+') {
                         Combinator::NextSibling
                     } else {
                         Combinator::SubsequentSibling
-                    });
+                    };
+                    builder.push_combinator(combinator);
                     self.consume_token();
                 }
 
                 Token::Delim('*') => {
-                    current_selector.get_or_insert_with(|| Selector {
-                        is_nesting: false,
-                        tag: None,
-                        id: None,
-                        classes: vec![],
-                        attributes: vec![],
-                        pseudo_classes: vec![],
-                        pseudo_element: None,
-                    });
+                    builder.current_selector_mut();
                     self.consume_token();
                 }
 
                 Token::Delim('&') => {
-                    let sel = current_selector.get_or_insert_with(|| Selector {
-                        is_nesting: false,
-                        tag: None,
-                        id: None,
-                        classes: vec![],
-                        attributes: vec![],
-                        pseudo_classes: vec![],
-                        pseudo_element: None,
-                    });
-                    sel.is_nesting = true;
+                    builder.current_selector_mut().is_nesting = true;
                     self.consume_token();
                 }
 
                 Token::Delim(',') => {
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    parts.reverse();
-                    selectors.push(ComplexSelector {
-                        parts: parts.clone(),
-                    });
-                    parts.clear();
-                    current_combinator = None;
+                    builder.finish_comma_item();
                     self.consume_token();
-
-                    while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
-                        self.consume_token();
-                    }
+                    self.skip_whitespace_and_comments();
                 }
 
                 Token::Delim(')') if terminator == Some(')') => {
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    if !parts.is_empty() {
-                        parts.reverse();
-                        selectors.push(ComplexSelector { parts });
-                    }
+                    builder.finish_complex_selector();
                     break;
                 }
 
                 Token::Delim('{') | Token::EOF => {
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    if !parts.is_empty() {
-                        parts.reverse();
-                        selectors.push(ComplexSelector { parts });
-                    }
+                    builder.finish_complex_selector();
                     break;
                 }
 
@@ -1735,7 +1400,243 @@ impl Parser {
             }
         }
 
-        selectors
+        builder.selectors
+    }
+
+    fn parse_class_selector(&mut self, builder: &mut SelectorListBuilder) {
+        self.consume_token(); // '.'
+        if let Token::Ident(class) = self.consume_token() {
+            builder.current_selector_mut().classes.push(class);
+        }
+    }
+
+    fn parse_pseudo_selector(&mut self, builder: &mut SelectorListBuilder) {
+        self.consume_token(); // first ':'
+        if self.peek_token() == &Token::Delim(':') {
+            self.parse_pseudo_element_selector(builder);
+        } else {
+            self.parse_pseudo_class_selector(builder);
+        }
+    }
+
+    /// Parse a pseudo-element selector after the first `:`.
+    fn parse_pseudo_element_selector(&mut self, builder: &mut SelectorListBuilder) {
+        self.consume_token(); // second ':'
+        let name_token = self.consume_token();
+        let is_function = matches!(name_token, Token::Function(_));
+        let name = match name_token {
+            Token::Ident(name) | Token::Function(name) => name,
+            _ => return,
+        };
+
+        // Function tokens leave their opening '(' in the stream. A plain
+        // pseudo-element can also carry optional parenthesized arguments.
+        let pseudo_element = if is_function || self.peek_token() == &Token::Delim('(') {
+            if self.peek_token() == &Token::Delim('(') {
+                self.consume_token();
+            }
+            let arguments = self.consume_parenthesized_text();
+            format!("{name}({})", arguments.trim())
+        } else {
+            name
+        };
+
+        builder.current_selector_mut().pseudo_element = Some(pseudo_element);
+    }
+
+    fn parse_pseudo_class_selector(&mut self, builder: &mut SelectorListBuilder) {
+        let pseudo_class = match self.consume_token() {
+            Token::Ident(name)
+                // Legacy single-colon pseudo-element syntax
+                // (`:before`, `:after`) — normalized to the
+                // pseudo-element field.
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "before" | "after" | "first-line" | "first-letter"
+                ) =>
+            {
+                builder.current_selector_mut().pseudo_element = Some(name);
+                return;
+            }
+            Token::Ident(name) => Some(PseudoClass::Simple(name)),
+            Token::Function(name) => Some(self.parse_functional_pseudo_class(name)),
+            _ => None,
+        };
+
+        if let Some(pseudo_class) = pseudo_class {
+            builder
+                .current_selector_mut()
+                .pseudo_classes
+                .push(pseudo_class);
+        }
+    }
+
+    fn parse_functional_pseudo_class(&mut self, name: String) -> PseudoClass {
+        if self.peek_token() == &Token::Delim('(') {
+            self.consume_token();
+        }
+
+        let lower_name = name.to_ascii_lowercase();
+        let pseudo_class = match lower_name.as_str() {
+            "is" | "where" | "not" => PseudoClass::SelectorList {
+                name: lower_name,
+                selectors: self.parse_selector_list_until(Some(')')),
+            },
+            "lang" => {
+                let mut language = String::new();
+                // A language tag is a single ident, but tolerate whitespace
+                // so `:lang( en )` still parses.
+                while let Token::Ident(part) = self.peek_token().clone() {
+                    self.consume_token();
+                    if !language.is_empty() {
+                        language.push('-');
+                    }
+                    language.push_str(&part);
+                }
+                PseudoClass::Lang(language)
+            }
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                let tokens = self.consume_until_closing_parenthesis();
+                let (a, b) = parse_an_plus_b(&tokens).unwrap_or((0, i32::MIN));
+                PseudoClass::Nth {
+                    name: lower_name,
+                    a,
+                    b,
+                }
+            }
+            _ => {
+                self.consume_until_closing_parenthesis();
+                PseudoClass::SelectorList {
+                    name: lower_name,
+                    selectors: Vec::new(),
+                }
+            }
+        };
+
+        if self.peek_token() == &Token::Delim(')') {
+            self.consume_token();
+        }
+
+        pseudo_class
+    }
+
+    fn parse_attribute_selector(&mut self, builder: &mut SelectorListBuilder) {
+        self.consume_token(); // '['
+        self.skip_whitespace_and_comments();
+
+        let name = match self.consume_token() {
+            Token::Ident(name) => name,
+            _ => return,
+        };
+
+        self.skip_whitespace_and_comments();
+
+        let operator = match self.peek_token() {
+            Token::Delim('=') => {
+                self.consume_token();
+                AttributeSelectorOperator::Equals
+            }
+            Token::Delim('~' | '|' | '^' | '$' | '*') => {
+                let operator = match self.consume_token() {
+                    Token::Delim(c) => c,
+                    _ => unreachable!(),
+                };
+
+                if self.peek_token() != &Token::Delim('=') {
+                    return;
+                }
+                self.consume_token();
+
+                match operator {
+                    '~' => AttributeSelectorOperator::Includes,
+                    '|' => AttributeSelectorOperator::DashMatch,
+                    '^' => AttributeSelectorOperator::Prefix,
+                    '$' => AttributeSelectorOperator::Suffix,
+                    '*' => AttributeSelectorOperator::Substring,
+                    _ => unreachable!(),
+                }
+            }
+            _ => AttributeSelectorOperator::Exists,
+        };
+
+        let value = if operator == AttributeSelectorOperator::Exists {
+            None
+        } else {
+            self.skip_whitespace_and_comments();
+            match self.consume_token() {
+                Token::Ident(value) | Token::String(value) => Some(value),
+                _ => return,
+            }
+        };
+
+        self.skip_whitespace_and_comments();
+        if self.peek_token() == &Token::Delim(']') {
+            self.consume_token();
+            builder
+                .current_selector_mut()
+                .attributes
+                .push(AttributeSelector {
+                    name,
+                    operator,
+                    value,
+                });
+        }
+    }
+
+    /// Consume parenthesized text up to the matching closing delimiter.
+    fn consume_parenthesized_text(&mut self) -> String {
+        let mut text = String::new();
+        let mut depth = 1u32;
+        while depth > 0 {
+            match self.peek_token().clone() {
+                Token::EOF => break,
+                Token::Delim('(') => {
+                    depth += 1;
+                    text.push('(');
+                    self.consume_token();
+                }
+                Token::Delim(')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.consume_token();
+                        break;
+                    }
+                    text.push(')');
+                    self.consume_token();
+                }
+                Token::Ident(s) => {
+                    text.push_str(&s);
+                    self.consume_token();
+                }
+                Token::String(s) => {
+                    text.push_str(&s);
+                    self.consume_token();
+                }
+                Token::Delim(c) => {
+                    text.push(c);
+                    self.consume_token();
+                }
+                Token::Whitespace => {
+                    text.push(' ');
+                    self.consume_token();
+                }
+                Token::Comment(s) => {
+                    text.push_str(&s);
+                    self.consume_token();
+                }
+                token => {
+                    text.push_str(&format!("{:?}", token));
+                    self.consume_token();
+                }
+            }
+        }
+        text
+    }
+
+    fn skip_whitespace_and_comments(&mut self) {
+        while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
+            self.consume_token();
+        }
     }
 
     /// Consume tokens through the matching `)` of a functional pseudo-class.
