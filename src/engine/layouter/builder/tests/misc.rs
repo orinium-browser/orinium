@@ -707,3 +707,86 @@ fn display_contents_promotes_children_into_parent() {
     let promoted = count_containers(&info);
     assert!(promoted >= 4, "promoted children present in info tree");
 }
+
+#[test]
+fn grid_auto_margin_does_not_fold_trailing_empty_track_into_free_space() {
+    let (mut layout, info) = layout_and_info_for(
+        r#"<div class="grid"><div class="side">s</div><div class="main">m</div></div>"#,
+        "body { margin: 0 } .grid { display: grid; grid-template-columns: 100px 1fr 100px; width: 800px } .main { margin: 0 auto; width: 100% }",
+    );
+    ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+    fn dump(n: &ui_layout::LayoutNode, depth: usize) {
+        let w = n
+            .layout_box
+            .iter()
+            .next()
+            .map(|b| b.border_box.width)
+            .unwrap_or(0.0);
+        let x = n
+            .layout_box
+            .iter()
+            .next()
+            .map(|b| b.border_box.x)
+            .unwrap_or(0.0);
+        eprintln!(
+            "{:indent$}Node w={:.1} x={:.1} children={}",
+            "",
+            w,
+            x,
+            n.children.len(),
+            indent = depth * 2
+        );
+        for c in &n.children {
+            if let Some(child) = c.node() {
+                dump(child, depth + 1);
+            } else {
+                eprintln!("{:indent$}Custom", "", indent = (depth + 1) * 2);
+            }
+        }
+    }
+    dump(&layout, 0);
+    correct_atomic_inline_spacing_with_info(&mut layout, &info);
+    let items = body_layout_children(&layout);
+    let main = items
+        .iter()
+        .filter_map(|child| child.node())
+        .find(|node| node.layout_box.width_box() >= 500.0)
+        .expect("main");
+    assert_eq!(
+        main.layout_box.iter().next().unwrap().border_box.x,
+        100.0,
+        "main must stay in its own track instead of drifting into the trailing empty track"
+    );
+}
+
+#[test]
+fn inline_atomic_element_advances_past_preceding_text() {
+    let (mut layout, info) = layout_and_info_for(
+        r#"<p><a><code>all</code></a> <span class="badge">Implemented</span></p>"#,
+        "body { margin: 0 } a, code { display: inline } .badge { display: inline-block; padding: 0.05rem 0.45rem; border: 1px solid black; font-size: 0.75rem }",
+    );
+    ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+    correct_atomic_inline_spacing_with_info(&mut layout, &info);
+
+    fn find_badge(n: &ui_layout::LayoutNode) -> Option<&ui_layout::LayoutNode> {
+        for c in &n.children {
+            if let Some(child) = c.node() {
+                if let Some(b) = child.layout_box.iter().next() {
+                    if b.border_box.width > 50.0 && b.border_box.width < 100.0 {
+                        return Some(child);
+                    }
+                }
+                if let Some(found) = find_badge(child) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    let badge = find_badge(&layout).expect("badge");
+    let x = badge.layout_box.iter().next().unwrap().border_box.x;
+    assert!(
+        x > 5.0,
+        "inline atomic element must start after preceding text, got x={x}"
+    );
+}
