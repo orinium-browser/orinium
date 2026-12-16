@@ -18,10 +18,10 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::engine::css::values::CssIdent;
+use crate::engine::css::values::ValueSeparator;
 
 use super::tokenizer::{Token, Tokenizer};
-use super::values::{CssValue, Unit};
+use super::values::{CssValue, SeparatedCssValues, Unit};
 
 /// Node kinds used in the CSS syntax tree.
 ///
@@ -56,33 +56,32 @@ pub enum CssNodeType {
     Declaration {
         /// Property name
         name: String,
-
-        value: CssValue,
+        value: SeparatedCssValues,
     },
+}
+
+/// A parsed keyframe stop inside `@keyframes`.
+#[derive(Debug, Clone)]
+pub struct KeyframeStop {
+    pub selectors: Vec<KeyframeSelector>,
+    pub declarations: Vec<(String, SeparatedCssValues)>,
 }
 
 /// A selector/offset for a keyframe stop (e.g. `0%`, `100%`, `from`, `to`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyframeSelector(pub CssValue);
 
-/// A parsed keyframe stop inside `@keyframes`.
-#[derive(Debug, Clone)]
-pub struct KeyframeStop {
-    pub selectors: Vec<KeyframeSelector>,
-    pub declarations: Vec<(String, CssValue, bool)>,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum AtQuery {
     Keyword(String), // screen, and, not
     Condition {
-        name: String,    // max-width
-        value: CssValue, // 600px
+        name: String,              // max-width
+        value: SeparatedCssValues, // 600px
     },
     Range {
-        left: Option<(CssValue, RangeOperator)>,
+        left: Option<(SeparatedCssValues, RangeOperator)>,
         name: String,
-        right: Option<(RangeOperator, CssValue)>,
+        right: Option<(RangeOperator, SeparatedCssValues)>,
     },
     Group(Vec<AtQuery>), // ( ... )
 }
@@ -970,8 +969,14 @@ impl Parser {
                         let mut declarations = Vec::new();
                         for node in declaration_nodes {
                             if let CssNodeType::Declaration { name, value } = node.node {
-                                let (value, important) = Self::extract_important_value(&value);
-                                declarations.push((name, value, important));
+                                let (value, important) = extract_important(&value);
+
+                                // In accordance with the CSS specification,
+                                // declarations with an `!important` flag
+                                // set within keyframes are ignored.
+                                if !important {
+                                    declarations.push((name, value));
+                                }
                             }
                         }
                         stops.push(KeyframeStop {
@@ -983,30 +988,6 @@ impl Parser {
             }
         }
         Ok(stops)
-    }
-
-    fn extract_important_value(value: &CssValue) -> (CssValue, bool) {
-        match value {
-            CssValue::List(list) if list.len() >= 2 => {
-                let len = list.len();
-                let is_important = matches!(
-                    (&list[len - 2], &list[len - 1]),
-                    (CssValue::Keyword(bang), CssValue::Keyword(ident))
-                    if bang == "!" && ident.eq_ignore_ascii_case("important")
-                );
-                if is_important {
-                    let value = if len - 2 == 1 {
-                        list[0].clone()
-                    } else {
-                        CssValue::List(list[..len - 2].to_vec())
-                    };
-                    (value, true)
-                } else {
-                    (value.clone(), false)
-                }
-            }
-            _ => (value.clone(), false),
-        }
     }
 
     fn parse_at_query(tokens: Vec<Token>) -> ParseResult<AtQuery> {
@@ -1205,7 +1186,7 @@ impl Parser {
     fn try_parse_at_query_value(
         tokens: &[Token],
         cursor: &mut usize,
-    ) -> ParseResult<Option<CssValue>> {
+    ) -> ParseResult<Option<SeparatedCssValues>> {
         let start = *cursor;
 
         match tokens.get(*cursor) {
@@ -1223,7 +1204,10 @@ impl Parser {
         }
     }
 
-    fn parse_at_query_value(tokens: &[Token], cursor: &mut usize) -> ParseResult<CssValue> {
+    fn parse_at_query_value(
+        tokens: &[Token],
+        cursor: &mut usize,
+    ) -> ParseResult<SeparatedCssValues> {
         let mut buf = Vec::new();
         let mut paren_depth = 0;
 
@@ -1247,7 +1231,7 @@ impl Parser {
             }
         }
 
-        Self::parse_tokens_to_css_value(buf).map(Self::wrap_css_values)
+        Self::parse_tokens_to_separated_values(buf)
     }
 
     /// Parse a qualified rule (e.g., `div { color: red; }`).
@@ -1695,10 +1679,9 @@ impl Parser {
                         children.push(CssNode {
                             node: CssNodeType::Declaration {
                                 name: std::mem::take(&mut name),
-                                value: Self::parse_tokens_to_css_value(std::mem::take(
+                                value: Self::parse_tokens_to_separated_values(std::mem::take(
                                     &mut value_tokens,
                                 ))
-                                .map(Self::wrap_css_values)
                                 .map_err(|e| {
                                     e.with_context(
                                         "parse_declaration: failed to parse declaration value list",
@@ -1724,10 +1707,9 @@ impl Parser {
                             children.push(CssNode {
                                 node: CssNodeType::Declaration {
                                     name: std::mem::take(&mut name),
-                                    value: Self::parse_tokens_to_css_value(std::mem::take(
+                                    value: Self::parse_tokens_to_separated_values(std::mem::take(
                                         &mut value_tokens,
-                                    ))
-                                    .map(Self::wrap_css_values)?,
+                                    ))?,
                                 },
                                 children: vec![],
                             });
@@ -1763,78 +1745,6 @@ impl Parser {
         Ok(children)
     }
 
-    /// Parses the contents of a `(...)` functional group (excluding the outer
-    /// parentheses) into a list of comma-separated arguments.
-    ///
-    /// The outer `Vec` holds comma-separated arguments and each inner `Vec`
-    /// holds the whitespace-separated components of that argument. Keeping
-    /// both boundaries preserves the syntactic structure so that, for example,
-    /// `minmax(100px, 1fr)` yields two arguments while `circle(50% at 50%)`
-    /// yields a single argument with several components.
-    fn parse_function_arguments(tokens: Vec<Token>) -> ParseResult<Vec<Vec<CssValue>>> {
-        // Split into comma-separated argument groups, respecting nesting.
-        let mut arguments: Vec<Vec<Token>> = Vec::new();
-        let mut current: Vec<Token> = Vec::new();
-        let mut depth = 0usize;
-
-        for token in tokens {
-            match token {
-                Token::Delim('(') => {
-                    depth += 1;
-                    current.push(token);
-                }
-                Token::Delim(')') => {
-                    depth = depth.saturating_sub(1);
-                    current.push(token);
-                }
-                Token::Delim(',') if depth == 0 => {
-                    arguments.push(std::mem::take(&mut current));
-                }
-                _ => current.push(token),
-            }
-        }
-        if !current.is_empty() || arguments.is_empty() {
-            arguments.push(current);
-        }
-
-        // Within each argument, split on top-level whitespace into components.
-        let mut result = Vec::new();
-        for argument in arguments {
-            let mut components = Vec::new();
-            let mut component_tokens: Vec<Token> = Vec::new();
-            let mut component_depth = 0usize;
-
-            for token in argument {
-                match token {
-                    Token::Whitespace if component_depth == 0 => {
-                        if !component_tokens.is_empty() {
-                            let values = Self::parse_tokens_to_css_value(std::mem::take(
-                                &mut component_tokens,
-                            ))?;
-                            components.push(Self::wrap_css_values(values));
-                        }
-                    }
-                    Token::Delim('(') => {
-                        component_depth += 1;
-                        component_tokens.push(token);
-                    }
-                    Token::Delim(')') => {
-                        component_depth = component_depth.saturating_sub(1);
-                        component_tokens.push(token);
-                    }
-                    _ => component_tokens.push(token),
-                }
-            }
-            if !component_tokens.is_empty() {
-                let values = Self::parse_tokens_to_css_value(component_tokens)?;
-                components.push(Self::wrap_css_values(values));
-            }
-            result.push(components);
-        }
-
-        Ok(result)
-    }
-
     /// Tokenizes a standalone media query list (e.g. `screen and
     /// (max-width: 600px)`) into the same [`AtQuery`] shape `@media` preludes
     /// produce, so it can be evaluated against a [`MediaEnvironment`].
@@ -1848,48 +1758,20 @@ impl Parser {
         Self::parse_at_query(tokens).ok()
     }
 
-    /// Convert parsed values into one `CssValue` at the caller's boundary.
-    ///
-    /// An empty sequence becomes an empty keyword, one value is kept as-is,
-    /// and several values become a `CssValue::List`.
-    fn wrap_css_values(mut values: Vec<CssValue>) -> CssValue {
-        match values.len() {
-            0 => CssValue::Keyword(CssIdent::new_static("")),
-            1 => values.remove(0),
-            _ => CssValue::List(values),
-        }
-    }
-
-    /// Wrap a parenthesized group as a `CssValue::List` while preserving the
-    /// empty-group representation.
-    fn wrap_css_values_as_list(values: Vec<CssValue>) -> CssValue {
-        match Self::wrap_css_values(values) {
-            CssValue::List(values) => CssValue::List(values),
-            value => CssValue::List(vec![value]),
-        }
-    }
-
     /// Parse tokens into a flat list of CSS values.
     ///
     /// Parenthesized groups and functions keep their nested structure. The
     /// caller decides whether to wrap the returned values into a
     /// `CssValue::List` or keep a single value.
-    pub fn parse_tokens_to_css_value(tokens: Vec<Token>) -> ParseResult<Vec<CssValue>> {
-        let mut values = vec![];
-        let mut iter = tokens.into_iter();
+    pub fn parse_tokens_to_separated_values(tokens: Vec<Token>) -> ParseResult<SeparatedCssValues> {
+        let mut values = SeparatedCssValues::empty();
+        let mut iter = tokens.into_iter().peekable();
 
         while let Some(token) = iter.next() {
-            log::debug!(target: "CssParser", "parse_tokens_to_css_value: token={:?}", token);
+            log::debug!(target: "CssParser", "parse_tokens_to_separated_values: token={:?}", token);
 
-            match token {
-                Token::Ident(s) => values.push(CssValue::Keyword(s.into())),
-
-                Token::Delim(',') => {
-                    // Preserve comma as a Separator so consumers can split
-                    // multi-layer value lists (e.g. background, font-family)
-                    // into per-layer groups instead of relying on heuristics.
-                    values.push(CssValue::Separator);
-                }
+            let value = match token {
+                Token::Ident(s) => CssValue::Keyword(s.into()),
 
                 Token::Delim('(') => {
                     // 括弧で囲まれたグループを入れ子の `CssValue::List` として
@@ -1915,8 +1797,7 @@ impl Parser {
                         }
                     }
 
-                    let inner = Self::parse_tokens_to_css_value(group_tokens)?;
-                    values.push(Self::wrap_css_values_as_list(inner));
+                    CssValue::List(Self::parse_tokens_to_separated_values(group_tokens)?)
                 }
 
                 Token::Delim(')') => {
@@ -1928,17 +1809,17 @@ impl Parser {
                     let mut s = [0_u8; 4];
                     let s = c.encode_utf8(&mut s);
 
-                    values.push(CssValue::Keyword(s.into()));
+                    CssValue::Keyword(s.into())
                 }
 
-                Token::Number(n) => values.push(CssValue::Number(n)),
+                Token::Number(n) => CssValue::Number(n),
 
-                Token::String(s) => values.push(CssValue::String(s)),
+                Token::String(s) => CssValue::String(s),
 
-                Token::Url(raw) => values.push(CssValue::Function(
+                Token::Url(raw) => CssValue::Function(
                     "url".to_string(),
-                    vec![vec![CssValue::String(raw)]],
-                )),
+                    SeparatedCssValues::single(CssValue::String(raw)),
+                ),
 
                 Token::Dimension(value, unit) => {
                     let unit = match unit.as_str() {
@@ -1964,10 +1845,10 @@ impl Parser {
                         "fr" => Unit::Fr,
                         _ => Unit::Unknown,
                     };
-                    values.push(CssValue::Length(value, unit));
+                    CssValue::Length(value, unit)
                 }
 
-                Token::Hash(s) => values.push(CssValue::Color(s)),
+                Token::Hash(s) => CssValue::Color(s),
 
                 Token::Function(name) => {
                     // () の中を、外側の括弧を除いて集める
@@ -1993,17 +1874,61 @@ impl Parser {
                         }
                     }
 
-                    let args = Self::parse_function_arguments(func_tokens)
+                    let args = Self::parse_tokens_to_separated_values(func_tokens)
                         .map_err(|e| e.with_context("parse function args"))?;
 
-                    values.push(CssValue::Function(name, args));
+                    CssValue::Function(name, args)
                 }
 
+                Token::Whitespace => continue,
+
                 _ => continue,
-            }
+            };
+
+            let separator = match iter.peek() {
+                Some(Token::Delim(',')) => {
+                    iter.next();
+                    ValueSeparator::Comma
+                }
+                Some(Token::Whitespace) => {
+                    if matches!(iter.peek(), Some(Token::Delim(','))) {
+                        iter.next();
+                        ValueSeparator::Comma
+                    } else {
+                        ValueSeparator::Space
+                    }
+                }
+
+                _ => ValueSeparator::None,
+            };
+
+            values.push(value, separator);
         }
 
         Ok(values)
+    }
+}
+
+/// Extract `!important` from a CSS value.
+///
+/// `border: 1px solid black !important` is parsed as a `List` where the
+/// last two items are `Keyword("!")` and `Keyword("important")`.
+pub fn extract_important(value: &SeparatedCssValues) -> (SeparatedCssValues, bool) {
+    match value {
+        value if value.len() >= 2 => {
+            let len = value.len();
+            let is_important = matches!(
+                (value.get(len - 2), value.get(len - 1)),
+                (Some(CssValue::Keyword(bang)), Some(CssValue::Keyword(ident)))
+                if bang == "!" && ident.eq_ignore_ascii_case("important")
+            );
+            if is_important {
+                (value.prefix(len - 2), true)
+            } else {
+                (value.clone(), false)
+            }
+        }
+        _ => (value.clone(), false),
     }
 }
 
@@ -2174,6 +2099,8 @@ impl std::fmt::Display for ComplexSelector {
 mod tests {
     use super::*;
 
+    use crate::{engine::css::values::SeparatedCssValue, separated_css_values};
+
     #[test]
     fn complex_selector_display_renders_combinators_and_compounds() {
         let stylesheet = Parser::new("div.a > p#x + span:hover { color: red; }")
@@ -2207,14 +2134,11 @@ mod tests {
         assert_eq!(stops[0].selectors.len(), 1);
         assert_eq!(stops[0].declarations.len(), 1);
         assert_eq!(stops[0].declarations[0].0, "opacity");
-        assert!(!stops[0].declarations[0].2);
 
         assert_eq!(stops[1].selectors.len(), 1);
         assert_eq!(stops[1].declarations[0].0, "opacity");
 
-        assert_eq!(stops[2].selectors.len(), 1);
-        assert_eq!(stops[2].declarations[0].0, "opacity");
-        assert!(stops[2].declarations[0].2);
+        assert_eq!(stops[2].selectors.len(), 0);
     }
 
     #[test]
@@ -2260,11 +2184,11 @@ mod tests {
         };
         assert_eq!(
             value,
-            &CssValue::List(vec![
-                CssValue::Length(100.0, Unit::Px),
-                CssValue::Length(2.0, Unit::Fr),
-                CssValue::Keyword("auto".into()),
-            ])
+            &separated_css_values!(
+                Length(100.0, Unit::Px)
+                Length(2.0, Unit::Fr)
+                Keyword("auto")
+            )
         );
     }
 
@@ -2284,29 +2208,26 @@ mod tests {
         };
         assert_eq!(
             value,
-            &CssValue::Function(
+            &SeparatedCssValues::single(CssValue::Function(
                 "repeat".into(),
-                vec![
-                    vec![CssValue::Keyword("auto-fit".into())],
-                    vec![CssValue::Function(
+                separated_css_values!(
+                    Keyword("auto-fit"),
+                    Function(
                         "minmax".into(),
-                        vec![
-                            vec![CssValue::Length(100.0, Unit::Px)],
-                            vec![CssValue::Length(1.0, Unit::Fr)],
-                        ],
-                    )],
-                ],
-            )
+                        separated_css_values!(Length(100.0, Unit::Px), Length(1.0, Unit::Fr))
+                    )
+                )
+            ))
         );
         let CssNodeType::Declaration { value, .. } = declarations[1].node() else {
             panic!("expected declaration");
         };
         assert_eq!(
             value,
-            &CssValue::List(vec![
-                CssValue::String("header header".into()),
-                CssValue::String("sidebar main".into()),
-            ])
+            &separated_css_values!(
+                String("header header")
+                String("sidebar main")
+            )
         );
     }
 
@@ -2321,23 +2242,17 @@ mod tests {
         };
         assert_eq!(
             value,
-            &CssValue::Function(
+            &SeparatedCssValues::single(CssValue::Function(
                 "foo".into(),
-                vec![
-                    vec![
-                        CssValue::Keyword("a".into()),
-                        CssValue::Keyword("+".into()),
-                        CssValue::Keyword("b".into()),
-                    ],
-                    vec![CssValue::Keyword("c".into())],
-                    vec![CssValue::Keyword("d".into())],
-                ],
-            )
+                separated_css_values!(
+                    Keyword("a") Keyword("+") Keyword("b"), Keyword("c"), Keyword("d")
+                )
+            ))
         );
     }
 
     #[test]
-    fn github_calc_with_nested_parentheses_preserves_grouping() {
+    fn calc_preserves_nested_parentheses_and_value_separators() {
         let css =
             r#"main { font-size: calc( 8px + (12 - 8) * ( (100vw - 400px) / ( 800 - 400) ) ); }"#;
         let stylesheet = Parser::new(css).parse().unwrap();
@@ -2345,35 +2260,35 @@ mod tests {
         let CssNodeType::Declaration { value, .. } = declaration else {
             panic!("expected declaration");
         };
-        // 括弧グループは入れ子の List として保持され、演算の結合が失われない。
+
         assert_eq!(
             value,
-            &CssValue::Function(
+            &SeparatedCssValues::single(CssValue::Function(
                 "calc".into(),
-                vec![vec![
-                    CssValue::Length(8.0, Unit::Px),
-                    CssValue::Keyword("+".into()),
-                    CssValue::List(vec![
-                        CssValue::Number(12.0),
-                        CssValue::Keyword("-".into()),
-                        CssValue::Number(8.0),
-                    ]),
-                    CssValue::Keyword("*".into()),
-                    CssValue::List(vec![
-                        CssValue::List(vec![
-                            CssValue::Length(100.0, Unit::Vw),
-                            CssValue::Keyword("-".into()),
-                            CssValue::Length(400.0, Unit::Px),
-                        ]),
-                        CssValue::Keyword("/".into()),
-                        CssValue::List(vec![
-                            CssValue::Number(800.0),
-                            CssValue::Keyword("-".into()),
-                            CssValue::Number(400.0),
-                        ]),
-                    ]),
-                ]],
-            )
+                separated_css_values!(
+                    Length(8.0, Unit::Px)
+                    Keyword("+")
+                    List[
+                        Number(12.0)
+                        Keyword("-")
+                        Number(8.0)
+                    ]
+                    Keyword("*")
+                    List[
+                        List[
+                            Length(100.0, Unit::Vw)
+                            Keyword("-")
+                            Length(400.0, Unit::Px)
+                        ]
+                        Keyword("/")
+                        List[
+                            Number(800.0)
+                            Keyword("-")
+                            Number(400.0)
+                        ]
+                    ]
+                ),
+            )),
         );
     }
 

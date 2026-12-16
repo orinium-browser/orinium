@@ -33,6 +33,256 @@ pub enum Unit {
     Unknown,
 }
 
+/// The separator between CSS values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueSeparator {
+    /// A comma (`,`) separator.
+    Comma,
+    /// A whitespace separator.
+    Space,
+    /// No separator.
+    None,
+}
+
+/// A CSS value paired with its following separator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeparatedCssValue {
+    /// The CSS value.
+    pub value: CssValue,
+    /// The separator following this value.
+    pub separator: ValueSeparator,
+}
+
+/// A sequence of CSS values with their separators.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SeparatedCssValues(pub Vec<SeparatedCssValue>);
+
+/// Creates a `SeparatedCssValues` from CSS-like value syntax.
+///
+/// Separators are inferred from the syntax:
+/// - Whitespace (or adjacent values): `ValueSeparator::Space`
+/// - `,`: `ValueSeparator::Comma`
+/// - `/`: `ValueSeparator::None`
+///
+/// The last value always receives `ValueSeparator::None`.
+/// Nested lists can be expressed using brackets.
+///
+/// # Example
+/// ```ignore
+/// separated_css_values!(
+///     Length(8.0, Unit::Px)
+///     Keyword("+")
+///     List[
+///         Number(12.0)
+///         Keyword("-")
+///         Number(8.0)
+///     ]
+/// )
+/// ```
+#[macro_export]
+macro_rules! separated_css_values {
+    // Parse a nested list.
+    (@value List [$($values:tt)*]) => {
+        CssValue::List(
+            $crate::separated_css_values!($($values)*)
+        )
+    };
+
+    // Parse a keyword.
+    (@value Keyword ($($args:tt)*)) => {
+        CssValue::Keyword($($args)*.into())
+    };
+
+    // Parse a string.
+    (@value String ($($args:tt)*)) => {
+        CssValue::String($($args)*.into())
+    };
+
+    // Parse a regular CSS value.
+    (@value $variant:ident ($($args:tt)*)) => {
+        CssValue::$variant($($args)*)
+    };
+
+    // Value followed by a comma.
+    (@parse $values:ident; $variant:ident $args:tt, $($rest:tt)+) => {{
+        $values.push(SeparatedCssValue {
+            value: $crate::separated_css_values!(@value $variant $args),
+            separator: ValueSeparator::Comma,
+        });
+        $crate::separated_css_values!(@parse $values; $($rest)+);
+    }};
+
+    // Value followed by a slash.
+    (@parse $values:ident; $variant:ident $args:tt / $($rest:tt)+) => {{
+        $values.push(SeparatedCssValue {
+            value: $crate::separated_css_values!(@value $variant $args),
+            separator: ValueSeparator::None,
+        });
+        $crate::separated_css_values!(@parse $values; $($rest)+);
+    }};
+
+    // Value followed by another value.
+    (@parse $values:ident; $variant:ident $args:tt $($rest:tt)+) => {{
+        $values.push(SeparatedCssValue {
+            value: $crate::separated_css_values!(@value $variant $args),
+            separator: ValueSeparator::Space,
+        });
+        $crate::separated_css_values!(@parse $values; $($rest)+);
+    }};
+
+    // Last value.
+    (@parse $values:ident; $variant:ident $args:tt) => {{
+        $values.push(SeparatedCssValue {
+            value: $crate::separated_css_values!(@value $variant $args),
+            separator: ValueSeparator::None,
+        });
+    }};
+
+    // Empty input.
+    (@parse $values:ident;) => {};
+
+    // Public entry point.
+    ($($values:tt)*) => {{
+        let mut values = Vec::new();
+        $crate::separated_css_values!(@parse values; $($values)*);
+        SeparatedCssValues::new(values)
+    }};
+}
+
+impl SeparatedCssValues {
+    pub fn as_separated_slice(&self) -> &[SeparatedCssValue] {
+        &self.0
+    }
+
+    pub fn push(&mut self, value: CssValue, separator: ValueSeparator) {
+        self.0.push(SeparatedCssValue { value, separator })
+    }
+
+    pub fn new(values: Vec<SeparatedCssValue>) -> Self {
+        Self(values)
+    }
+
+    pub fn empty() -> Self {
+        Self(vec![])
+    }
+
+    pub fn single(value: CssValue) -> Self {
+        Self(vec![SeparatedCssValue {
+            value,
+            separator: ValueSeparator::None,
+        }])
+    }
+
+    pub fn new_with_separator(value: Vec<CssValue>, separator: ValueSeparator) -> Self {
+        let mut value = value
+            .into_iter()
+            .map(|v| SeparatedCssValue {
+                value: v,
+                separator,
+            })
+            .collect::<Vec<SeparatedCssValue>>();
+
+        if let Some(v) = value.last_mut() {
+            v.separator = ValueSeparator::None
+        }
+
+        Self(value)
+    }
+
+    pub fn try_as_single(&self) -> Option<&CssValue> {
+        if self.len() == 1 { self.first() } else { None }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn first(&self) -> Option<&CssValue> {
+        self.0.first().map(|item| &item.value)
+    }
+
+    pub fn last(&self) -> Option<&CssValue> {
+        self.0.last().map(|item| &item.value)
+    }
+
+    pub fn get(&self, index: usize) -> Option<&CssValue> {
+        self.0.get(index).map(|item| &item.value)
+    }
+
+    pub fn prefix(&self, index: usize) -> Self {
+        Self(self.0[0..index].into())
+    }
+
+    pub fn suffix(&self, index: usize) -> Self {
+        Self(self.0[index..].into())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &CssValue> + '_ {
+        self.0.iter().map(|item| &item.value)
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut CssValue> + '_ {
+        self.0.iter_mut().map(|item| &mut item.value)
+    }
+
+    pub fn to_values(&self) -> Vec<CssValue> {
+        self.iter().cloned().collect()
+    }
+
+    pub fn try_map<F>(&self, mut f: F) -> Option<Self>
+    where
+        F: FnMut(&CssValue) -> Option<CssValue>,
+    {
+        Some(Self(
+            self.0
+                .iter()
+                .map(|item| {
+                    Some(SeparatedCssValue {
+                        value: f(&item.value)?,
+                        separator: item.separator,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+        ))
+    }
+
+    pub fn into_values(self) -> Vec<CssValue> {
+        self.0.into_iter().map(|item| item.value).collect()
+    }
+
+    /// Split into groups at `separator`. The separator stays at the end of
+    /// the group it terminates.
+    pub fn split_by(&self, separator: ValueSeparator) -> Vec<Vec<&CssValue>> {
+        let mut groups = Vec::new();
+        let mut current = Vec::new();
+        for item in &self.0 {
+            current.push(&item.value);
+            if item.separator == separator {
+                groups.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            groups.push(current);
+        }
+        groups
+    }
+
+    pub fn comma_groups(&self) -> Vec<Vec<&CssValue>> {
+        self.split_by(ValueSeparator::Comma)
+    }
+}
+
+impl std::ops::Index<usize> for SeparatedCssValues {
+    type Output = CssValue;
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.0[index].value
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CssValue {
     Keyword(CssIdent), // e.g. auto, none
@@ -41,19 +291,8 @@ pub enum CssValue {
     String(String),    // e.g. "http"
     Color(String),     // e.g. #fff, #1f1f11
     /// e.g. `rgb(255,0,0)`.
-    ///
-    /// Arguments are comma-separated; within each argument, whitespace
-    /// separates individual components. The result is a two-level structure:
-    /// the outer `Vec` holds comma-separated arguments, and each inner `Vec`
-    /// holds the whitespace-separated components of that argument.
-    Function(String, Vec<Vec<CssValue>>),
-    List(Vec<CssValue>), // e.g. 100px auto
-    /// Marks a comma separator within a `CssValue::List`, preserving comma-group
-    /// structure for multi-layer properties like `background`, `font-family`,
-    /// `transition`, etc. Consumers that don't need comma grouping can skip
-    /// separators; consumers that do can split on `Separator` to get per-group
-    /// slices.
-    Separator,
+    Function(String, SeparatedCssValues),
+    List(SeparatedCssValues), // e.g. 100px auto
 }
 
 impl CssValue {
@@ -118,35 +357,30 @@ impl std::fmt::Display for CssValue {
                 let arguments = if is_color_function {
                     arguments
                         .iter()
-                        .flat_map(|argument| argument.iter())
                         .map(CssValue::to_string)
                         .collect::<Vec<_>>()
                         .join(", ")
                 } else {
-                    arguments
-                        .iter()
-                        .map(|argument| {
-                            argument
-                                .iter()
-                                .map(CssValue::to_string)
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    arguments.to_string()
                 };
                 write!(f, "{name}({arguments})")
             }
-            CssValue::List(values) => {
-                let values = values
-                    .iter()
-                    .map(CssValue::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                f.write_str(&values)
-            }
-            CssValue::Separator => f.write_str(", "),
+            CssValue::List(values) => write!(f, "{values}"),
         }
+    }
+}
+
+impl std::fmt::Display for SeparatedCssValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for item in &self.0 {
+            write!(f, "{}", item.value)?;
+            match item.separator {
+                ValueSeparator::Comma => f.write_str(", ")?,
+                ValueSeparator::Space => f.write_str(" ")?,
+                ValueSeparator::None => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -217,7 +451,7 @@ mod tests {
         assert_eq!(CssValue::Number(1.0).to_rgba_tuple(), None);
         assert_eq!(CssValue::String("#fff".into()).to_rgba_tuple(), None);
         assert_eq!(
-            CssValue::Function("rgb".into(), vec![]).to_rgba_tuple(),
+            CssValue::Function("rgb".into(), SeparatedCssValues::default()).to_rgba_tuple(),
             None
         );
     }
@@ -233,20 +467,26 @@ mod tests {
         assert_eq!(
             CssValue::Function(
                 "rgb".into(),
-                vec![
-                    vec![CssValue::Number(255.0)],
-                    vec![CssValue::Number(0.0)],
-                    vec![CssValue::Number(0.0)],
-                ]
+                SeparatedCssValues::new_with_separator(
+                    vec![
+                        CssValue::Number(255.0),
+                        CssValue::Number(0.0),
+                        CssValue::Number(0.0),
+                    ],
+                    crate::engine::css::values::ValueSeparator::Comma,
+                )
             )
             .to_string(),
             "rgb(255, 0, 0)"
         );
         assert_eq!(
-            CssValue::List(vec![
-                CssValue::Length(100.0, Unit::Px),
-                CssValue::Keyword("auto".into())
-            ])
+            CssValue::List(SeparatedCssValues::new_with_separator(
+                vec![
+                    CssValue::Length(100.0, Unit::Px),
+                    CssValue::Keyword("auto".into())
+                ],
+                crate::engine::css::values::ValueSeparator::Space,
+            ))
             .to_string(),
             "100px auto"
         );
