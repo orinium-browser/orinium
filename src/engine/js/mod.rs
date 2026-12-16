@@ -238,6 +238,7 @@ pub struct JsHost {
     /// retried automatically (only a new `src` re-queues it).
     pub(crate) failed_iframe_fetches: HashSet<u64>,
     pub(crate) document_event_listeners: HashMap<String, Vec<DocumentEventListener>>,
+    pub(crate) media_query_lists: Vec<Rc<RefCell<JSObject>>>,
     /// Stable `Selection` singleton returned by `document.getSelection()`.
     pub(crate) document_selection: Option<Rc<RefCell<JSObject>>>,
     /// Element event listeners keyed by dom id and event type. Each entry is a
@@ -436,6 +437,7 @@ impl JsRuntime {
             iframe_documents: HashMap::new(),
             failed_iframe_fetches: HashSet::new(),
             document_event_listeners: HashMap::new(),
+            media_query_lists: Vec::new(),
             document_selection: None,
             element_event_listeners: HashMap::new(),
             window_inline_event_handlers: HashMap::new(),
@@ -587,6 +589,54 @@ impl JsRuntime {
         global.set("outerHeight".to_string(), JSValue::from_number(height));
         drop(global);
         with_host_mut(self.engine.vm(), |host| host.viewport = (width, height));
+        // Notify MediaQueryList objects whose `matches` changed.
+        let lists: Vec<Rc<RefCell<JSObject>>> =
+            with_host(self.engine.vm(), |host| host.media_query_lists.clone()).unwrap_or_default();
+        for list in lists {
+            let media = list.borrow().get("media").to_string();
+            let old_matches = list.borrow().get("matches").to_boolean();
+            let new_matches = crate::engine::js::web_apis::browser_env::evaluate_match_media(
+                &media,
+                self.engine.vm(),
+            );
+            if new_matches != old_matches {
+                list.borrow_mut()
+                    .set("matches".to_string(), JSValue::from_bool(new_matches));
+                let lv = list.borrow().get("_listeners");
+                let listeners: Vec<JSValue> = if let Some(o) = lv.as_object() {
+                    let o = o.borrow();
+                    let len = o.get("length").to_number() as usize;
+                    (0..len).map(|i| o.get_index(i)).collect()
+                } else {
+                    Vec::new()
+                };
+                let onchange = list.borrow().get("onchange");
+                let mut event_obj = JSObject::new();
+                event_obj.set(
+                    "type".to_string(),
+                    JSValue::from_string("change".to_string()),
+                );
+                event_obj.set("media".to_string(), JSValue::from_string(media.clone()));
+                event_obj.set("matches".to_string(), JSValue::from_bool(new_matches));
+                let event_rc = Rc::new(RefCell::new(event_obj));
+                for cb in listeners {
+                    if crate::engine::js::common::is_callable(&cb) {
+                        let _ = self.engine.vm_mut().call(
+                            cb,
+                            JSValue::from_object(Rc::clone(&list)),
+                            vec![JSValue::from_object(Rc::clone(&event_rc))],
+                        );
+                    }
+                }
+                if crate::engine::js::common::is_callable(&onchange) {
+                    let _ = self.engine.vm_mut().call(
+                        onchange,
+                        JSValue::from_object(Rc::clone(&list)),
+                        vec![JSValue::from_object(Rc::clone(&event_rc))],
+                    );
+                }
+            }
+        }
     }
 
     /// Replaces geometry exposed by DOM measurement APIs with the latest
@@ -3098,6 +3148,37 @@ mod tests {
             data, "true,false,true,true,false,true,false,true,false",
             "got: {data}"
         );
+    }
+
+    #[test]
+    fn match_media_change_event_fires_once_on_viewport_transition() {
+        let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+        runtime.set_viewport(500.0, 600.0);
+        runtime.run_script(
+            r#"
+            const wide = matchMedia("(min-width: 52.0625rem)");
+            const result = document.getElementById("result");
+            let count = 0;
+            wide.addEventListener("change", function(e){ count += 1; result.setAttribute("data-count", String(count)); result.setAttribute("data-matches", String(e.matches)); });
+            result.setAttribute("data-initial", String(wide.matches));
+            // transition 500 -> 1440
+            "#, None);
+        // trigger viewport change via runtime
+        runtime.set_viewport(1440.0, 600.0);
+        runtime.run_script(
+            r#"
+            const wide2 = matchMedia("(min-width: 52.0625rem)");
+            // re-read count stored
+            document.getElementById("result").setAttribute("data-final", String(wide2.matches));
+            "#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        let node = result.borrow();
+        assert_eq!(node.value.get_attr("data-initial"), Some("false"));
+        assert_eq!(node.value.get_attr("data-final"), Some("true"));
+        // count should be 1
+        assert_eq!(node.value.get_attr("data-count"), Some("1"));
     }
 
     #[test]
