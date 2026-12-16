@@ -470,7 +470,10 @@ pub(crate) fn match_media(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     Ok(JSValue::from_object(query_rc))
 }
 
-pub(crate) fn media_query_add_event_listener(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(crate) fn media_query_add_event_listener(
+    _vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
     let Some(this) = args.get(0).and_then(JSValue::as_object) else {
         return Ok(JSValue::undefined());
     };
