@@ -13,8 +13,8 @@ use orinium_browser::{
             missing_api_detector,
         },
         layouter::{
-            InheritedCss, build_layout_and_info, constrain_auto_grid_track_items,
-            correct_atomic_inline_spacing_with_info,
+            InheritedCss, align_table_columns, build_layout_and_info,
+            constrain_auto_grid_track_items, correct_atomic_inline_spacing_with_info,
             css_resolver::{
                 CssResolver, MediaEnvironment, ResolvedStyles, StyleOrigin, append_resolved_styles,
             },
@@ -480,6 +480,7 @@ fn run() -> Result<()> {
                         }
                     }
                     correct_atomic_inline_spacing_with_info(&mut ctx.layout, &ctx.info);
+                    align_table_columns(&mut ctx.layout, &ctx.info);
                     dump_dom_layout_geometry(&ctx.info, &ctx.layout, &ctx.dom_labels);
                 } else {
                     eprintln!(
@@ -1182,6 +1183,10 @@ fn build_layout_info_inner(
     // mutations, including module scripts and dynamic imports.
     let mut js_runtime = JsRuntime::new(Rc::clone(&dom));
     js_runtime.set_document_url(parsed_url.as_str());
+    js_runtime.set_viewport(viewport.0, viewport.1);
+    js_runtime.set_module_fetcher(Box::new(NetworkScriptFetcher {
+        loader: Rc::clone(&loader),
+    }));
     let runner = DocumentScriptRunner::new(
         dom.collect_scripts(),
         parsed_url.to_string(),
@@ -1212,7 +1217,6 @@ fn build_layout_info_inner(
         pump_fetches(&mut js_runtime, &loader);
         js_runtime.settle();
         if !ran_timers {
-            // Give 16ms animation-frame timers a chance to become due.
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
     }
