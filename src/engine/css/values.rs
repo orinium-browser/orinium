@@ -149,6 +149,150 @@ macro_rules! separated_css_values {
     }};
 }
 
+/// Creates a pattern matching `SeparatedCssValues`.
+///
+/// Values are matched in order, with an exact length match.
+/// Separators are ignored by default.
+///
+/// Nested lists can be expressed using brackets.
+///
+/// # Example
+/// ```ignore
+/// match values.as_slice() {
+///     separated_css_values_pat![
+///         Length(_, Unit::Px)
+///         Keyword("auto")
+///     ] => {}
+///     _ => {}
+/// }
+/// ```
+#[macro_export]
+macro_rules! separated_css_values_pat {
+    // Match a nested list.
+    (@value List [$($values:tt)*]) => {
+        CssValue::List(
+            $crate::separated_css_values_pat!($($values)*)
+        )
+    };
+
+    // Match a regular CSS value.
+    (@value $variant:ident ($($args:tt)*)) => {
+        CssValue::$variant($($args)*)
+    };
+
+    // Match a value with comma separator.
+    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt),* $(,)?), $($rest:tt)+) => {
+        $crate::separated_css_values_pat! {
+            @parse [
+                $($values,)*
+                SeparatedCssValue {
+                    value: $crate::separated_css_values_pat!(@value $variant ($($args),*)),
+                    separator: ValueSeparator::Comma,
+                },
+            ] ; $($rest)+
+        }
+    };
+
+    // Match a value with any separator.
+    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt),* $(,)?) / $($rest:tt)+) => {
+        $crate::separated_css_values_pat! {
+            @parse [
+                $($values,)*
+                SeparatedCssValue {
+                    value: $crate::separated_css_values_pat!(@value $variant ($($args),*)),
+                    separator: ValueSeparator::None,
+                },
+            ] ; $($rest)+
+        }
+    };
+
+    // Match a value with another separator.
+    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt),* $(,)?) $($rest:tt)+) => {
+        $crate::separated_css_values_pat! {
+            @parse [
+                $($values,)*
+                SeparatedCssValue {
+                    value: $crate::separated_css_values_pat!(@value $variant ($($args),*)),
+                    separator: ValueSeparator::Space,
+                },
+            ] ; $($rest)+
+        }
+    };
+
+    // ===========================
+
+    // Match a value with comma separator.
+    (@parse [$($values:pat,)*] ; $variant:ident, $($rest:tt)+) => {
+        $crate::separated_css_values_pat! {
+            @parse [
+                $($values,)*
+                SeparatedCssValue {
+                    value: $variant,
+                    separator: ValueSeparator::Comma,
+                },
+            ] ; $($rest)+
+        }
+    };
+
+    // Match a value with any separator.
+    (@parse [$($values:pat,)*] ; $variant:ident / $($rest:tt)+) => {
+        $crate::separated_css_values_pat! {
+            @parse [
+                $($values,)*
+                SeparatedCssValue {
+                    value: $variant,
+                    separator: ValueSeparator::None,
+                },
+            ] ; $($rest)+
+        }
+    };
+
+    // Match the last value.
+    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt),* $(,)?)) => {
+        [
+            $($values,)*
+            SeparatedCssValue {
+                value: $crate::separated_css_values_pat!(@value $variant ($($args),*)),
+                separator: _,
+            }
+        ]
+    };
+
+    // Match the last value.
+    (@parse [$($values:pat,)*] ; $variant:ident) => {
+        [
+            $($values,)*
+            SeparatedCssValue {
+                value: $variant,
+                separator: _,
+            }
+        ]
+    };
+
+    // Match a value with another separator.
+    (@parse [$($values:pat,)*] ; $variant:ident $($rest:tt)+) => {
+        $crate::separated_css_values_pat! {
+            @parse [
+                $($values,)*
+                SeparatedCssValue {
+                    value: $variant,
+                    separator: ValueSeparator::Space,
+                },
+            ] ; $($rest)+
+        }
+    };
+
+    // Empty input.
+    (@parse [$($values:pat,)*] ;) => {
+        [$($values,)*]
+    };
+
+    // Public entry point.
+    ($($values:tt)*) => {
+        $crate::separated_css_values_pat!(@parse [] ; $($values)*)
+    };
+}
+
 impl SeparatedCssValues {
     pub fn as_separated_slice(&self) -> &[SeparatedCssValue] {
         &self.0
