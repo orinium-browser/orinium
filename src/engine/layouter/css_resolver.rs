@@ -440,8 +440,14 @@ pub fn resolve_inline_value(value: &str) -> Option<CssValue> {
         tokens.push(token);
     }
 
-    let Ok(value) = crate::engine::css::parser::Parser::parse_tokens_to_css_value(tokens) else {
+    let Ok(mut values) = crate::engine::css::parser::Parser::parse_tokens_to_css_value(tokens)
+    else {
         return None;
+    };
+    let value = match values.len() {
+        0 => CssValue::Keyword("".into()),
+        1 => values.remove(0),
+        _ => CssValue::List(values),
     };
 
     Some(value)

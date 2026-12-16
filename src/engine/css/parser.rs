@@ -1247,7 +1247,7 @@ impl Parser {
             }
         }
 
-        Self::parse_tokens_to_css_value(buf)
+        Self::parse_tokens_to_css_value(buf).map(Self::wrap_css_values)
     }
 
     /// Parse a qualified rule (e.g., `div { color: red; }`).
@@ -1698,6 +1698,7 @@ impl Parser {
                                 value: Self::parse_tokens_to_css_value(std::mem::take(
                                     &mut value_tokens,
                                 ))
+                                .map(Self::wrap_css_values)
                                 .map_err(|e| {
                                     e.with_context(
                                         "parse_declaration: failed to parse declaration value list",
@@ -1725,7 +1726,8 @@ impl Parser {
                                     name: std::mem::take(&mut name),
                                     value: Self::parse_tokens_to_css_value(std::mem::take(
                                         &mut value_tokens,
-                                    ))?,
+                                    ))
+                                    .map(Self::wrap_css_values)?,
                                 },
                                 children: vec![],
                             });
@@ -1806,10 +1808,10 @@ impl Parser {
                 match token {
                     Token::Whitespace if component_depth == 0 => {
                         if !component_tokens.is_empty() {
-                            let value = Self::parse_tokens_to_css_value(std::mem::take(
+                            let values = Self::parse_tokens_to_css_value(std::mem::take(
                                 &mut component_tokens,
                             ))?;
-                            components.push(value);
+                            components.push(Self::wrap_css_values(values));
                         }
                     }
                     Token::Delim('(') => {
@@ -1824,8 +1826,8 @@ impl Parser {
                 }
             }
             if !component_tokens.is_empty() {
-                let value = Self::parse_tokens_to_css_value(component_tokens)?;
-                components.push(value);
+                let values = Self::parse_tokens_to_css_value(component_tokens)?;
+                components.push(Self::wrap_css_values(values));
             }
             result.push(components);
         }
@@ -1846,9 +1848,35 @@ impl Parser {
         Self::parse_at_query(tokens).ok()
     }
 
-    pub fn parse_tokens_to_css_value(tokens: Vec<Token>) -> ParseResult<CssValue> {
+    /// Convert parsed values into one `CssValue` at the caller's boundary.
+    ///
+    /// An empty sequence becomes an empty keyword, one value is kept as-is,
+    /// and several values become a `CssValue::List`.
+    fn wrap_css_values(mut values: Vec<CssValue>) -> CssValue {
+        match values.len() {
+            0 => CssValue::Keyword(CssIdent::new_static("")),
+            1 => values.remove(0),
+            _ => CssValue::List(values),
+        }
+    }
+
+    /// Wrap a parenthesized group as a `CssValue::List` while preserving the
+    /// empty-group representation.
+    fn wrap_css_values_as_list(values: Vec<CssValue>) -> CssValue {
+        match Self::wrap_css_values(values) {
+            CssValue::List(values) => CssValue::List(values),
+            value => CssValue::List(vec![value]),
+        }
+    }
+
+    /// Parse tokens into a flat list of CSS values.
+    ///
+    /// Parenthesized groups and functions keep their nested structure. The
+    /// caller decides whether to wrap the returned values into a
+    /// `CssValue::List` or keep a single value.
+    pub fn parse_tokens_to_css_value(tokens: Vec<Token>) -> ParseResult<Vec<CssValue>> {
         let mut values = vec![];
-        let mut iter = tokens.into_iter().peekable();
+        let mut iter = tokens.into_iter();
 
         while let Some(token) = iter.next() {
             log::debug!(target: "CssParser", "parse_tokens_to_css_value: token={:?}", token);
@@ -1888,10 +1916,7 @@ impl Parser {
                     }
 
                     let inner = Self::parse_tokens_to_css_value(group_tokens)?;
-                    values.push(match inner {
-                        CssValue::List(values) => CssValue::List(values),
-                        other => CssValue::List(vec![other]),
-                    });
+                    values.push(Self::wrap_css_values_as_list(inner));
                 }
 
                 Token::Delim(')') => {
@@ -1978,12 +2003,7 @@ impl Parser {
             }
         }
 
-        // 複数値なら List、単数ならそのまま
-        Ok(match values.len() {
-            0 => CssValue::Keyword(CssIdent::new_static("")),
-            1 => values.remove(0),
-            _ => CssValue::List(values),
-        })
+        Ok(values)
     }
 }
 
