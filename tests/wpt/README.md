@@ -60,6 +60,7 @@ cargo run --example wpt -- css --root ../wpt --timeout-ms 65000 --json target/cs
 ## 対応範囲
 
 - [testharness.js](https://web-platform-tests.org/writing-tests/testharness.html) の完了コールバックで結果を取得します。対象は UTF-8 の HTML、`.window.js`、`.any.js` の Window 版です。`// META: script=` の補助スクリプトも読み込みます。画面出力用の `testharnessreport.js` はランナー側で置き換えます。
+- HTML 内の `<script type="module">` は WebView で実行します。ローカルの `.js` と `.mjs` には `text/javascript` を設定します。公式チェックアウトの重複インポートの検査は `cargo run --example wpt -- --filter the-script-element/module/duplicated-imports-` で実行できます。動的なサーバー応答を必要とする検査は対象外です。
 - Test262 は WPT のレポーターと補助スクリプトを利用します。モジュール、raw 実行、エラー発生段階の区別を必要とする負例は `SKIP` にします。
 - HTML のクラッシュテストは読み込みからオフスクリーン描画まで処理します。
 - [リファレンステスト](https://web-platform-tests.org/writing-tests/reftests.html) は HTML の参照先が 1 件の `rel=match` または `rel=mismatch` に対応します。800×600、倍率 1 で Orinium の wgpu レンダラーを使い、全ピクセルを比較します。利用可能な wgpu アダプターが必要です。比較失敗時は `--artifacts` で指定したディレクトリのテストパス配下に `actual.png` と `reference.png` を保存します。

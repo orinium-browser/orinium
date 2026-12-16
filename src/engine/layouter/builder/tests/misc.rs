@@ -6,6 +6,38 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 #[test]
+fn inline_flow_ignores_comment_boxes() {
+    let (root, _) = layout_and_info_for("<div>#<!-- -->190</div>", "");
+    let line = body_layout_children(&root);
+    assert_eq!(line.len(), 2, "only the two text nodes form boxes");
+    assert!(line.iter().all(|item| item.custom_child().is_some()));
+}
+
+#[test]
+fn inline_flow_keeps_custom_elements_inline_unless_styled() {
+    let (root, _) = layout_and_info_for(
+        "<div>opened <x-date>today</x-date><x-panel>details</x-panel></div>",
+        "x-panel { display: block }",
+    );
+    let line = body_layout_children(&root);
+    let outer = |index: usize| line[index].node().unwrap().style().display.outer();
+    assert_eq!(outer(1), Some(OuterDisplay::Inline));
+    assert_eq!(outer(2), Some(OuterDisplay::Block));
+}
+
+#[test]
+fn inline_flow_around_blocks_does_not_add_empty_lines() {
+    let (mut root, _) = layout_and_info_for(
+        "<div><x-wrap><div class='item'></div></x-wrap><div>next</div></div>",
+        "body { line-height: 20px } .item { height: 12px }",
+    );
+    ui_layout::LayoutEngine::layout(&mut root, 800.0, 600.0);
+    let items = body_layout_children(&root);
+    let following = items[1].node().unwrap().layout_box.iter().next().unwrap();
+    assert_eq!(following.border_box.y, 12.0);
+}
+
+#[test]
 fn normalize_whitespace_collapses_css_whitespace_only() {
     let normal = |s| normalize_whitespace(s, WhiteSpace::Normal);
     assert_eq!(normal("a  b\tc\nd"), "a b c d");
@@ -330,6 +362,54 @@ fn shadow_dom_slot_projection_does_not_panic() {
         (0.0, 0.0),
     );
     // If we reach here without panicking, the test passes.
+}
+
+#[test]
+fn whitespace_around_inert_templates_does_not_give_an_empty_block_height() {
+    let html = "<div>\n  <template><p>unused</p></template>\n</div>";
+    let (_, info) = layout_and_info_for(html, "div { display:block }");
+    assert_eq!(count_whitespace_text_info(&info), 0);
+    let (_, pre) = layout_and_info_for(html, "div { display:block; white-space:pre }");
+    assert!(count_whitespace_text_info(&pre) > 0);
+    let (_, inline) = layout_and_info_for("a<span> </span>b", "span { display:inline }");
+    assert_eq!(count_whitespace_text_info(&inline), 1);
+}
+
+#[test]
+fn block_spacing_uses_both_sides_and_respects_longhand_order() {
+    let (layout, _) = layout_and_info_for(
+        "<div>x</div><p>after</p>",
+        "div { padding:12px; padding-block:0; margin-block:5px 8px; margin-block-end:9px }",
+    );
+    let spacing = &body_layout_children(&layout)
+        .iter()
+        .find_map(|child| child.node())
+        .expect("div")
+        .style()
+        .spacing;
+    assert_eq!(spacing.padding_top, Length::Px(0.0));
+    assert_eq!(spacing.padding_bottom, Length::Px(0.0));
+    assert_eq!(spacing.padding_left, Length::Px(12.0));
+    assert_eq!(spacing.margin_top, LengthOrAuto::Length(Length::Px(5.0)));
+    assert_eq!(spacing.margin_bottom, LengthOrAuto::Length(Length::Px(9.0)));
+}
+
+#[test]
+fn block_spacing_follows_vertical_writing_mode_even_when_declared_last() {
+    let (layout, _) = layout_and_info_for(
+        "<div>x</div><p>after</p>",
+        "div { padding-block:1px 2px; padding-block-start:3px; margin-block:auto 4px; writing-mode:vertical-rl }",
+    );
+    let spacing = &body_layout_children(&layout)
+        .iter()
+        .find_map(|child| child.node())
+        .expect("div")
+        .style()
+        .spacing;
+    assert_eq!(spacing.padding_right, Length::Px(3.0));
+    assert_eq!(spacing.padding_left, Length::Px(2.0));
+    assert_eq!(spacing.margin_right, LengthOrAuto::Auto);
+    assert_eq!(spacing.margin_left, LengthOrAuto::Length(Length::Px(4.0)));
 }
 
 #[test]

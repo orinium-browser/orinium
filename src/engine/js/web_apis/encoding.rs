@@ -174,12 +174,6 @@ fn encode_uri_component(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_string(percent_encode(&input, false)))
 }
 
-/// Percent-encodes a query-string name or value (host-side helper for form
-/// serialization; same encoding as the JS `encodeURIComponent`).
-pub(crate) fn encode_query_component(input: &str) -> String {
-    percent_encode(input, false)
-}
-
 fn decode_uri_component(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let input = args.get(1).unwrap_or(&JSValue::undefined()).to_string();
     Ok(JSValue::from_string(percent_decode(&input)?))
@@ -564,6 +558,23 @@ fn populate_typed_array(
         INSTANCE_TAG.to_string(),
         Property::read_only(JSValue::from_string(ty.name().to_string())),
     );
+}
+
+pub(crate) fn make_uint8_array(vm: &VM, source: &JSValue) -> JSValue {
+    let object = Rc::new(RefCell::new(crate::engine::js::common::interface_object(
+        vm,
+        "Uint8Array",
+    )));
+    let bytes = value_bytes(source);
+    let values = bytes.iter().copied().map(f64::from).collect::<Vec<_>>();
+    populate_typed_array(
+        &object,
+        TypedArrayType::Uint8,
+        &values,
+        make_array_buffer(bytes),
+        0,
+    );
+    JSValue::from_object(object)
 }
 
 fn typed_array_construct(args: Vec<JSValue>, ty: TypedArrayType) -> JSResult<JSValue> {

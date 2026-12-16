@@ -344,11 +344,20 @@ impl BrowserApp {
 
         for fetch in outcome.fetches {
             let url = fetch.request.url;
-            let kind = fetch.request.kind;
+            let mut kind = fetch.request.kind;
             let initiator = fetch.request.origin;
             let permissions = fetch.request.permissions;
             log::info!("Fetch requested in App: url={}", url);
-            let mut request = match &kind {
+            let mut request = match &mut kind {
+                FetchKind::FormPost { body } => NetworkRequest {
+                    method: "POST".into(),
+                    headers: vec![(
+                        "Content-Type".into(),
+                        "application/x-www-form-urlencoded".into(),
+                    )],
+                    body: std::mem::take(body),
+                    ..NetworkRequest::get(url.to_string())
+                },
                 FetchKind::JavaScript {
                     method,
                     headers,
@@ -356,6 +365,7 @@ impl BrowserApp {
                     ..
                 } => NetworkRequest {
                     url: url.to_string(),
+                    use_cookies: false,
                     method: method.clone(),
                     headers: headers.clone(),
                     body: body.clone(),
@@ -520,15 +530,36 @@ impl BrowserHost for BrowserApp {
 /// - A `Referer` origin-only header is sent for network origins only; opaque
 ///   pages never send one, so bundled `resource:` URLs cannot be leaked.
 fn apply_fetch_headers(request: &mut NetworkRequest, initiator: &Origin, kind: &FetchKind) {
+    request.use_cookies = false;
     request.headers.retain(|(name, _)| {
         let name = name.to_ascii_lowercase();
-        name != "origin" && name != "referer"
+        !matches!(
+            name.as_str(),
+            "origin"
+                | "referer"
+                | "cookie"
+                | "cookie2"
+                | "host"
+                | "content-length"
+                | "transfer-encoding"
+        )
     });
 
     if !request.url.starts_with("http://") && !request.url.starts_with("https://") {
         return;
     }
 
+    // Only first-party requests can use the in-memory session. Do not let
+    // page-provided headers or credentials: "include" grant third-party access.
+    request.use_cookies = initiator.is_network()
+        && initiator.same_origin(&Origin::from_url_string(&request.url))
+        && !matches!(
+            kind,
+            FetchKind::JavaScript {
+                use_cookies: false,
+                ..
+            } | FetchKind::Iframe { .. }
+        );
     let is_cors_request = matches!(kind, FetchKind::JavaScript { .. }) || request.method != "GET";
     if is_cors_request {
         request
@@ -596,6 +627,9 @@ fn configure_winit_backend_for_wslg() {
 }
 
 #[cfg(test)]
+mod security_scenarios;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::assert_send;
@@ -625,6 +659,7 @@ mod tests {
     fn js_fetch(method: &str) -> FetchKind {
         FetchKind::JavaScript {
             request_id: 1,
+            use_cookies: true,
             method: method.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
@@ -657,10 +692,33 @@ mod tests {
     }
 
     #[test]
+    fn page_headers_cannot_override_cookie_policy() {
+        let initiator = Origin::from_url_string("https://app.test/");
+        let mut request = NetworkRequest::get("https://app.test/data");
+        request
+            .headers
+            .push(("CoOkIe".into(), "fixture=untrusted".into()));
+        let mut kind = js_fetch("GET");
+        apply_fetch_headers(&mut request, &initiator, &kind);
+        assert!(request.use_cookies);
+        assert_eq!(header(&request, "cookie"), None);
+        request.url = "https://other.test/data".into();
+        apply_fetch_headers(&mut request, &initiator, &kind);
+        assert!(!request.use_cookies);
+        request.url = "https://app.test/data".into();
+        if let FetchKind::JavaScript { use_cookies, .. } = &mut kind {
+            *use_cookies = false;
+        }
+        apply_fetch_headers(&mut request, &initiator, &kind);
+        assert!(!request.use_cookies);
+    }
+
+    #[test]
     fn non_get_requests_carry_origin_without_requiring_fetch_kind() {
         let initiator = Origin::from_url_string("https://example.test/");
         let mut request = NetworkRequest {
             url: "https://api.example.test/items".to_string(),
+            use_cookies: false,
             method: "POST".to_string(),
             headers: Vec::new(),
             body: b"{}".to_vec(),

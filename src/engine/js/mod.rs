@@ -27,8 +27,10 @@ pub use processor::{JsProcessor, JsTask, JsTaskResult};
 
 mod common;
 mod document_url;
+mod import_map;
 pub mod loader;
 pub(crate) mod module;
+mod modules;
 pub(crate) mod runtime;
 mod trace;
 pub use document_url::DocumentUrl;
@@ -75,6 +77,14 @@ pub struct JsFetchRequest {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub(crate) use_cookies: bool,
+}
+
+/// A document navigation. The body is kept out of the URL and history.
+#[derive(Debug)]
+pub(crate) struct JsNavigation {
+    pub url: String,
+    pub post_body: Option<Vec<u8>>,
 }
 
 /// An `<iframe src="...">` whose content has to be fetched and parsed.
@@ -114,13 +124,10 @@ pub struct JsErrorReport {
 pub(crate) struct JsDynamicScriptRequest {
     pub(crate) node_id: u64,
     pub(crate) source: JsDynamicScriptSource,
+    pub(crate) kind: crate::engine::html::parser::ScriptKind,
 }
 
-#[derive(Debug)]
-pub(crate) enum JsDynamicScriptSource {
-    Inline(String),
-    External(String),
-}
+pub(crate) use crate::engine::html::parser::ClassicScriptSource as JsDynamicScriptSource;
 
 #[derive(Debug)]
 pub(crate) struct JsDynamicStyleRequest {
@@ -259,11 +266,14 @@ pub struct JsHost {
     pub(crate) iframe_fetch_requests: Vec<JsIframeFetchRequest>,
     /// Top-level navigation URLs requested by scripts (e.g. `form.submit()`),
     /// drained after each task and dispatched by the browser chrome.
-    pub(crate) navigation_requests: Vec<String>,
+    pub(crate) navigation_requests: Vec<JsNavigation>,
     /// DOM ids of iframes whose content is already queued for loading, to avoid
     /// re-queuing a fetch on every `contentDocument` access.
     pub(crate) pending_iframe_fetches: std::collections::HashSet<u64>,
     pub(crate) dynamic_script_requests: Vec<JsDynamicScriptRequest>,
+    dynamic_imports: Vec<modules::DynamicImport>,
+    active_script_url: Option<String>,
+    reporting_error: bool,
     pub(crate) queued_dynamic_scripts: HashSet<u64>,
     pub(crate) dynamic_style_requests: Vec<JsDynamicStyleRequest>,
     pub(crate) queued_dynamic_styles: HashSet<u64>,
@@ -299,6 +309,9 @@ pub struct JsHost {
     pub(crate) link_events: Vec<(u64, bool)>,
     /// Registered custom element definitions keyed by lowercase tag name.
     pub(crate) custom_elements: HashMap<String, CustomElementDefinition>,
+    /// Active upgrades by constructor. The HTMLElement constructor takes the
+    /// existing node once, even when a base class uses Reflect.construct.
+    pub(crate) element_construction_stack: Vec<(JSValue, Option<JSValue>)>,
     /// Shadow root associations: host_dom_id -> shadow_root_dom_id.
     pub(crate) shadow_roots: HashMap<u64, u64>,
     // TODO: Persist localStorage per origin and sessionStorage per top-level browsing context.
@@ -309,8 +322,8 @@ pub struct JsHost {
     /// DOM id of the script currently being evaluated, exposed as
     /// `document.currentScript`.
     pub(crate) current_script_dom_id: Option<u64>,
-    /// User-supplied `document.adoptedStyleSheets` array.
-    pub(crate) adopted_style_sheets: Option<JSValue>,
+    /// Each Document and ShadowRoot exposes its own live list.
+    pub(crate) adopted_style_sheets: HashMap<u64, JSValue>,
     /// Stable `document.fonts` (`FontFaceSet`) singleton.
     pub(crate) document_fonts: Option<Rc<RefCell<JSObject>>>,
     pub(crate) document_url: DocumentUrl,
@@ -338,6 +351,7 @@ pub struct JsHost {
     pub(crate) next_fetch_id: u64,
     pub(crate) next_timer_id: u64,
     pub(crate) time_origin: Instant,
+    pub(crate) user_timing: Vec<web_apis::performance::Entry>,
     pub(crate) dom_content_loaded_fired: bool,
     pub(crate) window_load_fired: bool,
     pub(crate) next_id: u64,
@@ -378,6 +392,7 @@ impl JsHost {
 /// A JS engine instance with DOM bindings installed.
 pub struct JsRuntime {
     engine: pixi_byte::JSEngine,
+    modules: modules::ModuleLoader,
     needs_redraw: Rc<Cell<bool>>,
     /// Module records, fetch configuration and import map.
     module_map: ModuleMap,
@@ -433,6 +448,9 @@ impl JsRuntime {
             navigation_requests: Vec::new(),
             pending_iframe_fetches: std::collections::HashSet::new(),
             dynamic_script_requests: Vec::new(),
+            dynamic_imports: Vec::new(),
+            active_script_url: None,
+            reporting_error: false,
             queued_dynamic_scripts: HashSet::new(),
             dynamic_style_requests: Vec::new(),
             queued_dynamic_styles: HashSet::new(),
@@ -454,12 +472,13 @@ impl JsRuntime {
             link_loads_started: HashSet::new(),
             link_events: Vec::new(),
             custom_elements: HashMap::new(),
+            element_construction_stack: Vec::new(),
             shadow_roots: HashMap::new(),
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
             document_cookies: HashMap::new(),
             current_script_dom_id: None,
-            adopted_style_sheets: None,
+            adopted_style_sheets: HashMap::new(),
             document_fonts: None,
             document_url: DocumentUrl::default(),
             history_state: JSValue::null(),
@@ -473,6 +492,7 @@ impl JsRuntime {
             next_fetch_id: 0,
             next_timer_id: 0,
             time_origin: Instant::now(),
+            user_timing: Vec::new(),
             dom_content_loaded_fired: false,
             window_load_fired: false,
             next_id: 0,
@@ -539,9 +559,16 @@ impl JsRuntime {
                 return out;
             };"#,
         );
+        engine
+            .eval(include_str!("web_apis/performance_observer.js"))
+            .expect("built-in PerformanceObserver must initialize");
+        engine
+            .eval(include_str!("web_apis/readable_stream.js"))
+            .expect("built-in ReadableStream must initialize");
 
         Self {
             engine,
+            modules: modules::ModuleLoader::default(),
             needs_redraw,
             module_map: ModuleMap::new(),
             module_namespaces: HashMap::new(),
@@ -727,6 +754,10 @@ impl JsRuntime {
 
     /// Evaluates a script, logging JS errors instead of crashing the page.
     pub fn run_script(&mut self, source: &str, label: Option<&str>) {
+        self.run_element_script(source, label, None);
+    }
+
+    fn run_element_script(&mut self, source: &str, label: Option<&str>, node_id: Option<u64>) {
         let display_label = label.unwrap_or("script").to_string();
         let span = self.begin_trace(
             JsTraceKind::Script,
@@ -740,15 +771,20 @@ impl JsRuntime {
         let import_meta_url = label
             .filter(|label| label.starts_with("http://") || label.starts_with("https://"))
             .map(str::to_string)
-            .or_else(|| {
-                with_host(self.engine.vm(), |host| {
-                    host.document_url.as_str().to_string()
-                })
-            });
-        if let Some(url) = import_meta_url {
-            self.engine.vm_mut().set_import_meta_url(&url);
+            .or_else(|| with_host(self.engine.vm(), |host| host.document_url.to_string()));
+        if let Some(url) = &import_meta_url {
+            self.engine.vm_mut().set_import_meta_url(url);
         }
+        with_host_mut(self.engine.vm(), |host| {
+            host.active_script_url = import_meta_url;
+            host.current_script_dom_id = node_id;
+        });
         let result = self.engine.eval(source);
+        // Promise reactions and other queued callbacks run outside the script.
+        with_host_mut(self.engine.vm(), |host| {
+            host.active_script_url = None;
+            host.current_script_dom_id = None;
+        });
         let error = result.as_ref().err().map(ToString::to_string);
         match result {
             Ok(_) => {}
@@ -1646,9 +1682,17 @@ impl JsRuntime {
         .unwrap_or_default()
     }
 
-    /// Takes top-level navigation URLs queued by scripts since the previous
-    /// call (`form.requestSubmit()` / `form.submit()` on GET forms).
+    /// Drain navigations for URL-only embedders. A POST must never be
+    /// silently converted into a GET by a read-only caller.
     pub fn take_navigation_requests(&mut self) -> Vec<String> {
+        self.take_navigations()
+            .into_iter()
+            .filter(|request| request.post_body.is_none())
+            .map(|request| request.url)
+            .collect()
+    }
+
+    pub(crate) fn take_navigations(&mut self) -> Vec<JsNavigation> {
         with_host_mut(self.engine.vm(), |host| {
             std::mem::take(&mut host.navigation_requests)
         })
@@ -1783,6 +1827,20 @@ impl JsRuntime {
 
     /// Dispatches a non-bubbling event to a dynamically inserted element.
     pub(crate) fn dispatch_element_event(&mut self, node_id: u64, event_type: &str) {
+        if event_type == "submit"
+            && let Some(form) = with_host(self.engine.vm(), |host| {
+                host.refs.get(&node_id).and_then(|node| node.upgrade())
+            })
+            .flatten()
+        {
+            if let Err(err) =
+                web_apis::dom::element::request_submit(self.engine.vm_mut(), &form, None)
+            {
+                log::info!("JS error in submit listener: {err}");
+            }
+            self.perform_microtask_checkpoint();
+            return;
+        }
         let Some((target, listeners)) = with_host(self.engine.vm(), |host| {
             let target = host.objects.get(&node_id).cloned()?;
             let listeners = host
@@ -1834,6 +1892,10 @@ impl JsRuntime {
 
     /// Resolves a pending JavaScript fetch and runs its microtask checkpoint.
     pub fn resolve_fetch(&mut self, id: u64, response: JsFetchResponse) {
+        if let Some(url) = self.modules.requests.remove(&id) {
+            self.module_response(url, response);
+            return;
+        }
         let url = with_host_mut(self.engine.vm(), |host| host.fetch_urls.remove(&id))
             .flatten()
             .unwrap_or_default();
@@ -1849,7 +1911,7 @@ impl JsRuntime {
                 format!("{url} — HTTP {} {}", response.status, response.status_text),
                 None,
             );
-            let response = make_fetch_response(response);
+            let response = make_fetch_response(self.engine.vm(), response);
             let error = match self.engine.call(
                 capability.resolve,
                 JSValue::undefined(),
@@ -1880,7 +1942,11 @@ impl JsRuntime {
     }
 
     /// Rejects a pending JavaScript fetch and runs its microtask checkpoint.
-    pub(crate) fn reject_fetch(&mut self, id: u64, reason: String) {
+    pub fn reject_fetch(&mut self, id: u64, reason: String) {
+        if let Some(url) = self.modules.requests.remove(&id) {
+            self.module_failed(url, reason);
+            return;
+        }
         let url = with_host_mut(self.engine.vm(), |host| host.fetch_urls.remove(&id))
             .flatten()
             .unwrap_or_default();
@@ -2064,6 +2130,7 @@ impl JsRuntime {
         );
         let mut first_error = None;
         let mut ran_handler = false;
+        let mut canceled = false;
         for current_target in path {
             let Some(dom_id) = node_dom_id(&JSValue::from_object(Rc::clone(&current_target)))
             else {
@@ -2110,8 +2177,17 @@ impl JsRuntime {
                     }
                 }
             }
+            canceled |= event_flag(&event, "defaultPrevented");
             if event_flag(&event, "cancelBubble") {
                 break;
+            }
+        }
+        if !canceled {
+            match web_apis::dom::element::activate_submit_button(self.engine.vm_mut(), node) {
+                Ok(activated) => ran_handler |= activated,
+                Err(err) => {
+                    first_error.get_or_insert_with(|| err.to_string());
+                }
             }
         }
         let stack = self.trace_error_stack(&first_error);
@@ -3853,6 +3929,62 @@ mod tests {
         let result = dom.get_element_by_id("result").unwrap();
         assert_eq!(DomTree::inner_text(&result), "clicked!");
         assert_eq!(result.borrow().value.get_attr("data-clicked"), Some("true"));
+    }
+
+    #[test]
+    fn submit_button_click_uses_the_current_controls_and_only_its_own_value() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"
+            <form action="/search?old=1#results">
+              <input name="q" id="q">
+              <input type="checkbox" checked name="archived">
+              <button name="choice" value="other">Other</button>
+              <button name="choice" value="new"><span id="inner">New</span></button>
+            </form>"#,
+        );
+        runtime.set_document_url("https://app.test/index");
+        runtime.run_script(r#"document.getElementById("q").value = "a + b";"#, None);
+        assert!(runtime.click(&dom.get_element_by_id("inner").unwrap()));
+        assert_eq!(
+            runtime.take_navigation_requests(),
+            ["https://app.test/search?q=a+%2B+b&archived=on&choice=new#results"]
+        );
+    }
+
+    #[test]
+    fn canceled_click_or_submit_does_not_navigate() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"
+            <form id="f" method="post" action="/send">
+              <button id="cancel">Cancel</button><button id="submit">Submit</button>
+            </form>"#,
+        );
+        runtime.set_document_url("https://app.test/new");
+        runtime.run_script(
+            r#"
+            const f = document.getElementById("f");
+            document.getElementById("cancel").onclick = e => e.preventDefault();
+            f.addEventListener("submit", e => {
+                e.preventDefault();
+                f.setAttribute("data-seen", e.submitter.id);
+            });
+        "#,
+            None,
+        );
+        let form = dom.get_element_by_id("f").unwrap();
+        for id in ["cancel", "submit"] {
+            assert!(runtime.click(&dom.get_element_by_id(id).unwrap()));
+            assert!(runtime.take_navigations().is_empty());
+            assert_eq!(
+                form.borrow().value.get_attr("data-seen"),
+                (id == "submit").then_some("submit")
+            );
+        }
+        runtime.run_script("f.submit()", None);
+        let posts = runtime.take_navigations();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].url, "https://app.test/send");
+        assert_eq!(posts[0].post_body.as_deref(), Some(&[][..]));
     }
 
     #[test]

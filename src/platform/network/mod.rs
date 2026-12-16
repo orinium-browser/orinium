@@ -41,6 +41,10 @@ pub enum NetworkCommand {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NetworkRequest {
     pub url: String,
+    /// The browser has authorized session cookies for this origin. Never
+    /// forward this permission to a different origin during a redirect.
+    #[serde(default)]
+    pub use_cookies: bool,
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -50,6 +54,7 @@ impl NetworkRequest {
     pub fn get(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            use_cookies: false,
             method: "GET".to_string(),
             headers: Vec::new(),
             body: Vec::new(),
@@ -75,6 +80,16 @@ impl Default for NetworkCore {
 }
 
 impl NetworkCore {
+    /// Connect a headless test to the same IPC interface without spawning the
+    /// Rust test executable as a browser subprocess.
+    #[cfg(test)]
+    pub(crate) fn test_channels() -> (Self, IpcReceiver<NetworkCommand>, IpcSender<NetworkMessage>)
+    {
+        let (cmd_tx, cmd_rx) = ipc_channel::ipc::channel().unwrap();
+        let (msg_tx, msg_rx) = ipc_channel::ipc::channel().unwrap();
+        (Self { cmd_tx, msg_rx }, cmd_rx, msg_tx)
+    }
+
     pub fn new() -> Result<Self, io::Error> {
         let (server, server_name) =
             IpcOneShotServer::<ParentChannels<NetworkCommand, NetworkMessage>>::new()?;

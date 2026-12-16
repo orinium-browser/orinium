@@ -23,7 +23,7 @@ use crate::engine::html::HtmlNodeType;
 use crate::engine::js::common::{dom_node, is_callable, with_host, with_host_mut};
 use crate::engine::js::web_apis::dom::dom_exception::throw_dom_exception;
 use crate::engine::js::{CustomElementDefinition, JsHost};
-use crate::engine::tree::NodeRef;
+use crate::engine::tree::{NodeRef, TreeNode};
 use pixi_byte::value::jsobject::JSObject;
 use pixi_byte::vm::VM;
 use pixi_byte::{JSError, JSResult, JSValue};
@@ -198,14 +198,9 @@ fn custom_elements_define(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     }
     // Same constructor registered under a different name -> NotSupportedError.
     let constructor_used = with_host(vm, |host| {
-        let target_obj = constructor.as_object();
-        host.custom_elements.values().any(|d| {
-            let d_obj = d.constructor.as_object();
-            match (target_obj.clone(), d_obj) {
-                (Some(t), Some(d)) => Rc::ptr_eq(&t, &d),
-                _ => false,
-            }
-        })
+        host.custom_elements
+            .values()
+            .any(|d| d.constructor.strict_equals(&constructor))
     })
     .unwrap_or(false);
     if constructor_used {
@@ -348,6 +343,45 @@ fn upgrade_subtree(vm: &mut VM, root: &NodeRef<HtmlNodeType>) {
     });
 }
 
+/// Direct construction starts inside the registered class. Allocate the DOM
+/// node without invoking the constructor a second time on insertion.
+pub(crate) fn construct_element(
+    vm: &mut VM,
+    target: &JSValue,
+    receiver: &JSValue,
+) -> JSResult<JSValue> {
+    let (name, document_id) = with_host(vm, |host| {
+        if target.strict_equals(&JSValue::from_object(Rc::clone(&host.element_constructor))) {
+            return None;
+        }
+        let (name, _) = host
+            .custom_elements
+            .iter()
+            .find(|(_, definition)| definition.constructor.strict_equals(target))?;
+        Some((name.clone(), host.main_document_dom_id?))
+    })
+    .flatten()
+    .ok_or_else(|| JSError::TypeError("Illegal HTMLElement constructor".into()))?;
+    let node = TreeNode::new(HtmlNodeType::Element {
+        tag_name: name,
+        attributes: Vec::new(),
+    });
+    node.borrow().set_owner_document(document_id);
+    let value = super::document::expose_detached_node(vm, node)
+        .ok_or_else(|| JSError::TypeError("Could not create custom element".into()))?;
+    let element = value.as_object().unwrap();
+    let mut wrapper = element.borrow_mut();
+    wrapper.delete("constructor");
+    if let Some(prototype) = receiver
+        .as_object()
+        .and_then(|obj| obj.borrow().get_prototype())
+    {
+        wrapper.set_prototype(Some(prototype));
+    }
+    wrapper.set(CE_CONSTRUCTED_FLAG.into(), JSValue::from_bool(true));
+    Ok(value)
+}
+
 /// Upgrades an element instance to a custom element per the Custom Elements spec.
 pub(crate) fn upgrade_custom_element(
     vm: &mut VM,
@@ -365,14 +399,6 @@ pub(crate) fn upgrade_custom_element(
         return;
     }
 
-    if let Some(class_proto) = custom_element_class_prototype(vm, definition)
-        && let Some(element) = with_host(vm, |host| host.objects.get(&dom_id).cloned()).flatten()
-    {
-        element
-            .borrow_mut()
-            .set_prototype(Some(Rc::clone(&class_proto)));
-    }
-
     let should_construct = element_val
         .as_object()
         .map(|obj| {
@@ -387,14 +413,31 @@ pub(crate) fn upgrade_custom_element(
         .unwrap_or(false);
 
     if should_construct {
+        if let Some(class_proto) = custom_element_class_prototype(vm, definition)
+            && let Some(element) = element_val.as_object()
+        {
+            let mut element = element.borrow_mut();
+            // Let the class prototype supply this.constructor to base classes.
+            element.delete("constructor");
+            element.set_prototype(Some(class_proto));
+        }
+        with_host_mut(vm, |host| {
+            host.element_construction_stack
+                .push((definition.constructor.clone(), Some(element_val.clone())));
+        });
         let result = vm.call_with_new_target(
             definition.constructor.clone(),
             element_val.clone(),
             vec![],
             definition.constructor.clone(),
         );
-        if let Err(err) = result {
-            log::info!("JS error in custom element constructor: {}", err);
+        with_host_mut(vm, |host| {
+            host.element_construction_stack.pop();
+        });
+        if !matches!(&result, Ok(value) if value.strict_equals(&element_val)) {
+            if let Err(err) = result {
+                log::info!("JS error in custom element constructor: {}", err);
+            }
             // The parser keeps the node in the tree, but a failed construction
             // must not expose the class or enqueue further custom reactions.
             set_custom_element_flag(vm, dom_id, CE_FAILED_FLAG, true);

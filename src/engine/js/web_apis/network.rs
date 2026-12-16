@@ -1,6 +1,6 @@
-use crate::engine::js::common::{is_callable, noop, with_host, with_host_mut};
+use crate::engine::js::common::{interface_object, is_callable, noop, with_host, with_host_mut};
 use crate::engine::js::web_apis::abort::{signal_abort_reason, signal_is_aborted};
-use crate::engine::js::web_apis::encoding::make_array_buffer_from_value;
+use crate::engine::js::web_apis::encoding::{make_array_buffer_from_value, make_uint8_array};
 use crate::engine::js::{JsFetchCapability, JsFetchRequest, JsFetchResponse};
 use pixi_byte::value::JSArray;
 use pixi_byte::value::jsobject::{JSObject, Property};
@@ -14,9 +14,9 @@ use std::rc::Rc;
 const HEADERS_DATA: &str = "__orinium_headers_data";
 const HEADERS_IMMUTABLE: &str = "__orinium_headers_immutable";
 const REQUEST_MARKER: &str = "__orinium_request";
-const REQUEST_BODY: &str = "__orinium_request_body";
-const RESPONSE_BODY_USED: &str = "__orinium_response_body_used";
-const RESPONSE_BODY_BYTES: &str = "__orinium_response_body_bytes";
+const BODY_TEXT: &str = "__orinium_body_text";
+const BODY_USED: &str = "__orinium_body_used";
+const BODY_BYTES: &str = "__orinium_body_bytes";
 
 pub(crate) fn install_headers(engine: &mut pixi_byte::JSEngine) {
     let mut constructor = JSObject::new();
@@ -217,6 +217,7 @@ fn headers_delete(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
 
 pub(crate) struct RequestParts {
     url: String,
+    credentials: String,
     method: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -225,6 +226,7 @@ pub(crate) struct RequestParts {
 
 pub(crate) fn install_request(engine: &mut pixi_byte::JSEngine) {
     let mut constructor = JSObject::new();
+    install_body_prototype(&mut constructor, engine.vm(), request_clone);
     constructor.set(
         "__construct__".to_string(),
         JSValue::from_native_function(request_constructor),
@@ -233,26 +235,26 @@ pub(crate) fn install_request(engine: &mut pixi_byte::JSEngine) {
         pixi_byte::value::jsobject::HOST_HAS_INSTANCE.to_string(),
         JSValue::from_native_function(request_has_instance),
     );
-    constructor.define_property(
-        "prototype".to_string(),
-        Property::read_only(JSValue::from_object(Rc::new(RefCell::new(JSObject::new())))),
-    );
     engine.global_mut().borrow_mut().set(
         "Request".to_string(),
         JSValue::from_object(Rc::new(RefCell::new(constructor))),
     );
 }
 
-fn request_constructor(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn request_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(input) = args.get(1) else {
         return Err(JSError::TypeError("Request input is required".to_string()));
     };
     let parts = request_parts(input, args.get(2));
-    Ok(JSValue::from_object(make_request(parts)))
+    Ok(JSValue::from_object(make_request(vm, parts)))
 }
 
-fn make_request(parts: RequestParts) -> Rc<RefCell<JSObject>> {
-    let mut request = JSObject::new();
+fn make_request(vm: &VM, parts: RequestParts) -> Rc<RefCell<JSObject>> {
+    let mut request = interface_object(vm, "Request");
+    request.define_property(
+        "credentials".to_string(),
+        Property::read_only(JSValue::from_string(parts.credentials)),
+    );
     request.define_property(
         "url".to_string(),
         Property::read_only(JSValue::from_string(parts.url)),
@@ -268,24 +270,8 @@ fn make_request(parts: RequestParts) -> Rc<RefCell<JSObject>> {
     if let Some(signal) = parts.signal {
         request.define_property("signal".to_string(), Property::read_only(signal));
     }
-    request.set(
-        REQUEST_BODY.to_string(),
-        JSValue::from_string(String::from_utf8_lossy(&parts.body).into_owned()),
-    );
+    set_body(&mut request, parts.body);
     request.set(REQUEST_MARKER.to_string(), JSValue::from_bool(true));
-    // The SvelteKit fetch wrapper reads a Request through these methods.
-    for (name, function) in [
-        (
-            "text",
-            request_text as fn(&mut VM, Vec<JSValue>) -> JSResult<JSValue>,
-        ),
-        ("json", request_json),
-        ("blob", request_blob),
-        ("arrayBuffer", request_array_buffer),
-        ("clone", request_clone),
-    ] {
-        request.set(name.to_string(), JSValue::from_native_function(function));
-    }
     Rc::new(RefCell::new(request))
 }
 
@@ -296,10 +282,11 @@ pub(crate) fn request_parts(input: &JSValue, init: Option<&JSValue>) -> RequestP
         let request = request.borrow();
         RequestParts {
             url: request.get("url").to_string(),
+            credentials: request.get("credentials").to_string(),
             method: request.get("method").to_string(),
             headers: extract_header_entries(&request.get("headers")),
             body: request
-                .get(REQUEST_BODY)
+                .get(BODY_TEXT)
                 .as_string_owned()
                 .map(|body| body.into_bytes())
                 .unwrap_or_default(),
@@ -311,6 +298,7 @@ pub(crate) fn request_parts(input: &JSValue, init: Option<&JSValue>) -> RequestP
     } else {
         RequestParts {
             url: input.to_string(),
+            credentials: "same-origin".into(),
             method: "GET".to_string(),
             headers: Vec::new(),
             body: Vec::new(),
@@ -326,6 +314,9 @@ fn apply_request_init(parts: &mut RequestParts, init: Option<&JSValue>) {
         return;
     };
     let init = init.borrow();
+    if init.has_own_property("credentials") && !init.get("credentials").is_undefined() {
+        parts.credentials = init.get("credentials").to_string();
+    }
     if init.has_own_property("method") {
         let method = init.get("method");
         if !method.is_undefined() && !method.is_null() {
@@ -556,6 +547,7 @@ fn xml_http_request_send(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
             .set(XHR_ID.to_string(), JSValue::from_number(id as f64));
         host.fetch_requests.push(JsFetchRequest {
             id,
+            use_cookies: true,
             url,
             method,
             headers,
@@ -671,6 +663,7 @@ fn fetch(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let input = args.get(1).cloned().unwrap_or(JSValue::undefined());
     let RequestParts {
         url,
+        credentials,
         method,
         headers,
         body,
@@ -710,7 +703,8 @@ fn fetch(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         }
         host.fetch_requests.push(JsFetchRequest {
             id,
-            url: url.clone(),
+            use_cookies: matches!(credentials.as_str(), "same-origin" | "include"),
+            url,
             method,
             headers,
             body,
@@ -778,10 +772,63 @@ fn sanitize_response_headers(headers: &[(String, String)]) -> Vec<(String, Strin
         .collect()
 }
 
-pub(crate) fn make_fetch_response(response: JsFetchResponse) -> Rc<RefCell<JSObject>> {
-    let body_bytes = response.body.clone();
+/// Request and Response expose the Body methods on separate prototypes.
+fn install_body_prototype(
+    constructor: &mut JSObject,
+    vm: &VM,
+    clone: fn(&mut VM, Vec<JSValue>) -> JSResult<JSValue>,
+) {
+    let mut prototype = JSObject::with_prototype(Some(Rc::clone(&vm.object_prototype)));
+    prototype.define_property(
+        "bodyUsed".into(),
+        Property {
+            value: JSValue::undefined(),
+            enumerable: true,
+            writable: false,
+            configurable: true,
+            getter: Some(JSValue::from_native_function(body_used)),
+            setter: None,
+        },
+    );
+    prototype.set("text".into(), JSValue::from_native_function(body_text));
+    prototype.set("json".into(), JSValue::from_native_function(body_json));
+    prototype.set(
+        "arrayBuffer".into(),
+        JSValue::from_native_function(body_array_buffer),
+    );
+    prototype.set(
+        "blob".into(),
+        JSValue::from_native_function(fetch_response_blob),
+    );
+    prototype.set("clone".into(), JSValue::from_native_function(clone));
+    prototype.set("bytes".into(), JSValue::from_native_function(body_bytes));
+    constructor.define_property(
+        "prototype".into(),
+        Property::read_only(JSValue::from_object(Rc::new(RefCell::new(prototype)))),
+    );
+}
+
+fn set_body(object: &mut JSObject, bytes: Vec<u8>) {
+    object.set(
+        BODY_TEXT.into(),
+        JSValue::from_string(String::from_utf8_lossy(&bytes).into_owned()),
+    );
+    object.set(BODY_USED.into(), JSValue::from_bool(false));
+    object.set(
+        BODY_BYTES.into(),
+        JSArray::from_vec(
+            bytes
+                .into_iter()
+                .map(|byte| JSValue::from_number(byte as f64))
+                .collect(),
+        )
+        .to_object(),
+    );
+}
+
+pub(crate) fn make_fetch_response(vm: &VM, response: JsFetchResponse) -> Rc<RefCell<JSObject>> {
     let sanitized_headers = sanitize_response_headers(&response.headers);
-    let mut object = JSObject::new();
+    let mut object = interface_object(vm, "Response");
     object.set(RESPONSE_MARKER.to_string(), JSValue::from_bool(true));
     object.define_property(
         "headers".to_string(),
@@ -804,55 +851,10 @@ pub(crate) fn make_fetch_response(response: JsFetchResponse) -> Rc<RefCell<JSObj
         Property::read_only(JSValue::from_bool(response.redirected)),
     );
     object.define_property(
-        "bodyUsed".to_string(),
-        Property {
-            value: JSValue::undefined(),
-            enumerable: true,
-            writable: false,
-            configurable: false,
-            getter: Some(JSValue::from_native_function(fetch_response_body_used)),
-            setter: None,
-        },
-    );
-    object.define_property(
         "url".to_string(),
         Property::read_only(JSValue::from_string(response.url)),
     );
-    object.define_property(
-        "text".to_string(),
-        Property::read_only(JSValue::from_native_function(fetch_response_text)),
-    );
-    object.define_property(
-        "json".to_string(),
-        Property::read_only(JSValue::from_native_function(fetch_response_json)),
-    );
-    object.define_property(
-        "arrayBuffer".to_string(),
-        Property::read_only(JSValue::from_native_function(fetch_response_array_buffer)),
-    );
-    object.define_property(
-        "blob".to_string(),
-        Property::read_only(JSValue::from_native_function(fetch_response_blob)),
-    );
-    object.define_property(
-        "clone".to_string(),
-        Property::read_only(JSValue::from_native_function(fetch_response_clone)),
-    );
-    object.set(
-        "__orinium_response_body".to_string(),
-        JSValue::from_string(String::from_utf8_lossy(&response.body).into_owned()),
-    );
-    object.set(RESPONSE_BODY_USED.to_string(), JSValue::from_bool(false));
-    object.set(
-        RESPONSE_BODY_BYTES.to_string(),
-        JSArray::from_vec(
-            body_bytes
-                .into_iter()
-                .map(|byte| JSValue::from_number(byte as f64))
-                .collect(),
-        )
-        .to_object(),
-    );
+    set_body(&mut object, response.body);
     Rc::new(RefCell::new(object))
 }
 
@@ -860,8 +862,7 @@ pub(crate) fn make_fetch_response(response: JsFetchResponse) -> Rc<RefCell<JSObj
 
 const RESPONSE_MARKER: &str = "__orinium_response";
 
-/// `value instanceof Request`. The instances are plain host objects, so the
-/// constructor answers through the host hook instead of a prototype chain.
+/// Recognize host instances using their internal markers.
 fn request_has_instance(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_bool(marker_on(args.get(1), REQUEST_MARKER)))
 }
@@ -943,62 +944,13 @@ fn iterator_next(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_object(Rc::new(RefCell::new(result))))
 }
 
-fn request_body_of(args: &[JSValue], method: &str) -> JSResult<String> {
-    let Some(request) = args.first().and_then(JSValue::as_object) else {
-        return Err(JSError::TypeError(format!(
-            "Request.{method} called on incompatible receiver"
-        )));
-    };
-    let body = request.borrow().get(REQUEST_BODY);
-    Ok(body.as_string_owned().unwrap_or_default())
-}
-
-fn request_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let body = request_body_of(&args, "text")?;
-    settle_promise(vm, "resolve", JSValue::from_string(body))
-}
-
-fn request_json(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let body = request_body_of(&args, "json")?;
-    match serde_json::from_str::<serde_json::Value>(&body) {
-        Ok(value) => settle_promise(vm, "resolve", json_to_js_value(value)),
-        Err(error) => settle_promise(
-            vm,
-            "reject",
-            JSValue::from_string(format!("Invalid JSON: {error}")),
-        ),
-    }
-}
-
-fn request_blob(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let body = request_body_of(&args, "blob")?;
-    let blob = crate::engine::js::web_apis::file::make_blob(body, String::new());
-    settle_promise(vm, "resolve", JSValue::from_object(blob))
-}
-
-fn request_array_buffer(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let body = request_body_of(&args, "arrayBuffer")?;
-    let bytes = JSArray::from_vec(
-        body.into_bytes()
-            .into_iter()
-            .map(|byte| JSValue::from_number(byte as f64))
-            .collect(),
-    )
-    .to_object();
-    settle_promise(vm, "resolve", make_array_buffer_from_value(&bytes))
-}
-
-fn request_clone(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn request_clone(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let input = args.first().cloned().unwrap_or(JSValue::undefined());
     let parts = request_parts(&input, None);
-    Ok(JSValue::from_object(make_request(parts)))
+    Ok(JSValue::from_object(make_request(vm, parts)))
 }
 
-/// `new Response(body?, init?)` — builds a Response from a string or Blob body
-/// with `status` / `statusText` / `headers` init fields. The instance methods
-/// (`text`, `json`, `arrayBuffer`) are the same natives the fetch-produced
-/// response objects use, attached to the instance because the VM links the
-/// returned object verbatim.
+/// `new Response(body?, init?)` builds a Response from a string or Blob body.
 fn response_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let body = args.get(1).cloned().unwrap_or(JSValue::undefined());
     let init = args.get(2).and_then(JSValue::as_object);
@@ -1041,14 +993,14 @@ fn response_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         body: body_string.into_bytes(),
         headers,
     };
-    let response_object = make_fetch_response(response);
-    let _ = vm;
+    let response_object = make_fetch_response(vm, response);
     Ok(JSValue::from_object(response_object))
 }
 
 /// Installs the `Response` global constructor.
 pub(crate) fn install_response(engine: &mut pixi_byte::JSEngine) {
     let mut constructor = JSObject::new();
+    install_body_prototype(&mut constructor, engine.vm(), fetch_response_clone);
     constructor.set(
         "__construct__".to_string(),
         JSValue::from_native_function(response_constructor),
@@ -1056,10 +1008,6 @@ pub(crate) fn install_response(engine: &mut pixi_byte::JSEngine) {
     constructor.set(
         pixi_byte::value::jsobject::HOST_HAS_INSTANCE.to_string(),
         JSValue::from_native_function(response_has_instance),
-    );
-    constructor.define_property(
-        "prototype".to_string(),
-        Property::read_only(JSValue::from_object(Rc::new(RefCell::new(JSObject::new())))),
     );
     constructor.set(
         "error".to_string(),
@@ -1076,15 +1024,18 @@ pub(crate) fn install_response(engine: &mut pixi_byte::JSEngine) {
 }
 
 /// `Response.error()` — a response whose `type` is "error".
-fn response_static_error(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    let response = make_fetch_response(JsFetchResponse {
-        url: String::new(),
-        status: 0,
-        status_text: String::new(),
-        redirected: false,
-        body: Vec::new(),
-        headers: Vec::new(),
-    });
+fn response_static_error(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let response = make_fetch_response(
+        vm,
+        JsFetchResponse {
+            url: String::new(),
+            status: 0,
+            status_text: String::new(),
+            redirected: false,
+            body: Vec::new(),
+            headers: Vec::new(),
+        },
+    );
     response.borrow_mut().set(
         "type".to_string(),
         JSValue::from_string("error".to_string()),
@@ -1093,7 +1044,7 @@ fn response_static_error(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue>
 }
 
 /// `Response.redirect(url, status?)` — a redirect response for `url`.
-fn response_static_redirect(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn response_static_redirect(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let url = args
         .get(1)
         .map(JSValue::to_console_string)
@@ -1106,14 +1057,17 @@ fn response_static_redirect(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
             ));
         }
     };
-    let response = make_fetch_response(JsFetchResponse {
-        url,
-        status,
-        status_text: String::new(),
-        redirected: true,
-        body: Vec::new(),
-        headers: Vec::new(),
-    });
+    let response = make_fetch_response(
+        vm,
+        JsFetchResponse {
+            url,
+            status,
+            status_text: String::new(),
+            redirected: true,
+            body: Vec::new(),
+            headers: Vec::new(),
+        },
+    );
     response.borrow_mut().set(
         "type".to_string(),
         JSValue::from_string("default".to_string()),
@@ -1125,16 +1079,16 @@ fn status_argument(value: Option<&JSValue>) -> u16 {
     value.map(JSValue::to_number).unwrap_or(302.0) as u16
 }
 
-fn fetch_response_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let body = match consume_response_body(vm, &args, "text")? {
+fn body_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let body = match consume_body_text(vm, &args, "text")? {
         Ok(body) => body,
         Err(rejection) => return Ok(rejection),
     };
     settle_promise(vm, "resolve", JSValue::from_string(body))
 }
 
-fn fetch_response_json(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let body = match consume_response_body(vm, &args, "json")? {
+fn body_json(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let body = match consume_body_text(vm, &args, "json")? {
         Ok(body) => body,
         Err(rejection) => return Ok(rejection),
     };
@@ -1148,54 +1102,68 @@ fn fetch_response_json(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     }
 }
 
-fn fetch_response_array_buffer(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let response = match consume_response_object(vm, &args, "arrayBuffer") {
+fn body_bytes(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let response = match consume_body_object(vm, &args, "bytes") {
         Ok(response) => response,
         Err(JSError::Thrown(rejection)) => return Ok(rejection),
         Err(error) => return Err(error),
     };
-    let bytes = response.borrow().get(RESPONSE_BODY_BYTES);
+    let bytes = make_uint8_array(vm, &response.borrow().get(BODY_BYTES));
+    settle_promise(vm, "resolve", bytes)
+}
+
+fn body_array_buffer(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let response = match consume_body_object(vm, &args, "arrayBuffer") {
+        Ok(response) => response,
+        Err(JSError::Thrown(rejection)) => return Ok(rejection),
+        Err(error) => return Err(error),
+    };
+    let bytes = response.borrow().get(BODY_BYTES);
     settle_promise(vm, "resolve", make_array_buffer_from_value(&bytes))
 }
 
-fn fetch_response_body_used(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn body_used(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(response) = args.first().and_then(JSValue::as_object) else {
         return Err(JSError::TypeError(
-            "Response.bodyUsed called on incompatible receiver".to_string(),
+            "Body.bodyUsed called on incompatible receiver".to_string(),
         ));
     };
-    Ok(response.borrow().get(RESPONSE_BODY_USED))
+    Ok(response.borrow().get(BODY_USED))
 }
 
-fn consume_response_body(
+fn consume_body_text(
     vm: &mut VM,
     args: &[JSValue],
     method: &str,
 ) -> JSResult<Result<String, JSValue>> {
-    let response = match consume_response_object(vm, args, method) {
+    let response = match consume_body_object(vm, args, method) {
         Ok(response) => response,
         Err(JSError::Thrown(value)) => return Ok(Err(value)),
         Err(error) => return Err(error),
     };
     let response = response.borrow();
     response
-        .get("__orinium_response_body")
+        .get(BODY_TEXT)
         .as_string_owned()
         .map(Ok)
         .ok_or_else(|| JSError::InternalError("Response body is unavailable".to_string()))
 }
 
-fn consume_response_object(
+fn consume_body_object(
     vm: &mut VM,
     args: &[JSValue],
     method: &str,
 ) -> JSResult<Rc<RefCell<JSObject>>> {
-    let Some(response) = args.first().and_then(JSValue::as_object) else {
+    let Some(response) = args
+        .first()
+        .and_then(JSValue::as_object)
+        .filter(|object| object.borrow().has_own_property(BODY_USED))
+    else {
         return Err(JSError::TypeError(format!(
-            "Response.{method} called on incompatible receiver"
+            "Body.{method} called on incompatible receiver"
         )));
     };
-    if response.borrow().get(RESPONSE_BODY_USED).as_boolean() == Some(true) {
+    if response.borrow().get(BODY_USED).as_boolean() == Some(true) {
         let rejection = settle_promise(
             vm,
             "reject",
@@ -1205,20 +1173,20 @@ fn consume_response_object(
     }
     response
         .borrow_mut()
-        .set(RESPONSE_BODY_USED.to_string(), JSValue::from_bool(true));
+        .set(BODY_USED.to_string(), JSValue::from_bool(true));
     Ok(Rc::clone(&response))
 }
 
 fn fetch_response_blob(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let body = match consume_response_body(vm, &args, "blob")? {
+    let body = match consume_body_text(vm, &args, "blob")? {
         Ok(body) => body,
         Err(rejection) => return Ok(rejection),
     };
-    let blob = crate::engine::js::web_apis::file::make_blob(body, String::new());
+    let blob = super::file::make_blob(vm, body, String::new());
     settle_promise(vm, "resolve", JSValue::from_object(blob))
 }
 
-fn fetch_response_clone(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn fetch_response_clone(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(response) = args.first().and_then(JSValue::as_object) else {
         return Err(JSError::TypeError(
             "Response.clone called on incompatible receiver".to_string(),
@@ -1231,25 +1199,26 @@ fn fetch_response_clone(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
             r.get("status").to_number() as u16,
             r.get("statusText").to_string(),
             r.get("redirected").as_boolean().unwrap_or(false),
-            r.get("__orinium_response_body")
-                .as_string_owned()
-                .unwrap_or_default(),
+            r.get(BODY_TEXT).as_string_owned().unwrap_or_default(),
             extract_header_entries(&r.get("headers")),
         )
     };
-    if response.borrow().get(RESPONSE_BODY_USED).as_boolean() == Some(true) {
+    if response.borrow().get(BODY_USED).as_boolean() == Some(true) {
         return Err(JSError::TypeError(
             "Response body has already been consumed".to_string(),
         ));
     }
-    let cloned = make_fetch_response(JsFetchResponse {
-        url,
-        status,
-        status_text,
-        redirected,
-        body: body.into_bytes(),
-        headers,
-    });
+    let cloned = make_fetch_response(
+        vm,
+        JsFetchResponse {
+            url,
+            status,
+            status_text,
+            redirected,
+            body: body.into_bytes(),
+            headers,
+        },
+    );
     Ok(JSValue::from_object(cloned))
 }
 

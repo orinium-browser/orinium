@@ -1,7 +1,7 @@
 use crate::engine::html::HtmlNodeType;
 use crate::engine::js::JsHost;
 use crate::engine::tree::NodeRef;
-use pixi_byte::value::jsobject::Property;
+use pixi_byte::value::jsobject::{JSObject, Property};
 use pixi_byte::vm::VM;
 use pixi_byte::{JSError, JSResult, JSValue};
 use std::any::Any;
@@ -9,6 +9,29 @@ use std::any::Any;
 /// `&JSValue` sentinel for `undefined`. A `const fn` call can't be a promoted
 /// rvalue, so `&JSValue::undefined()` wouldn't outlive the statement.
 pub(crate) static UNDEFINED: JSValue = JSValue::undefined();
+
+pub(crate) fn exception_message(value: &JSValue) -> String {
+    if let Some(object) = value.as_object() {
+        let object = object.borrow();
+        if let Some(message) = object.get("message").as_string() {
+            let name = object.get("name");
+            return format!("{}: {message}", name.as_string().unwrap_or("Error"));
+        }
+    }
+    value.to_string()
+}
+
+/// Use the current document's interface prototype for host-created instances,
+/// including objects returned by fetch or by static factory methods.
+pub(crate) fn interface_object(vm: &VM, name: &str) -> JSObject {
+    let prototype = vm
+        .global_object
+        .borrow()
+        .get(name)
+        .as_object()
+        .and_then(|ctor| ctor.borrow().get("prototype").as_object());
+    JSObject::with_prototype(prototype)
+}
 
 /// Runs `f` with an immutable borrow of the host data, if set and downcastable.
 pub(crate) fn with_host<R>(vm: &VM, f: impl FnOnce(&JsHost) -> R) -> Option<R> {

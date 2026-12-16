@@ -27,14 +27,23 @@ use crate::engine::permissions::Permissions;
 #[derive(Debug)]
 pub enum JsTask {
     /// Set the URL exposed through `document` and related browser APIs.
-    SetDocumentUrl { url: String },
+    SetDocumentUrl {
+        url: String,
+    },
     /// Install the effective capabilities of the top-level document, inherited
     /// by any child frame.
-    SetPermissions { permissions: Permissions },
+    SetPermissions {
+        permissions: Permissions,
+    },
     /// Update CSS-pixel dimensions exposed through the Window API.
-    SetViewport { width: f32, height: f32 },
+    SetViewport {
+        width: f32,
+        height: f32,
+    },
     /// Update the language preferences exposed through `navigator`.
-    SetLanguage { language: String },
+    SetLanguage {
+        language: String,
+    },
     /// Replace DOM geometry and computed styles exposed by measurement APIs.
     ///
     /// Either half may be omitted when it is unchanged since the previous
@@ -52,7 +61,29 @@ pub enum JsTask {
     },
     /// Execute an ES module script whose source the UI already fetched.
     /// Dependencies still go through the module fetcher.
-    RunModuleScript { url: String, source: String },
+    RunModuleScript {
+        url: String,
+        source: String,
+    },
+    RunElementScript {
+        source: String,
+        label: Option<String>,
+        node_id: Option<u64>,
+    },
+    RegisterImportMap {
+        source: String,
+        base: url::Url,
+    },
+    /// Prepare the module graph on the JS thread, sharing the page's fetch pipeline.
+    LoadModule {
+        source: crate::engine::html::parser::ClassicScriptSource,
+        base: url::Url,
+        node_id: Option<u64>,
+        deferred: Option<usize>,
+    },
+    EvaluateModule {
+        index: usize,
+    },
     /// Dispatch `DOMContentLoaded` to document listeners.
     DispatchDomContentLoaded,
     /// Dispatch the window `load` event (fires `window.onload`).
@@ -60,19 +91,38 @@ pub enum JsTask {
     /// Run timer callbacks whose deadlines have elapsed (coalescable).
     RunTimers,
     /// Dispatch a click on the element with the given JS-facing dom id.
-    Click { dom_id: u64 },
+    Click {
+        dom_id: u64,
+    },
     /// Dispatch a `scroll` event on the element with the given JS-facing dom id.
-    Scroll { dom_id: u64 },
+    Scroll {
+        dom_id: u64,
+    },
     /// Dispatch an event on the element with the given JS-facing dom id.
-    DispatchElementEvent { dom_id: u64, event_type: String },
+    DispatchElementEvent {
+        dom_id: u64,
+        event_type: String,
+    },
     /// Complete image requests after fetching and decoding their resource.
-    FinishImage { source: String, success: bool },
+    FinishImage {
+        source: String,
+        success: bool,
+    },
     /// Resolve a pending JavaScript `fetch()` with a network response.
-    ResolveFetch { id: u64, response: JsFetchResponse },
+    ResolveFetch {
+        id: u64,
+        response: JsFetchResponse,
+    },
     /// Reject a pending JavaScript `fetch()` after a network failure.
-    RejectFetch { id: u64, reason: String },
+    RejectFetch {
+        id: u64,
+        reason: String,
+    },
     /// Settle a pending DevTools inspection request with its JSON envelope.
-    ResolveDevTools { id: u64, result: String },
+    ResolveDevTools {
+        id: u64,
+        result: String,
+    },
     /// Parse fetched iframe HTML and install it as the host element's
     /// `contentDocument`, recording the effective URL, then fire its `load` event.
     ResolveIframe {
@@ -82,15 +132,24 @@ pub enum JsTask {
     },
     /// Mark an iframe load as failed so later `contentDocument` accesses do not
     /// keep re-queuing a fetch.
-    RejectIframe { dom_id: u64 },
+    RejectIframe {
+        dom_id: u64,
+    },
     /// Start or stop JavaScript execution tracing.
-    SetTracing { enabled: bool },
+    SetTracing {
+        enabled: bool,
+    },
     /// Clear the buffered JavaScript execution trace.
     ClearTrace,
     /// Evaluate a DevTools console expression in the page's JavaScript runtime.
-    EvaluateConsole { id: u64, source: String },
+    EvaluateConsole {
+        id: u64,
+        source: String,
+    },
     /// Replace the JS thread's mirror DOM with the UI's tree (write-backs).
-    UpdateDom { snapshot: DomSnapshot },
+    UpdateDom {
+        snapshot: DomSnapshot,
+    },
 }
 
 /// A task stamped with its position in the ordered stream.
@@ -102,6 +161,8 @@ enum JsCommand {
 /// The outcome of a JS task, ready to be applied on the UI thread.
 #[derive(Debug)]
 pub struct JsTaskResult {
+    pub(crate) ready_modules: Vec<usize>,
+    pub(crate) pending_module_scripts: bool,
     /// The JS thread's mirror DOM, present only when a script mutated it.
     pub dom: Option<DomSnapshot>,
     /// The serialized content documents of any `<iframe>`s, present alongside
@@ -127,7 +188,7 @@ pub struct JsTaskResult {
     /// Images created or populated while running this task.
     pub(crate) dynamic_image_requests: Vec<JsDynamicImageRequest>,
     /// Top-level navigation URLs requested by scripts while running this task.
-    pub(crate) navigation_requests: Vec<String>,
+    pub(crate) navigation_requests: Vec<super::JsNavigation>,
     /// Milliseconds until the JS runtime's next timer deadline, or `None` when
     /// no timers are scheduled. `Some(0)` means a timer is already due.
     pub next_timer_due_in_ms: Option<u64>,
@@ -170,6 +231,8 @@ impl JsProcessor {
             perf_scope!(init);
             let (tree, _dom_ids) = initial.into_tree();
             let mut runtime = JsRuntime::new(Rc::new(tree));
+            // WebView resolves imports asynchronously via its regular fetch queue.
+            super::modules::install(&mut runtime.engine);
             // Without a fetcher, `import()` and static module imports fail with
             // "no module fetcher configured" and the page never mounts.
             runtime.set_module_fetcher(Box::new(ChannelModuleFetcher::new(
@@ -216,6 +279,7 @@ impl JsProcessor {
                 // SvelteKit's half-bootstrapped in the GUI path while the
                 // headless harness (which settles in a loop) finished the load.
                 runtime.settle();
+                let (ready_modules, pending_module_scripts) = runtime.poll_modules();
                 #[cfg(any(feature = "profile", debug_assertions))]
                 let run_time = run.elapsed();
 
@@ -232,7 +296,7 @@ impl JsProcessor {
                 let dynamic_script_requests = runtime.take_dynamic_script_requests();
                 let dynamic_style_requests = runtime.take_dynamic_style_requests();
                 let dynamic_image_requests = runtime.take_dynamic_image_requests();
-                let navigation_requests = runtime.take_navigation_requests();
+                let navigation_requests = runtime.take_navigations();
                 // A host callback run while collecting (or a reaction queued by
                 // one) can also queue follow-up work; settle once more so the
                 // next task starts from an idle page.
@@ -251,6 +315,8 @@ impl JsProcessor {
                 let collect_time = collect.elapsed();
 
                 let _ = result_tx.send(JsTaskResult {
+                    ready_modules,
+                    pending_module_scripts,
                     dom,
                     iframe_documents,
                     needs_redraw,
@@ -362,6 +428,31 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
             if let Err(error) = runtime.run_module_script(&url, &source) {
                 log::warn!("module script failed ({url}): {error}");
             }
+            true
+        }
+        JsTask::RunElementScript {
+            source,
+            label,
+            node_id,
+        } => {
+            runtime.run_element_script(&source, label.as_deref(), node_id);
+            true
+        }
+        JsTask::RegisterImportMap { source, base } => {
+            runtime.register_import_map(&source, &base);
+            false
+        }
+        JsTask::LoadModule {
+            source,
+            base,
+            node_id,
+            deferred,
+        } => {
+            runtime.queue_module(source, base, node_id, deferred);
+            true
+        }
+        JsTask::EvaluateModule { index } => {
+            runtime.evaluate_deferred_module(index);
             true
         }
         JsTask::DispatchDomContentLoaded => runtime.dispatch_dom_content_loaded(),
