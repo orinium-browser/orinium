@@ -434,21 +434,138 @@ pub(crate) fn match_media(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     );
     query.define_property(
         "matches".to_string(),
-        Property::read_only(JSValue::from_bool(matches)),
+        Property {
+            value: JSValue::from_bool(matches),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+            getter: None,
+            setter: None,
+        },
     );
     query.set("onchange".to_string(), JSValue::null());
+    query.set(
+        "_listeners".to_string(),
+        JSValue::from_object(Rc::new(RefCell::new(JSObject::with_elements(Vec::new())))),
+    );
+    let query_rc = Rc::new(RefCell::new(query));
     for name in [
         "addEventListener",
         "removeEventListener",
         "addListener",
         "removeListener",
     ] {
-        query.set(name.to_string(), JSValue::from_native_function(noop));
+        let f = match name {
+            "addEventListener" => media_query_add_event_listener,
+            "removeEventListener" => media_query_remove_event_listener,
+            "addListener" => media_query_add_listener,
+            "removeListener" => media_query_remove_listener,
+            _ => noop,
+        };
+        query_rc
+            .borrow_mut()
+            .set(name.to_string(), JSValue::from_native_function(f));
     }
-    Ok(JSValue::from_object(Rc::new(RefCell::new(query))))
+    with_host_mut(vm, |host| host.media_query_lists.push(Rc::clone(&query_rc)));
+    Ok(JSValue::from_object(query_rc))
 }
 
-fn evaluate_match_media(media: &str, vm: &VM) -> bool {
+pub(crate) fn media_query_add_event_listener(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(this) = args.get(0).and_then(JSValue::as_object) else {
+        return Ok(JSValue::undefined());
+    };
+    let event_type = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+    if event_type != "change" {
+        return Ok(JSValue::undefined());
+    }
+    let Some(cb) = args.get(2).filter(|v| is_callable(v)).cloned() else {
+        return Ok(JSValue::undefined());
+    };
+    let mut obj = this.borrow_mut();
+    let listeners_val = obj.get("_listeners");
+    let mut arr: Vec<JSValue> = if let Some(o) = listeners_val.as_object() {
+        let o = o.borrow();
+        let len = o.get("length").to_number() as usize;
+        (0..len).map(|i| o.get_index(i)).collect()
+    } else {
+        Vec::new()
+    };
+    arr.push(cb);
+    obj.set(
+        "_listeners".to_string(),
+        JSValue::from_object(Rc::new(RefCell::new(JSObject::with_elements(arr)))),
+    );
+    Ok(JSValue::undefined())
+}
+
+pub(crate) fn media_query_remove_event_listener(
+    _vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
+    let Some(this) = args.get(0).and_then(JSValue::as_object) else {
+        return Ok(JSValue::undefined());
+    };
+    let event_type = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+    if event_type != "change" {
+        return Ok(JSValue::undefined());
+    }
+    let Some(cb) = args.get(2).cloned() else {
+        return Ok(JSValue::undefined());
+    };
+    let mut obj = this.borrow_mut();
+    let listeners_val = obj.get("_listeners");
+    let arr: Vec<JSValue> = if let Some(o) = listeners_val.as_object() {
+        let o = o.borrow();
+        let len = o.get("length").to_number() as usize;
+        (0..len).map(|i| o.get_index(i)).collect()
+    } else {
+        Vec::new()
+    };
+    let filtered: Vec<JSValue> = arr.into_iter().filter(|v| *v != cb).collect();
+    obj.set(
+        "_listeners".to_string(),
+        JSValue::from_object(Rc::new(RefCell::new(JSObject::with_elements(filtered)))),
+    );
+    Ok(JSValue::undefined())
+}
+
+pub(crate) fn media_query_add_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let cb = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    let this = args.get(0).cloned().unwrap_or(JSValue::undefined());
+    let add = if let Some(obj) = this.as_object() {
+        obj.borrow().get("addEventListener")
+    } else {
+        JSValue::undefined()
+    };
+    if let Some(f) = add.as_object() {
+        let _ = vm.call(
+            JSValue::from_object(f),
+            this.clone(),
+            vec![JSValue::from_string("change".to_string()), cb],
+        );
+    }
+    Ok(JSValue::undefined())
+}
+
+pub(crate) fn media_query_remove_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let cb = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    let this = args.get(0).cloned().unwrap_or(JSValue::undefined());
+    let rem = if let Some(obj) = this.as_object() {
+        obj.borrow().get("removeEventListener")
+    } else {
+        JSValue::undefined()
+    };
+    if let Some(f) = rem.as_object() {
+        let _ = vm.call(
+            JSValue::from_object(f),
+            this.clone(),
+            vec![JSValue::from_string("change".to_string()), cb],
+        );
+    }
+    Ok(JSValue::undefined())
+}
+
+pub(crate) fn evaluate_match_media(media: &str, vm: &VM) -> bool {
     let viewport = with_host(vm, |host| host.viewport).unwrap_or((800.0, 600.0));
     let environment = crate::engine::layouter::css_resolver::MediaEnvironment::new(
         (viewport.0 as f32, viewport.1 as f32),
