@@ -323,6 +323,10 @@ pub(crate) fn make_node_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSObje
         "slot".to_string(),
         accessor_property(get_element_slot, set_element_slot),
     );
+    prototype.define_property(
+        "open".to_string(),
+        accessor_property(get_element_open, set_element_open),
+    );
     let prototype = Rc::new(RefCell::new(prototype));
     let mut constructor = JSObject::new();
     constructor.define_property(
@@ -2697,6 +2701,60 @@ fn set_element_slot(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     {
         let _ = dispatch_slotchange(vm, new);
     }
+
+    Ok(JSValue::undefined())
+}
+
+/// `HTMLDetailsElement.open` getter: reflects the `open` content attribute.
+fn get_element_open(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::undefined());
+    };
+    let is_details = {
+        let b = node.borrow();
+        matches!(&b.value, crate::engine::html::HtmlNodeType::Element { tag_name, .. } if tag_name.eq_ignore_ascii_case("details"))
+    };
+    if !is_details {
+        return Ok(JSValue::undefined());
+    }
+    let open = {
+        let b = node.borrow();
+        match &b.value {
+            crate::engine::html::HtmlNodeType::Element { attributes, .. } => attributes
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case("open")),
+            _ => false,
+        }
+    };
+    Ok(JSValue::from_bool(open))
+}
+
+/// `HTMLDetailsElement.open` setter: reflects to the `open` content attribute.
+fn set_element_open(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::undefined());
+    };
+    let is_details = {
+        let b = node.borrow();
+        matches!(&b.value, crate::engine::html::HtmlNodeType::Element { tag_name, .. } if tag_name.eq_ignore_ascii_case("details"))
+    };
+    if !is_details {
+        return Ok(JSValue::undefined());
+    }
+    let value = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    let should_open = value.as_boolean().unwrap_or(false);
+
+    let mut b = node.borrow_mut();
+    if let crate::engine::html::HtmlNodeType::Element { attributes, .. } = &mut b.value {
+        attributes.retain(|a| !a.name.eq_ignore_ascii_case("open"));
+        if should_open {
+            attributes.push(crate::engine::html::parser::OwnedAttribute {
+                name: "open".to_string(),
+                value: String::new(),
+            });
+        }
+    }
+    drop(b);
 
     Ok(JSValue::undefined())
 }
