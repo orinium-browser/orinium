@@ -3129,6 +3129,7 @@ dependencies = [
  "tokio-rustls",
  "ttf-parser",
  "ui_layout",
+ "unicode-segmentation",
  "url",
  "wgpu",
  "winit",
