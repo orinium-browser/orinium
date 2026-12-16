@@ -25,7 +25,7 @@ use crate::engine::{
         ClassicScriptExecution, ClassicScriptSource, DomTree, Parser as HtmlParser, ScriptKind,
         ScriptingMode,
     },
-    input::hit_test,
+    input::{hit_dom_id, hit_test},
     js::{
         JsDevToolsRequest, JsDynamicImageRequest, JsDynamicScriptRequest, JsDynamicScriptSource,
         JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse, JsIframeFetchRequest,
@@ -368,6 +368,10 @@ pub struct WebView {
     js_console_results: HashMap<u64, String>,
     /// Stable DOM ids for the inspector, assigned lazily over the live tree.
     inspector_ids: RefCell<inspector::DomIdRegistry>,
+    /// Inspector-facing DOM id of the element selected via "Inspect Element"
+    /// from the context menu. `getVersion` exposes this so the DevTools
+    /// frontend can highlight the selected node.
+    selected_dom_id: Option<u64>,
     /// Dynamically inserted scripts collected from applied JS results.
     pending_dynamic_scripts: Vec<JsDynamicScriptRequest>,
     /// Dynamically inserted stylesheet links collected from JS results.
@@ -622,6 +626,7 @@ impl WebView {
             js_trace_dropped: 0,
             js_console_results: HashMap::new(),
             inspector_ids: RefCell::new(inspector::DomIdRegistry::default()),
+            selected_dom_id: None,
             pending_dynamic_scripts: Vec::new(),
             pending_dynamic_styles: Vec::new(),
             pending_dynamic_images: Vec::new(),
@@ -782,6 +787,7 @@ impl WebView {
         self.pending_devtools_requests.clear();
         self.reset_js_trace_buffer();
         self.inspector_ids.borrow_mut().clear();
+        self.selected_dom_id = None;
         self.pending_dynamic_scripts.clear();
         self.pending_dynamic_styles.clear();
         self.pending_dynamic_images.clear();
@@ -1030,6 +1036,7 @@ impl WebView {
         self.reset_js_trace_buffer();
         self.sync_initial_js_tracing();
         self.inspector_ids.borrow_mut().clear();
+        self.selected_dom_id = None;
         self.pending_dynamic_scripts.clear();
         self.pending_dynamic_styles.clear();
         self.pending_dynamic_images.clear();
@@ -2561,6 +2568,28 @@ impl WebView {
         }
     }
 
+    /// Returns the inspector-facing DOM id of the element at page-space `(x, y)`.
+    ///
+    /// Hit-tests the layout tree at the given point, finds the corresponding
+    /// DOM node, and interns it in [`DomIdRegistry`] so the id is stable across
+    /// DevTools queries within the same document. Returns `None` when no DOM
+    /// element is under the point.
+    pub fn inspect_element_at(&mut self, x: f32, y: f32) -> Option<u64> {
+        let (layout, info) = self.layout_and_info.as_ref()?;
+        let path = hit_test(layout, info, x, y);
+        let layout_dom_id = hit_dom_id(&path)? as usize;
+
+        // Resolve the live node from the snapshot cache's dom_refs, then
+        // intern it in DomIdRegistry for a stable inspector-facing id.
+        let node = self
+            .snapshot_cache
+            .as_ref()
+            .and_then(|cache| cache.dom_refs.get(layout_dom_id))
+            .and_then(Weak::upgrade)?;
+        let mut registry = self.inspector_ids.borrow_mut();
+        Some(registry.intern(&node))
+    }
+
     pub fn navigate(&mut self) {
         self.reset_for_navigation();
     }
@@ -2670,6 +2699,7 @@ impl WebView {
         self.pending_devtools_requests.clear();
         self.reset_js_trace_buffer();
         self.inspector_ids.borrow_mut().clear();
+        self.selected_dom_id = None;
         self.pending_dynamic_scripts.clear();
         self.pending_dynamic_styles.clear();
         self.pending_dynamic_images.clear();
@@ -3784,27 +3814,23 @@ fn collect_css_image_sources(css: &str) -> Vec<String> {
     fn collect_value(value: &CssValue, sources: &mut Vec<String>) {
         match value {
             CssValue::Function(name, arguments) if name.eq_ignore_ascii_case("url") => {
-                if let Some(source) = arguments
-                    .iter()
-                    .flatten()
-                    .find_map(|argument| match argument {
-                        CssValue::String(source) => Some(source.clone()),
-                        CssValue::Keyword(source) => Some(source.to_string()),
-                        _ => None,
-                    })
-                    && !source.is_empty()
+                if let Some(source) = arguments.iter().find_map(|argument| match argument {
+                    CssValue::String(source) => Some(source.clone()),
+                    CssValue::Keyword(source) => Some(source.to_string()),
+                    _ => None,
+                }) && !source.is_empty()
                     && !sources.contains(&source)
                 {
                     sources.push(source);
                 }
             }
             CssValue::Function(_, arguments) => {
-                for argument in arguments.iter().flatten() {
+                for argument in arguments.iter() {
                     collect_value(argument, sources);
                 }
             }
             CssValue::List(arguments) => {
-                for argument in arguments {
+                for argument in arguments.iter() {
                     collect_value(argument, sources);
                 }
             }
@@ -3819,7 +3845,9 @@ fn collect_css_image_sources(css: &str) -> Vec<String> {
                 "background" | "background-image"
             )
         {
-            collect_value(value, sources);
+            for item in value.iter() {
+                collect_value(item, sources);
+            }
         }
         for child in node.children() {
             visit(child, sources);

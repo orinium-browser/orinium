@@ -801,6 +801,10 @@ impl Chrome for BasicChrome {
         self.blur_debug_input();
     }
 
+    fn open_devtools(&mut self) {
+        self.is_debug_open = true;
+    }
+
     fn needs_repaint(&self) -> bool {
         self.toolbar.back_button.needs_repaint()
             || self.toolbar.reload_button.needs_repaint()

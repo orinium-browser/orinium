@@ -716,6 +716,15 @@ impl BrowserUi {
             ChromeAction::DevToolsRequest { id, method, params } => {
                 self.handle_devtools_request(id, method, params)
             }
+            ChromeAction::InspectElement { dom_id } => {
+                if let Some(tab) = self.active_tab_mut() {
+                    let params = serde_json::json!({ "domId": dom_id }).to_string();
+                    if let Err(e) = tab.inspect("selectElement", &params) {
+                        log::warn!("selectElement (domId {dom_id}) failed: {e}");
+                    }
+                }
+                self.renderer.chrome.open_devtools();
+            }
             ChromeAction::EnableIme | ChromeAction::Repaint | ChromeAction::None => {}
         }
 
@@ -744,8 +753,9 @@ impl BrowserUi {
     /// Opens the context menu for a right-press at window logical `(px, py)`.
     ///
     /// Builds a [`ClickContext`] (positions, link under the cursor, document
-    /// URL) and hands it to the menu. The menu only opens over the inspected
-    /// page pane, never over the chrome or the DevTools pane.
+    /// URL, element under the cursor) and hands it to the menu. The menu only
+    /// opens over the inspected page pane, never over the chrome or the
+    /// DevTools pane.
     fn open_context_menu(&mut self, px: f32, py: f32) -> BrowserCommand {
         let width = self.renderer.render_state.viewport().0;
         let height = self.renderer.render_state.viewport().1;
@@ -762,17 +772,22 @@ impl BrowserUi {
 
         let page_pos = (px - dx, py - dy);
 
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_tab_mut() else {
             return BrowserCommand::None;
         };
         let document_url = tab.document_url().map(|url| url.to_string());
         let link_url = tab.link_at(page_pos.0, page_pos.1);
+
+        // Hit-test the page to find the DOM element under the cursor, so the
+        // menu can offer "Inspect" for it.
+        let dom_id = tab.inspect_element_at(page_pos.0, page_pos.1);
 
         let ctx = ClickContext {
             window_pos: (px, py),
             page_pos,
             link_url,
             document_url,
+            dom_id,
         };
 
         if self.renderer.menu.open(&ctx) {

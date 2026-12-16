@@ -1074,6 +1074,14 @@ impl Tab {
             .and_then(|wv| wv.layout_and_info_mut())
     }
 
+    /// Hit-tests the page at page-space `(x, y)` and returns the
+    /// inspector-facing DOM id of the element under the cursor, if any.
+    pub(crate) fn inspect_element_at(&mut self, x: f32, y: f32) -> Option<u64> {
+        self.webview
+            .as_mut()
+            .and_then(|wv| wv.inspect_element_at(x, y))
+    }
+
     /// Dispatches a click on a DOM node to the page's JS `onclick` handler.
     ///
     /// Returns whether the click mutated the DOM and needs a redraw.

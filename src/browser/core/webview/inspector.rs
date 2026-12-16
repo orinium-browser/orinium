@@ -44,7 +44,7 @@ impl DomIdRegistry {
 
     /// Returns the id previously assigned to `node`, assigning a fresh one
     /// if this is its first visit.
-    fn intern(&mut self, node: &NodeRef<HtmlNodeType>) -> u64 {
+    pub(super) fn intern(&mut self, node: &NodeRef<HtmlNodeType>) -> u64 {
         let address = Rc::as_ptr(node) as usize;
         if let Some(&id) = self.ids.get(&address) {
             return id;
@@ -457,6 +457,21 @@ pub(super) fn handle(webview: &mut WebView, method: &str, params: &str) -> Resul
             webview.clear_js_trace();
             return Ok(json!({ "enabled": webview.js_trace_enabled }));
         }
+        "selectElement" => {
+            let parsed: Value = serde_json::from_str(params).map_err(|e| e.to_string())?;
+            let dom_id = parsed
+                .get("domId")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "params must include a numeric domId".to_string())?;
+            // Verify the node exists.
+            webview
+                .inspector_ids
+                .borrow()
+                .node(dom_id)
+                .ok_or_else(|| format!("unknown domId: {dom_id}"))?;
+            webview.selected_dom_id = Some(dom_id);
+            return Ok(json!({ "ok": true }));
+        }
         _ => {}
     }
 
@@ -473,11 +488,11 @@ pub(super) fn handle(webview: &mut WebView, method: &str, params: &str) -> Resul
             "domVersion": info.dom.version(),
             "layoutVersion": webview.layout_applied_version,
             "url": info.document_url.to_string(),
+            "selectedDomId": webview.selected_dom_id,
         })),
         "getDocument" => {
             let root = Rc::clone(&info.dom.root);
             let mut registry = webview.inspector_ids.borrow_mut();
-            registry.clear();
             Ok(registry.serialize_subtree(&root))
         }
         "getAttributes" => {

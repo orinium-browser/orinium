@@ -26,6 +26,8 @@ pub struct ClickContext {
     pub link_url: Option<String>,
     /// URL of the document shown in the web view, if any.
     pub document_url: Option<String>,
+    /// Inspector-facing DOM id of the element under the cursor, if any.
+    pub dom_id: Option<u64>,
 }
 
 /// The outcome of dispatching a pointer event to an open context menu.

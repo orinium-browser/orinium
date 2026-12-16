@@ -42,6 +42,8 @@ pub enum ChromeAction {
         method: String,
         params: String,
     },
+    /// Inspect the element at the given inspector-facing DOM id.
+    InspectElement { dom_id: u64 },
 }
 
 /// The outcome of dispatching a pointer event to the chrome.
@@ -140,6 +142,9 @@ pub trait Chrome: std::fmt::Debug {
     /// Drops any text-input focus held by the chrome (e.g. the user clicked the
     /// page).
     fn blur(&mut self);
+
+    /// Opens the DevTools debug pane so the user can inspect the page.
+    fn open_devtools(&mut self);
 
     /// Whether the chrome changed its visual state since the last check.
     ///
