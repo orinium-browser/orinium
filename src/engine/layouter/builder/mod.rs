@@ -981,6 +981,7 @@ pub fn build_layout_and_info_from_snapshot(
                 LineHeight::Normal => Length::Px(text_flow_style.font_size * DEFAULT_LINE_FACTOR),
                 LineHeight::Px(px) => Length::Px(px),
             };
+            style.font_size = text_flow_style.font_size;
             container_style.text_align = text_flow_style.text_align;
 
             // ── Replaced <iframe> box ──

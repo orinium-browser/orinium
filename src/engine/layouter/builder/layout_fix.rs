@@ -90,7 +90,6 @@ pub fn constrain_auto_grid_track_items(node: &mut LayoutNode) -> bool {
         if (!auto_track && !self_aligned) || child.style().size.width != LengthOrAuto::Auto {
             continue;
         }
-
         let Some(model) = child.layout_box.iter().next() else {
             continue;
         };
@@ -336,34 +335,72 @@ fn correct_atomic_inline_spacing_impl(node: &mut LayoutNode, info: Option<&InfoN
     let mut line_margin_bottom = 0.0;
 
     for (child_index, child) in node.children.iter_mut().enumerate() {
-        let LayoutChild::Node(child) = child else {
-            continue;
+        // Recurse into nested nodes. Custom children have no nested layout node.
+        let child_info = info.and_then(|info| info.children.get(child_index));
+
+        // Determine the child's rect and whether it is an inline box.
+        let (
+            rect,
+            is_atomic_inline,
+            is_block,
+            margin_left,
+            margin_right,
+            margin_top,
+            margin_bottom,
+        ) = match child {
+            ui_layout::LayoutChild::Node(node_child) => {
+                correct_atomic_inline_spacing_impl(node_child, child_info);
+                let Some(model) = node_child.layout_box.iter().next() else {
+                    continue;
+                };
+                let rect = model.border_box;
+                let atomic = node_child.style().display.outer() == Some(OuterDisplay::Inline)
+                    && node_child.style().display.inner() != Some(InnerDisplay::Flow);
+                let block = matches!(node_child.layout_box, ui_layout::LayoutBox::BlockBox(_));
+                let ml = fixed_nonnegative_px(&node_child.style().spacing.margin_left);
+                let mr = fixed_nonnegative_px(&node_child.style().spacing.margin_right);
+                let mt = fixed_nonnegative_px(&node_child.style().spacing.margin_top);
+                let mb = fixed_nonnegative_px(&node_child.style().spacing.margin_bottom);
+                (rect, atomic, block, ml, mr, mt, mb)
+            }
+            ui_layout::LayoutChild::Custom(custom) => {
+                let Some(result) = custom.result() else {
+                    continue;
+                };
+                let rect = result.box_model.border_box;
+                let atomic = custom.style().display.outer() == Some(OuterDisplay::Inline)
+                    && custom.style().display.inner() != Some(InnerDisplay::Flow);
+                // Custom objects are never block boxes here.
+                let ml = fixed_nonnegative_px(&custom.style().spacing.margin_left);
+                let mr = fixed_nonnegative_px(&custom.style().spacing.margin_right);
+                let mt = fixed_nonnegative_px(&custom.style().spacing.margin_top);
+                let mb = fixed_nonnegative_px(&custom.style().spacing.margin_bottom);
+                (rect, atomic, false, ml, mr, mt, mb)
+            }
+            _ => continue,
         };
 
-        let child_info = info.and_then(|info| info.children.get(child_index));
-        correct_atomic_inline_spacing_impl(child, child_info);
+        let is_inline = !is_block;
 
-        let is_atomic_inline = child.style().display.outer() == Some(OuterDisplay::Inline)
-            && child.style().display.inner() != Some(InnerDisplay::Flow);
+        if is_block {
+            previous = None;
+            line_y = None;
+            continue;
+        }
 
-        if is_atomic_inline && let Some(model) = child.layout_box.iter().next() {
-            let rect = model.border_box;
-            let margin_left = fixed_nonnegative_px(&child.style().spacing.margin_left);
-            let margin_right = fixed_nonnegative_px(&child.style().spacing.margin_right);
-            let margin_top = fixed_nonnegative_px(&child.style().spacing.margin_top);
-            let margin_bottom = fixed_nonnegative_px(&child.style().spacing.margin_bottom);
+        if !is_inline {
+            continue;
+        }
 
-            if line_y.is_none_or(|y| (y - rect.y).abs() >= 0.5) {
-                previous = None;
-                line_y = Some(rect.y);
-                line_bottom = rect.bottom();
-                line_margin_bottom = margin_bottom;
-            }
+        if line_y.is_none_or(|y| (y - rect.y).abs() >= 0.5) {
+            previous = None;
+            line_y = Some(rect.y);
+            line_bottom = rect.bottom();
+            line_margin_bottom = margin_bottom;
+        }
 
-            // Horizontal position of a box that starts a line: the line origin
-            // plus its own margin, aligned inside the containing block by
-            // `text-align` (CSS 2.1 §16.2). Child coordinates are relative to
-            // this content origin.
+        // Only atomic inlines are shifted; track every inline for spacing.
+        if is_atomic_inline {
             let line_origin_x = || {
                 let margin_width = margin_left + rect.width + margin_right;
                 let aligned_x = containing_rect.map_or(rect.x, |containing| {
@@ -381,40 +418,53 @@ fn correct_atomic_inline_spacing_impl(node: &mut LayoutNode, info: Option<&InfoN
                 Some((right, previous_margin_right)) => right + previous_margin_right + margin_left,
                 None => line_origin_x(),
             };
-            // Vertical placement is left to ui_layout: it starts the line below
-            // the preceding block's bottom margin and applies an atomic
-            // inline's own `margin-top`.
             let mut desired_y = rect.y;
             let exceeds_line = previous.is_some()
                 && wraps_inline_content
                 && containing_width
                     .is_some_and(|width| desired_x + rect.width + margin_right > width + 0.5);
             if exceeds_line {
-                // An atomic inline that does not fit moves to the next line and
-                // starts at the line origin (CSS 2.1 §9.4.5), not after the
-                // previous box. It stays on the same ui_layout line for the
-                // grouping above, so following siblings keep following it.
                 desired_x = line_origin_x();
                 desired_y = line_bottom + line_margin_bottom + margin_top;
                 line_bottom = desired_y + rect.height;
                 line_margin_bottom = margin_bottom;
             }
 
-            let shift_x = desired_x - rect.x;
-            if shift_x.abs() >= 0.01 {
-                shift_box(&mut child.layout_box, shift_x, 0.0);
-            }
-            let shift_y = desired_y - rect.y;
-            if shift_y.abs() >= 0.01 {
-                shift_box(&mut child.layout_box, 0.0, shift_y);
+            // Apply shift to the node/custom layout box.
+            match child {
+                ui_layout::LayoutChild::Node(node_child) => {
+                    let shift_x = desired_x - rect.x;
+                    if shift_x.abs() >= 0.01 {
+                        shift_box(&mut node_child.layout_box, shift_x, 0.0);
+                    }
+                    let shift_y = desired_y - rect.y;
+                    if shift_y.abs() >= 0.01 {
+                        shift_box(&mut node_child.layout_box, 0.0, shift_y);
+                    }
+                }
+                ui_layout::LayoutChild::Custom(custom) => {
+                    if let Some(result) = custom.result_mut() {
+                        let shift_x = desired_x - result.box_model.border_box.x;
+                        let shift_y = desired_y - result.box_model.border_box.y;
+                        result.box_model.border_box.x += shift_x;
+                        result.box_model.border_box.y += shift_y;
+                        result.box_model.padding_box.x += shift_x;
+                        result.box_model.padding_box.y += shift_y;
+                        result.box_model.content_box.x += shift_x;
+                        result.box_model.content_box.y += shift_y;
+                    }
+                }
+                _ => {}
             }
 
             line_bottom = line_bottom.max(desired_y + rect.height);
             line_margin_bottom = line_margin_bottom.max(margin_bottom);
             previous = Some((desired_x + rect.width, margin_right));
-        } else if matches!(child.layout_box, ui_layout::LayoutBox::BlockBox(_)) {
-            previous = None;
-            line_y = None;
+        } else {
+            // Non-atomic inline: do not shift, but advance the cursor.
+            previous = Some((rect.x + rect.width, margin_right));
+            line_bottom = line_bottom.max(rect.bottom());
+            line_margin_bottom = line_margin_bottom.max(margin_bottom);
         }
     }
 
@@ -582,6 +632,13 @@ fn correct_single_row_grid_inline_alignment(node: &mut LayoutNode) {
     }
 
     if item_indices.len() > node.style().grid_template_columns.len() {
+        return;
+    }
+    // Only correct auto-margin alignment when every declared column has an
+    // item. Otherwise trailing empty tracks would be folded into the free
+    // space and shift an item out of its own track (e.g. a centered `main`
+    // drifting right on pages without a third column's content).
+    if item_indices.len() != node.style().grid_template_columns.len() {
         return;
     }
 

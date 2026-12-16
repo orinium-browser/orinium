@@ -23,6 +23,7 @@ pub fn align_table_columns(layout: &mut LayoutNode, info: &InfoNode) {
 }
 
 fn align_one_table(layout: &mut LayoutNode, info: &InfoNode) {
+    let original_table_width = layout.layout_box.width_box();
     let mut widths: Vec<f32> = Vec::new();
     let mut spanning = Vec::new();
     visit_rows(layout, info, &mut |row, row_info| {
@@ -59,6 +60,22 @@ fn align_one_table(layout: &mut LayoutNode, info: &InfoNode) {
             / span as f64;
         for cell in cells {
             *cell += extra as f32;
+        }
+    }
+    let sum: f32 = widths.iter().sum();
+    let target = original_table_width.max(sum);
+    if target - sum > 0.5 && !widths.is_empty() {
+        let extra = target - sum;
+        let total: f32 = widths.iter().sum();
+        if total > 0.0 {
+            for w in &mut widths {
+                *w += extra * (*w / total);
+            }
+        } else {
+            let per = extra / widths.len() as f32;
+            for w in &mut widths {
+                *w += per;
+            }
         }
     }
     let mut table_width = 0.0f64;
