@@ -3,9 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::engine::css::values::{CssValue, SeparatedCssValue, Unit, ValueSeparator};
+use crate::engine::layouter::builder::css_resolve::resolve_length_from_unit;
 use crate::engine::layouter::shift::shift_box;
 use crate::engine::layouter::types::{
-    AnchorSide, AnchorSpec, ContainerStyle, Direction, InfoNode, NodeKind, WritingMode,
+    AnchorSide, AnchorSpec, ContainerStyle, Direction, InfoNode, NodeKind, TextFlowStyle,
+    WritingMode,
 };
 use ui_layout::{LayoutBox, LayoutChild, LayoutNode, LengthOrAuto, Rect};
 
@@ -60,7 +62,9 @@ pub fn parse_anchor_spec(value: &CssValue) -> Option<AnchorSpec> {
             CssValue::Length(val, unit) => {
                 if *unit == Unit::Percent {
                     side = Some(AnchorSide::Percent(*val));
-                } else if let Some(len) = length_from_css_unit(*val, *unit) {
+                } else if let Some(len) =
+                    resolve_length_from_unit("anchor", *val, unit, &TextFlowStyle::default())
+                {
                     inline_fallback = Some(LengthOrAuto::Length(len));
                 }
             }
@@ -118,21 +122,13 @@ struct AnchorEntry {
     node_id: usize,
 }
 
-fn length_from_css_unit(val: f32, unit: Unit) -> Option<ui_layout::Length> {
-    match unit {
-        Unit::Px => Some(ui_layout::Length::Px(val)),
-        Unit::Percent => Some(ui_layout::Length::Percent(val)),
-        Unit::Vw => Some(ui_layout::Length::Vw(val)),
-        Unit::Vh => Some(ui_layout::Length::Vh(val)),
-        _ => None,
-    }
-}
-
 fn parse_len_percentage(group: &[SeparatedCssValue]) -> Option<LengthOrAuto> {
     for item in group {
         match &item.value {
             CssValue::Length(val, unit) => {
-                if let Some(len) = length_from_css_unit(*val, *unit) {
+                if let Some(len) =
+                    resolve_length_from_unit("anchor", *val, unit, &TextFlowStyle::default())
+                {
                     return Some(LengthOrAuto::Length(len));
                 }
             }
