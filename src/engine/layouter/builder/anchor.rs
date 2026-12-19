@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::engine::css::values::{CssValue, Unit};
+use crate::engine::css::values::{CssValue, SeparatedCssValue, Unit, ValueSeparator};
 use crate::engine::layouter::shift::shift_box;
 use crate::engine::layouter::types::{
     AnchorSide, AnchorSpec, ContainerStyle, Direction, InfoNode, NodeKind, WritingMode,
@@ -18,19 +18,24 @@ pub fn parse_anchor_spec(value: &CssValue) -> Option<AnchorSpec> {
         return None;
     }
 
-    let mut groups: Vec<Vec<CssValue>> = args_groups.clone();
-    if groups.is_empty() {
+    let items = args_groups.as_separated_slice();
+    if items.is_empty() {
         return None;
     }
-    let first_group = groups.remove(0);
-    let second_group = groups.first().cloned();
+    let comma = items
+        .iter()
+        .position(|item| item.separator == ValueSeparator::Comma);
+    let (first_group, second_group): (&[SeparatedCssValue], &[SeparatedCssValue]) = match comma {
+        Some(comma) => (&items[..=comma], &items[comma + 1..]),
+        None => (items, &[]),
+    };
 
     let mut element: Option<String> = None;
     let mut side: Option<AnchorSide> = None;
     let mut inline_fallback: Option<LengthOrAuto> = None;
 
-    for v in &first_group {
-        match v {
+    for item in first_group {
+        match &item.value {
             CssValue::Keyword(k) => {
                 let lower = k.to_ascii_lowercase();
                 match lower.as_str() {
@@ -66,10 +71,7 @@ pub fn parse_anchor_spec(value: &CssValue) -> Option<AnchorSpec> {
         }
     }
 
-    let fallback = second_group
-        .as_ref()
-        .and_then(|g| parse_len_percentage(g))
-        .or(inline_fallback);
+    let fallback = parse_len_percentage(second_group).or(inline_fallback);
 
     Some(AnchorSpec {
         element,
@@ -126,9 +128,9 @@ fn length_from_css_unit(val: f32, unit: Unit) -> Option<ui_layout::Length> {
     }
 }
 
-fn parse_len_percentage(group: &[CssValue]) -> Option<LengthOrAuto> {
-    for v in group {
-        match v {
+fn parse_len_percentage(group: &[SeparatedCssValue]) -> Option<LengthOrAuto> {
+    for item in group {
+        match &item.value {
             CssValue::Length(val, unit) => {
                 if let Some(len) = length_from_css_unit(*val, *unit) {
                     return Some(LengthOrAuto::Length(len));

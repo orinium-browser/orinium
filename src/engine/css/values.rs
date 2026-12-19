@@ -683,14 +683,11 @@ mod tests {
 
     #[test]
     fn prefix_clears_trailing_separator() {
-        let values = SeparatedCssValues::new_with_separator(
-            vec![
-                CssValue::Length(4.0, Unit::Px),
-                CssValue::Length(8.0, Unit::Px),
-                CssValue::Keyword("important".into()),
-            ],
-            ValueSeparator::Space,
-        );
+        let values = SeparatedCssValues::space(vec![
+            CssValue::Length(4.0, Unit::Px),
+            CssValue::Length(8.0, Unit::Px),
+            CssValue::Keyword("important".into()),
+        ]);
         let prefix = values.prefix(2);
         assert_eq!(prefix.as_separated_slice().len(), 2);
         assert_eq!(
@@ -715,26 +712,20 @@ mod tests {
         assert_eq!(
             CssValue::Function(
                 "rgb".into(),
-                SeparatedCssValues::new_with_separator(
-                    vec![
-                        CssValue::Number(255.0),
-                        CssValue::Number(0.0),
-                        CssValue::Number(0.0),
-                    ],
-                    crate::engine::css::values::ValueSeparator::Comma,
-                )
+                SeparatedCssValues::comma(vec![
+                    CssValue::Number(255.0),
+                    CssValue::Number(0.0),
+                    CssValue::Number(0.0),
+                ])
             )
             .to_string(),
             "rgb(255, 0, 0)"
         );
         assert_eq!(
-            CssValue::List(SeparatedCssValues::new_with_separator(
-                vec![
-                    CssValue::Length(100.0, Unit::Px),
-                    CssValue::Keyword("auto".into())
-                ],
-                crate::engine::css::values::ValueSeparator::Space,
-            ))
+            CssValue::List(SeparatedCssValues::space(vec![
+                CssValue::Length(100.0, Unit::Px),
+                CssValue::Keyword("auto".into()),
+            ]))
             .to_string(),
             "100px auto"
         );

@@ -1,7 +1,8 @@
 //! Layout builder, which transforms a DOM tree into a UI layout.
 
 use crate::engine::animation::{AnimationInputs, ElementAnimationState, parse as anim_parse};
-use crate::engine::css::values::CssValue;
+use crate::engine::css::values::{CssValue, SeparatedCssValues};
+use crate::separated_css_values_pat;
 
 mod args;
 #[macro_use]
@@ -30,14 +31,14 @@ pub use layout_fix::{
 
 #[allow(unused_imports)]
 pub use background::{
-    apply_background_shorthand_geometry, parse_background_position, parse_background_repeat,
+    parse_background_image, parse_background_position, parse_background_repeat,
     parse_background_shorthand, parse_background_size, parse_gradient,
 };
 pub use color::resolve_css_color;
 pub use css_resolve::{
     CalcValue, extract_font_families, one_or_two_values, parse_grid_line, parse_grid_line_end,
-    parse_grid_placement, parse_grid_template_areas, parse_grid_tracks, resolve_calc_value,
-    resolve_css_len, resolve_css_len_auto, resolve_font_size_px,
+    parse_grid_placement, parse_grid_template_areas, parse_grid_tracks, resolve_css_calc_value,
+    resolve_css_len, resolve_css_len_auto, resolve_css_len_auto_value, resolve_font_size_px,
 };
 
 use crate::{perf_scope, profile_log};
@@ -446,7 +447,7 @@ pub fn build_layout_and_info_from_snapshot(
     mut match_cache: Option<&mut SelectorMatchCache>,
     interaction: &InteractionState,
     existing_custom_nodes: &HashMap<u32, Arc<dyn CustomNode>>,
-    animated_overrides: &HashMap<NodeId, HashMap<String, CssValue>>,
+    animated_overrides: &HashMap<NodeId, HashMap<String, SeparatedCssValues>>,
 ) -> (
     LayoutNode,
     InfoNode,
@@ -670,8 +671,8 @@ pub fn build_layout_and_info_from_snapshot(
                 if let Some(value) = html_node.get_attr(attr)
                     && let Some(mut value) = resolve_inline_value(value)
                 {
-                    if let CssValue::Number(v) = value {
-                        value = CssValue::Length(v, Unit::Px);
+                    if let Some(CssValue::Number(v)) = value.try_as_single() {
+                        value = SeparatedCssValues::single(CssValue::Length(*v, Unit::Px));
                     }
                     apply_declaration(
                         attr,
@@ -692,7 +693,7 @@ pub fn build_layout_and_info_from_snapshot(
 
             // Apply CSS declarations.
             perf_scope!(apply_decl);
-            let mut anim_effective: std::collections::HashMap<String, CssValue> =
+            let mut anim_effective: std::collections::HashMap<String, SeparatedCssValues> =
                 std::collections::HashMap::new();
             let mut anim_transition = anim_parse::TransitionInputs::default();
             let mut anim_animation = anim_parse::AnimationInputs::default();
@@ -869,27 +870,29 @@ pub fn build_layout_and_info_from_snapshot(
                     // Fallback/computed base values to improve transition detection.
                     base_values
                         .entry("opacity".to_string())
-                        .or_insert(CssValue::Number(container_style.opacity));
+                        .or_insert(SeparatedCssValues::single(CssValue::Number(
+                            container_style.opacity,
+                        )));
                     base_values.entry("color".to_string()).or_insert_with(|| {
-                        CssValue::Color(format!(
+                        SeparatedCssValues::single(CssValue::Color(format!(
                             "{:02x}{:02x}{:02x}{:02x}",
                             text_style.color.0,
                             text_style.color.1,
                             text_style.color.2,
                             text_style.color.3
-                        ))
+                        )))
                     });
                     base_values
                         .entry("transform".to_string())
-                        .or_insert(CssValue::Keyword("none".into()));
+                        .or_insert(SeparatedCssValues::single(CssValue::Keyword("none".into())));
                     if let Some(color) = container_style.background.color {
                         base_values
                             .entry("background-color".to_string())
                             .or_insert_with(|| {
-                                CssValue::Color(format!(
+                                SeparatedCssValues::single(CssValue::Color(format!(
                                     "{:02x}{:02x}{:02x}{:02x}",
                                     color.0, color.1, color.2, color.3
-                                ))
+                                )))
                             });
                     }
 
@@ -1274,21 +1277,21 @@ pub fn build_layout_and_info_from_snapshot(
                                 base_values.insert(key.to_string(), v.clone());
                             }
                         }
-                        base_values
-                            .entry("opacity".to_string())
-                            .or_insert(CssValue::Number(container_opacity));
+                        base_values.entry("opacity".to_string()).or_insert(
+                            SeparatedCssValues::single(CssValue::Number(container_opacity)),
+                        );
                         base_values.entry("color".to_string()).or_insert_with(|| {
-                            CssValue::Color(format!(
+                            SeparatedCssValues::single(CssValue::Color(format!(
                                 "{:02x}{:02x}{:02x}{:02x}",
                                 text_style.color.0,
                                 text_style.color.1,
                                 text_style.color.2,
                                 text_style.color.3
-                            ))
+                            )))
                         });
-                        base_values
-                            .entry("transform".to_string())
-                            .or_insert(CssValue::Keyword("none".into()));
+                        base_values.entry("transform".to_string()).or_insert(
+                            SeparatedCssValues::single(CssValue::Keyword("none".into())),
+                        );
                         e.insert(ElementAnimationState {
                             transitions,
                             animations,
@@ -2061,8 +2064,8 @@ fn flatten_display_contents(layout: &mut LayoutNode, info: &mut InfoNode) {
 
 fn collect_animation_decl(
     name: &str,
-    value: &CssValue,
-    effective: &mut std::collections::HashMap<String, CssValue>,
+    value: &SeparatedCssValues,
+    effective: &mut std::collections::HashMap<String, SeparatedCssValues>,
     transition: &mut anim_parse::TransitionInputs,
     animation: &mut anim_parse::AnimationInputs,
 ) {
@@ -2074,7 +2077,7 @@ fn collect_animation_decl(
         "transition-timing-function" => transition.timing_function = Some(value.clone()),
         "transition" => {
             // MVP shorthand: per-comma group parse property, times, easing.
-            let groups = split_css_comma_groups(value);
+            let groups = value.comma_groups();
             let mut props: Vec<CssValue> = Vec::new();
             let mut durs: Vec<CssValue> = Vec::new();
             let mut delays: Vec<CssValue> = Vec::new();
@@ -2083,21 +2086,20 @@ fn collect_animation_decl(
                 let mut prop: Option<CssValue> = None;
                 let mut times: Vec<CssValue> = Vec::new();
                 let mut easing: Option<CssValue> = None;
-                for item in flatten_css_value_items(&group) {
-                    if anim_parse::parse_time_ms(&item).is_some() {
+                for item in group.iter().map(|item| &item.value) {
+                    if anim_parse::parse_time_ms(item).is_some() {
                         if times.len() < 2 {
-                            times.push(item);
+                            times.push(item.clone());
                         }
                         continue;
                     }
-                    if easing.is_none() && anim_parse::parse_easing(&item).is_some() {
-                        easing = Some(item);
+                    if easing.is_none() && anim_parse::parse_easing(item).is_some() {
+                        easing = Some(item.clone());
                         continue;
                     }
-                    if prop.is_none()
-                        && let CssValue::Keyword(_) | CssValue::String(_) = item
+                    if prop.is_none() && matches!(item, CssValue::Keyword(_) | CssValue::String(_))
                     {
-                        prop = Some(item);
+                        prop = Some(item.clone());
                     }
                 }
                 props.push(prop.unwrap_or_else(|| CssValue::Keyword("all".into())));
@@ -2116,10 +2118,10 @@ fn collect_animation_decl(
                 easings.push(easing.unwrap_or_else(|| CssValue::Keyword("ease".into())));
             }
             if !props.is_empty() {
-                transition.property = Some(join_css_comma_groups(props));
-                transition.duration = Some(join_css_comma_groups(durs));
-                transition.delay = Some(join_css_comma_groups(delays));
-                transition.timing_function = Some(join_css_comma_groups(easings));
+                transition.property = Some(SeparatedCssValues::comma(props));
+                transition.duration = Some(SeparatedCssValues::comma(durs));
+                transition.delay = Some(SeparatedCssValues::comma(delays));
+                transition.timing_function = Some(SeparatedCssValues::comma(easings));
             }
         }
         "animation-name" => animation.name = Some(value.clone()),
@@ -2132,7 +2134,7 @@ fn collect_animation_decl(
         "animation-play-state" => animation.play_state = Some(value.clone()),
         "animation" => {
             // MVP shorthand: parse common tokens per comma group.
-            let groups = split_css_comma_groups(value);
+            let groups = value.comma_groups();
             let mut names: Vec<CssValue> = Vec::new();
             let mut durs: Vec<CssValue> = Vec::new();
             let mut delays: Vec<CssValue> = Vec::new();
@@ -2149,35 +2151,34 @@ fn collect_animation_decl(
                 let mut dir: Option<CssValue> = None;
                 let mut fill: Option<CssValue> = None;
                 let mut state: Option<CssValue> = None;
-                for item in flatten_css_value_items(&group) {
-                    if anim_parse::parse_time_ms(&item).is_some() && times.len() < 2 {
-                        times.push(item);
+                for item in group.iter().map(|item| &item.value) {
+                    if anim_parse::parse_time_ms(item).is_some() && times.len() < 2 {
+                        times.push(item.clone());
                         continue;
                     }
-                    if easing.is_none() && anim_parse::parse_easing(&item).is_some() {
-                        easing = Some(item);
+                    if easing.is_none() && anim_parse::parse_easing(item).is_some() {
+                        easing = Some(item.clone());
                         continue;
                     }
-                    if iter.is_none() && anim_parse::parse_iteration_count(&item).is_some() {
-                        iter = Some(item);
+                    if iter.is_none() && anim_parse::parse_iteration_count(item).is_some() {
+                        iter = Some(item.clone());
                         continue;
                     }
-                    if dir.is_none() && anim_parse::parse_direction(&item).is_some() {
-                        dir = Some(item);
+                    if dir.is_none() && anim_parse::parse_direction(item).is_some() {
+                        dir = Some(item.clone());
                         continue;
                     }
-                    if fill.is_none() && anim_parse::parse_fill_mode(&item).is_some() {
-                        fill = Some(item);
+                    if fill.is_none() && anim_parse::parse_fill_mode(item).is_some() {
+                        fill = Some(item.clone());
                         continue;
                     }
-                    if state.is_none() && anim_parse::parse_play_state(&item).is_some() {
-                        state = Some(item);
+                    if state.is_none() && anim_parse::parse_play_state(item).is_some() {
+                        state = Some(item.clone());
                         continue;
                     }
-                    if name.is_none()
-                        && let CssValue::Keyword(_) | CssValue::String(_) = item
+                    if name.is_none() && matches!(item, CssValue::Keyword(_) | CssValue::String(_))
                     {
-                        name = Some(item);
+                        name = Some(item.clone());
                     }
                 }
                 names.push(name.unwrap_or_else(|| CssValue::Keyword("none".into())));
@@ -2200,14 +2201,14 @@ fn collect_animation_decl(
                 states.push(state.unwrap_or_else(|| CssValue::Keyword("running".into())));
             }
             if !names.is_empty() {
-                animation.name = Some(join_css_comma_groups(names));
-                animation.duration = Some(join_css_comma_groups(durs));
-                animation.delay = Some(join_css_comma_groups(delays));
-                animation.timing_function = Some(join_css_comma_groups(easings));
-                animation.iteration_count = Some(join_css_comma_groups(iters));
-                animation.direction = Some(join_css_comma_groups(dirs));
-                animation.fill_mode = Some(join_css_comma_groups(fills));
-                animation.play_state = Some(join_css_comma_groups(states));
+                animation.name = Some(SeparatedCssValues::comma(names));
+                animation.duration = Some(SeparatedCssValues::comma(durs));
+                animation.delay = Some(SeparatedCssValues::comma(delays));
+                animation.timing_function = Some(SeparatedCssValues::comma(easings));
+                animation.iteration_count = Some(SeparatedCssValues::comma(iters));
+                animation.direction = Some(SeparatedCssValues::comma(dirs));
+                animation.fill_mode = Some(SeparatedCssValues::comma(fills));
+                animation.play_state = Some(SeparatedCssValues::comma(states));
             }
         }
         _ => {}
@@ -2242,55 +2243,6 @@ fn collect_animation_decl(
     ) {
         effective.insert(lname, value.clone());
     }
-}
-
-fn split_css_comma_groups(value: &CssValue) -> Vec<Vec<CssValue>> {
-    match value {
-        CssValue::List(items) => {
-            let mut groups: Vec<Vec<CssValue>> = vec![Vec::new()];
-            for item in items {
-                if matches!(item, CssValue::Keyword(k) if k == ",") {
-                    groups.push(Vec::new());
-                } else {
-                    groups.last_mut().unwrap().push(item.clone());
-                }
-            }
-            if groups.is_empty() {
-                vec![vec![]]
-            } else {
-                groups
-            }
-        }
-        other => vec![vec![other.clone()]],
-    }
-}
-
-fn flatten_css_value_items(items: &[CssValue]) -> Vec<CssValue> {
-    let mut out = Vec::new();
-    for item in items {
-        match item {
-            CssValue::List(inner) => out.extend(inner.clone()),
-            _ => out.push(item.clone()),
-        }
-    }
-    out
-}
-
-fn join_css_comma_groups(groups: Vec<CssValue>) -> CssValue {
-    if groups.len() <= 1 {
-        return groups
-            .into_iter()
-            .next()
-            .unwrap_or(CssValue::Keyword("none".into()));
-    }
-    let mut out: Vec<CssValue> = Vec::new();
-    for (i, g) in groups.into_iter().enumerate() {
-        if i > 0 {
-            out.push(CssValue::Keyword(",".into()));
-        }
-        out.push(g);
-    }
-    CssValue::List(out)
 }
 
 // ── Whitespace helpers ──────────────────────────────────────────────────────
@@ -2827,7 +2779,7 @@ fn build_pseudo_slot(
         declaration_apply_key(&declaration.name, declaration.order, hoisted.as_deref())
     });
 
-    let mut content: Option<CssValue> = None;
+    let mut content: Option<SeparatedCssValues> = None;
     for declaration in cascade {
         if declaration.name.starts_with("--") {
             continue;
@@ -2860,29 +2812,29 @@ fn build_pseudo_slot(
     }
 
     // Generated content: resolve `content` value to text, or `none`/`normal`/omitted.
-    let content_text = match &content {
+    let content_text = match content.as_ref().map(SeparatedCssValues::as_separated_slice) {
         None => String::new(),
-        Some(CssValue::Keyword(k))
+        Some(separated_css_values_pat![Keyword(k)])
             if k.eq_ignore_ascii_case("none") || k.eq_ignore_ascii_case("normal") =>
         {
             String::new()
         }
-        Some(CssValue::Keyword(k)) => match k.to_ascii_lowercase().as_str() {
+        Some(separated_css_values_pat![Keyword(k)]) => match k.to_ascii_lowercase().as_str() {
             "open-quote" => "\"".to_string(),
             "close-quote" => "\"".to_string(),
             "no-open-quote" | "no-close-quote" => String::new(),
             _ => String::new(),
         },
-        Some(CssValue::String(s)) => s.clone(),
-        Some(CssValue::Function(fn_name, args)) => {
+        Some(separated_css_values_pat![String(s)]) => s.clone(),
+        Some(separated_css_values_pat![Function(fn_name, args)]) => {
             resolve_content_function(fn_name, args, get_attr, counter_state)
         }
-        Some(CssValue::List(items)) => {
+        Some(items) => {
             // `content: "a" attr(data-label) "b"` concatenates strings and
             // resolved function values.
             let mut joined = String::new();
             for item in items {
-                match item {
+                match &item.value {
                     CssValue::String(s) => joined.push_str(s.as_str()),
                     CssValue::Keyword(k) => match k.to_ascii_lowercase().as_str() {
                         "open-quote" => joined.push('"'),
@@ -2902,16 +2854,16 @@ fn build_pseudo_slot(
             }
             joined
         }
-        Some(_) => String::new(),
     };
 
     // `content: url(...)` renders the image as a background layer on the
     // pseudo-element, so it paints even when there is no text content.
-    if let Some(CssValue::Function(fn_name, args)) = &content
+    if let Some(content) = content.as_ref()
+        && let separated_css_values_pat![Function(fn_name, args)] = content.as_separated_slice()
         && fn_name.eq_ignore_ascii_case("url")
     {
-        for arg_group in args.iter().flatten() {
-            if let CssValue::String(source) = arg_group {
+        for arg in args.as_separated_slice() {
+            if let CssValue::String(source) = &arg.value {
                 container_style.background.layers.push(
                     crate::engine::layouter::types::BackgroundLayer {
                         image: Some(crate::engine::layouter::types::BackgroundImage::Image {
@@ -3029,42 +2981,23 @@ fn build_pseudo_slot(
 /// - `url(...)` — image source; handled separately as a replaced element.
 fn resolve_content_function(
     fn_name: &str,
-    args: &[Vec<CssValue>],
+    args: &SeparatedCssValues,
     get_attr: &dyn Fn(&str) -> Option<String>,
     counter_state: &HashMap<String, i32>,
 ) -> String {
-    let flat: Vec<&CssValue> = args.iter().flatten().collect();
-
     match fn_name {
-        "attr" => {
-            if let Some(CssValue::String(attr_name)) = flat.first() {
-                get_attr(attr_name).unwrap_or_default()
-            } else if let Some(CssValue::Keyword(attr_name)) = flat.first() {
-                get_attr(attr_name).unwrap_or_default()
-            } else {
-                String::new()
-            }
-        }
-        "counter" => {
-            if let Some(CssValue::Keyword(name)) = flat.first() {
-                counter_state
-                    .get(name.as_str())
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "0".to_string())
-            } else {
-                "0".to_string()
-            }
-        }
-        "counters" => {
-            if let Some(CssValue::Keyword(name)) = flat.first() {
-                counter_state
-                    .get(name.as_str())
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "0".to_string())
-            } else {
-                "0".to_string()
-            }
-        }
+        "attr" => match args.first() {
+            Some(CssValue::String(attr_name)) => get_attr(attr_name).unwrap_or_default(),
+            Some(CssValue::Keyword(attr_name)) => get_attr(attr_name).unwrap_or_default(),
+            _ => String::new(),
+        },
+        "counter" | "counters" => match args.first() {
+            Some(CssValue::Keyword(name)) => counter_state
+                .get(name.as_str())
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "0".to_string()),
+            _ => "0".to_string(),
+        },
         "url" => String::new(),
         _ => String::new(),
     }
@@ -3077,34 +3010,25 @@ fn resolve_content_function(
 /// - `counter-reset: section 5` → [("section", 5)]
 /// - `counter-reset: section 5 subsection 0` → [("section", 5), ("subsection", 0)]
 /// - `counter-reset: none` → []
-fn parse_counter_reset(value: &CssValue) -> Vec<(String, i32)> {
-    match value {
-        CssValue::Keyword(k) if k.eq_ignore_ascii_case("none") => Vec::new(),
-        CssValue::List(items) => {
-            let mut result = Vec::new();
-            let mut iter = items.iter();
-            while let Some(name_val) = iter.next() {
-                let name = match name_val {
-                    CssValue::Keyword(k) => k.to_string(),
-                    _ => continue,
-                };
-                let val = match iter.next() {
-                    Some(CssValue::Number(n)) => *n as i32,
-                    _ => 0,
-                };
-                result.push((name, val));
-            }
-            result
-        }
-        CssValue::Keyword(k) => {
-            if k.eq_ignore_ascii_case("none") {
-                Vec::new()
-            } else {
-                vec![(k.to_string(), 0)]
-            }
-        }
-        _ => Vec::new(),
+fn parse_counter_reset(value: &SeparatedCssValues) -> Vec<(String, i32)> {
+    if value.len() == 1
+        && matches!(value.first(), Some(CssValue::Keyword(k)) if k.eq_ignore_ascii_case("none"))
+    {
+        return Vec::new();
     }
+    let mut result = Vec::new();
+    let mut iter = value.as_separated_slice().iter();
+    while let Some(name_val) = iter.next() {
+        let CssValue::Keyword(k) = &name_val.value else {
+            continue;
+        };
+        let val = match iter.next().map(|item| &item.value) {
+            Some(CssValue::Number(n)) => *n as i32,
+            _ => 0,
+        };
+        result.push((k.to_string(), val));
+    }
+    result
 }
 
 /// Parse `counter-increment` value into a list of (name, amount) pairs.
@@ -3113,34 +3037,25 @@ fn parse_counter_reset(value: &CssValue) -> Vec<(String, i32)> {
 /// - `counter-increment: section` → [("section", 1)]
 /// - `counter-increment: section 2` → [("section", 2)]
 /// - `counter-increment: section 2 subsection -1` → [("section", 2), ("subsection", -1)]
-fn parse_counter_increment(value: &CssValue) -> Vec<(String, i32)> {
-    match value {
-        CssValue::Keyword(k) if k.eq_ignore_ascii_case("none") => Vec::new(),
-        CssValue::List(items) => {
-            let mut result = Vec::new();
-            let mut iter = items.iter();
-            while let Some(name_val) = iter.next() {
-                let name = match name_val {
-                    CssValue::Keyword(k) => k.to_string(),
-                    _ => continue,
-                };
-                let val = match iter.next() {
-                    Some(CssValue::Number(n)) => *n as i32,
-                    _ => 1,
-                };
-                result.push((name, val));
-            }
-            result
-        }
-        CssValue::Keyword(k) => {
-            if k.eq_ignore_ascii_case("none") {
-                Vec::new()
-            } else {
-                vec![(k.to_string(), 1)]
-            }
-        }
-        _ => Vec::new(),
+fn parse_counter_increment(value: &SeparatedCssValues) -> Vec<(String, i32)> {
+    if value.len() == 1
+        && matches!(value.first(), Some(CssValue::Keyword(k)) if k.eq_ignore_ascii_case("none"))
+    {
+        return Vec::new();
     }
+    let mut result = Vec::new();
+    let mut iter = value.as_separated_slice().iter();
+    while let Some(name_val) = iter.next() {
+        let CssValue::Keyword(k) = &name_val.value else {
+            continue;
+        };
+        let val = match iter.next().map(|item| &item.value) {
+            Some(CssValue::Number(n)) => *n as i32,
+            _ => 1,
+        };
+        result.push((k.to_string(), val));
+    }
+    result
 }
 
 // ── Color scheme resolution ─────────────────────────────────────────────────
@@ -3156,7 +3071,7 @@ enum ColorSchemePref {
 }
 
 /// Parses the winning `color-scheme` declaration into a preference.
-fn color_scheme_pref(value: Option<&CssValue>) -> ColorSchemePref {
+fn color_scheme_pref(value: Option<&SeparatedCssValues>) -> ColorSchemePref {
     let Some(value) = value else {
         return ColorSchemePref::Normal;
     };
@@ -3172,16 +3087,10 @@ fn color_scheme_pref(value: Option<&CssValue>) -> ColorSchemePref {
             _ => {}
         }
     };
-    match value {
-        CssValue::Keyword(k) => push(k),
-        CssValue::List(items) => {
-            for item in items {
-                if let CssValue::Keyword(k) = item {
-                    push(k);
-                }
-            }
+    for item in value.iter() {
+        if let CssValue::Keyword(k) = item {
+            push(k);
         }
-        _ => {}
     }
     if !has {
         ColorSchemePref::Normal
@@ -3199,7 +3108,7 @@ fn color_scheme_pref(value: Option<&CssValue>) -> ColorSchemePref {
 /// Computes the used color scheme of an element from its `color-scheme`
 /// declaration, the inherited scheme, and the system preference.
 fn resolve_used_color_scheme(
-    declaration: Option<&CssValue>,
+    declaration: Option<&SeparatedCssValues>,
     inherited: ColorScheme,
     system: ColorScheme,
 ) -> ColorScheme {

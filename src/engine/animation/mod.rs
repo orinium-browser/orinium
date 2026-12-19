@@ -13,11 +13,11 @@ pub use runtime::{AnimationInputs, AnimationRuntime, ElementAnimationState, Samp
 
 use std::collections::HashMap;
 
-use crate::engine::css::values::CssValue;
+use crate::engine::css::values::SeparatedCssValues;
 use crate::engine::layouter::dom_snapshot::NodeId;
 
 /// Animated property values to overlay on an element's effective style.
-pub type AnimatedOverrides = HashMap<NodeId, HashMap<String, CssValue>>;
+pub type AnimatedOverrides = HashMap<NodeId, HashMap<String, SeparatedCssValues>>;
 
 #[cfg(test)]
 mod tests {

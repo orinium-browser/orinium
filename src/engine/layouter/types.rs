@@ -338,7 +338,7 @@ pub struct Background {
     /// Bottom-most background color, painted beneath all image/gradient layers.
     /// `None` means transparent (no color layer).
     pub color: Option<Color>,
-    /// Image/gradient layers, stored bottom-to-top in CSS order.
+    /// Image/gradient layers, stored from bottom to top.
     pub layers: Vec<BackgroundLayer>,
 }
 
@@ -438,17 +438,25 @@ pub enum BackgroundOffset {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BackgroundPositionAxis {
     Start(BackgroundOffset),
-    Center(BackgroundOffset),
+    /// An offset measured from the start edge, as produced by `left`/`top`
+    /// keywords with an explicit offset (e.g. `left 10%`). Percentages and
+    /// calc expressions resolve against the positioning area (`offset_basis`),
+    /// not against `available` (area minus image).
+    StartFromPositioningArea(BackgroundOffset),
+    Center,
     End(BackgroundOffset),
 }
 
 impl Default for BackgroundPositionAxis {
     fn default() -> Self {
-        Self::Start(BackgroundOffset::Zero)
+        Self::START
     }
 }
 
 impl BackgroundPositionAxis {
+    pub const START: Self = Self::Start(BackgroundOffset::Zero);
+    pub const END: Self = Self::End(BackgroundOffset::Zero);
+
     /// Resolve a position against the space left after sizing the image.
     /// A percentage edge offset can use a separate positioning area.
     pub(crate) fn resolve(self, available: f32, offset_basis: f32) -> f32 {
@@ -460,7 +468,8 @@ impl BackgroundPositionAxis {
         };
         match self {
             Self::Start(offset) => distance(offset, available),
-            Self::Center(offset) => available * 0.5 + distance(offset, offset_basis),
+            Self::StartFromPositioningArea(offset) => distance(offset, offset_basis),
+            Self::Center => available * 0.5,
             Self::End(offset) => available - distance(offset, offset_basis),
         }
     }
@@ -475,8 +484,8 @@ pub struct BackgroundPosition {
 impl BackgroundPosition {
     /// The initial value of `object-position` (50% 50%).
     pub const CENTER: Self = Self {
-        x: BackgroundPositionAxis::Center(BackgroundOffset::Zero),
-        y: BackgroundPositionAxis::Center(BackgroundOffset::Zero),
+        x: BackgroundPositionAxis::Center,
+        y: BackgroundPositionAxis::Center,
     };
 }
 

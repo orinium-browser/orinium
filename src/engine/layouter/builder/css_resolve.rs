@@ -1,6 +1,9 @@
 use super::args::{ArgResolver, CssGroupCursor, ParseError};
-use crate::engine::css::values::{CssValue, Unit};
+use crate::engine::css::values::{
+    CssValue, SeparatedCssValue, SeparatedCssValues, Unit, ValueSeparator,
+};
 use crate::engine::layouter::types::TextFlowStyle;
+use crate::separated_css_values_pat;
 use ui_layout::{
     GridPlacement, GridPlacementEnd, GridRepeat, GridTrack, Length, LengthOrAuto, RoundingStrategy,
 };
@@ -8,14 +11,9 @@ use ui_layout::{
 /// Extract font family names from a `font-family` CSS value.
 ///
 /// Accepts a single keyword/string or a comma-separated list.
-pub fn extract_font_families(value: &CssValue) -> Vec<String> {
-    let items: Vec<&CssValue> = match value {
-        CssValue::List(list) => list.iter().collect(),
-        other => vec![other],
-    };
-
+pub fn extract_font_families(value: &SeparatedCssValues) -> Vec<String> {
     let mut families = Vec::new();
-    for item in items {
+    for item in value.iter() {
         let name = match item {
             CssValue::Keyword(k) => k.to_string(),
             CssValue::String(s) => s.clone(),
@@ -28,26 +26,40 @@ pub fn extract_font_families(value: &CssValue) -> Vec<String> {
     families
 }
 
-/// Resolve CssValue to LengthOrAuto.
-pub fn resolve_css_len_auto(
+/// Resolve one component value to LengthOrAuto.
+pub fn resolve_css_len_auto_value(
     name: &str,
     css_len: &CssValue,
     text_flow_style: &TextFlowStyle,
 ) -> Option<LengthOrAuto> {
-    match &css_len {
+    match css_len {
         CssValue::Keyword(s) if s == "auto" => Some(LengthOrAuto::Auto),
-        _ => {
-            resolve_css_len(name, std::slice::from_ref(css_len), text_flow_style).map(|l| l.into())
-        }
+        _ => resolve_css_len(name, css_len, text_flow_style).map(|l| l.into()),
     }
 }
 
-pub fn one_or_two_values(value: &CssValue) -> Option<(&CssValue, &CssValue)> {
-    match value {
-        CssValue::List(values) if values.len() == 2 => Some((&values[0], &values[1])),
-        CssValue::List(values) if values.len() == 1 => Some((&values[0], &values[0])),
-        CssValue::List(_) => None,
-        value => Some((value, value)),
+/// Resolve a CSS value sequence to LengthOrAuto.
+pub fn resolve_css_len_auto(
+    name: &str,
+    css_len: &SeparatedCssValues,
+    text_flow_style: &TextFlowStyle,
+) -> Option<LengthOrAuto> {
+    match css_len.as_separated_slice() {
+        [] => None,
+        [item] => resolve_css_len_auto_value(name, &item.value, text_flow_style),
+        _ => calc_value_to_length(
+            name,
+            resolve_calc_values(name, css_len.as_separated_slice(), text_flow_style)?,
+        )
+        .map(LengthOrAuto::Length),
+    }
+}
+
+pub fn one_or_two_values(value: &SeparatedCssValues) -> Option<(&CssValue, &CssValue)> {
+    match value.as_separated_slice() {
+        [item] => Some((&item.value, &item.value)),
+        [first, second] => Some((&first.value, &second.value)),
+        _ => None,
     }
 }
 
@@ -298,22 +310,33 @@ fn calc_combine(name: &str, op: &CssValue, left: CalcValue, right: CalcValue) ->
 /// Resolve one comma-separated argument group as an arithmetic expression.
 fn resolve_arg_group(
     name: &str,
-    group: &[CssValue],
+    group: &[SeparatedCssValue],
     text_flow_style: &TextFlowStyle,
 ) -> Option<CalcValue> {
-    resolve_calc_value(name, &CssValue::List(group.to_vec()), text_flow_style)
+    match group {
+        [item] => resolve_css_calc_value(name, &item.value, text_flow_style),
+        _ => resolve_calc_values(name, group, text_flow_style),
+    }
 }
 
 impl ArgResolver for CalcValue {
-    fn resolve(name: &str, text_flow_style: &TextFlowStyle, group: &[CssValue]) -> Option<Self> {
+    fn resolve(
+        name: &str,
+        text_flow_style: &TextFlowStyle,
+        group: &[SeparatedCssValue],
+    ) -> Option<Self> {
         resolve_arg_group(name, group, text_flow_style)
     }
 }
 
 impl ArgResolver for RoundingStrategy {
-    fn resolve(_name: &str, _text_flow_style: &TextFlowStyle, group: &[CssValue]) -> Option<Self> {
+    fn resolve(
+        _name: &str,
+        _text_flow_style: &TextFlowStyle,
+        group: &[SeparatedCssValue],
+    ) -> Option<Self> {
         match group {
-            [CssValue::Keyword(keyword)] => parse_rounding_strategy(keyword),
+            separated_css_values_pat![Keyword(keyword)] => parse_rounding_strategy(keyword),
             _ => None,
         }
     }
@@ -397,19 +420,13 @@ fn report_parse_error(err: &ParseError, fn_name: &str, name: &str) {
 }
 
 /// CssValue を number / length の型情報付きで評価する。
-pub fn resolve_calc_value(
+pub fn resolve_css_calc_value(
     name: &str,
     value: &CssValue,
     text_flow_style: &TextFlowStyle,
 ) -> Option<CalcValue> {
     match value {
-        CssValue::List(v) => {
-            if v.len() == 1 {
-                resolve_calc_value(name, &v[0], text_flow_style)
-            } else {
-                resolve_calc_value_slice(name, v, text_flow_style)
-            }
-        }
+        CssValue::List(v) => resolve_arg_group(name, v.as_separated_slice(), text_flow_style),
         CssValue::Length(v, unit) => match unit {
             // Angle units carry their own dimension; normalise to degrees.
             Unit::Deg => Some(CalcValue::Angle(*v)),
@@ -939,54 +956,27 @@ fn const_length_px(length: &Length) -> Option<f32> {
     })
 }
 
-/// Resolve a slice of CSS component values to a Length.
+/// Resolve a CSS component value to a Length.
 ///
-/// Accepts a component list and supports several forms:
-/// - A single primitive (`&[10px]`)
-/// - A single length-valued function (`&[calc(...)]`, `&[min(...)]`, ...)
-/// - A flat arithmetic expression (`&[a, +, b]`)
+/// Supports:
+/// - A single primitive (`10px`)
+/// - A single length-valued function (`calc(...)`, `min(...)`, ...)
+/// - A flat arithmetic expression (`List(a, +, b)`)
 ///
-/// Arithmetic over multiple components is resolved using the same type-checked
-/// rules as `calc()`.
+/// Arithmetic expressions use the same type-checked rules as `calc()`.
 pub fn resolve_css_len(
     name: &str,
-    components: &[CssValue],
+    component: &CssValue,
     text_flow_style: &TextFlowStyle,
 ) -> Option<Length> {
-    if components.len() > 1 {
-        return calc_value_to_length(
+    match component {
+        CssValue::Length(v, unit) => resolve_length(name, *v, unit, text_flow_style),
+        CssValue::Number(0.0) => Some(Length::Px(0.0)),
+        CssValue::Function(_, _) => calc_value_to_length(
             name,
-            resolve_calc_value_slice(name, components, text_flow_style)?,
-        );
-    }
-
-    match components.first() {
-        Some(CssValue::List(v)) => {
-            if v.len() > 1 {
-                calc_value_to_length(name, resolve_calc_value_slice(name, v, text_flow_style)?)
-            } else {
-                resolve_css_len(name, v, text_flow_style)
-            }
-        }
-        Some(CssValue::Length(v, unit)) => resolve_length(name, *v, unit, text_flow_style),
-        Some(CssValue::Number(0.0)) => Some(Length::Px(0.0)),
-        Some(CssValue::Function(_, _)) => calc_value_to_length(
-            name,
-            resolve_calc_value(name, components.first()?, text_flow_style)?,
+            resolve_css_calc_value(name, component, text_flow_style)?,
         ),
-        Some(CssValue::Number(_)) => None,
-        Some(CssValue::Keyword(_)) => None,
-        Some(CssValue::Color(_)) => None,
-        None => None,
-        _ => {
-            log::error!(
-                target: "Layouter",
-                "Unknown CSS Length type for `{}`: {:?}",
-                name,
-                components
-            );
-            None
-        }
+        _ => None,
     }
 }
 
@@ -1018,9 +1008,9 @@ fn calc_value_to_length(name: &str, value: CalcValue) -> Option<Length> {
 
 /// Resolve a sequence of `[value, operator, value, ...]` into a `CalcValue`,
 /// applying the same type-checked arithmetic as `calc()`.
-fn resolve_calc_value_slice(
+fn resolve_calc_values(
     name: &str,
-    components: &[CssValue],
+    components: &[SeparatedCssValue],
     text_flow_style: &TextFlowStyle,
 ) -> Option<CalcValue> {
     fn resolve_product<'a>(
@@ -1029,7 +1019,7 @@ fn resolve_calc_value_slice(
         text_flow_style: &TextFlowStyle,
     ) -> Option<CalcValue> {
         let first = iter.next()?;
-        let mut result = resolve_calc_value(name, first, text_flow_style)?;
+        let mut result = resolve_css_calc_value(name, first, text_flow_style)?;
 
         loop {
             let op = match iter.peek() {
@@ -1038,7 +1028,7 @@ fn resolve_calc_value_slice(
             };
 
             let value = iter.next()?;
-            let rhs = resolve_calc_value(name, value, text_flow_style)?;
+            let rhs = resolve_css_calc_value(name, value, text_flow_style)?;
 
             result = calc_combine(name, op, result, rhs)?;
         }
@@ -1046,7 +1036,7 @@ fn resolve_calc_value_slice(
         Some(result)
     }
 
-    let mut iter = components.iter().peekable();
+    let mut iter = components.iter().map(|item| &item.value).peekable();
     let mut result = resolve_product(name, &mut iter, text_flow_style)?;
 
     loop {
@@ -1062,54 +1052,59 @@ fn resolve_calc_value_slice(
     Some(result)
 }
 
+// ================= Grid =================
+
 pub fn parse_grid_tracks(
     name: &str,
-    value: &CssValue,
+    value: &SeparatedCssValues,
     text_flow_style: &TextFlowStyle,
 ) -> Option<Vec<GridTrack>> {
-    if matches!(value, CssValue::Keyword(keyword) if keyword == "none") {
+    if matches!(
+        value.as_separated_slice(),
+        separated_css_values_pat![Keyword(keyword)] if keyword == "none"
+    ) {
         return Some(Vec::new());
     }
-    let values: Vec<&CssValue> = match value {
-        CssValue::List(values) => values.iter().collect(),
-        value => vec![value],
-    };
-    parse_grid_track_list(name, &values, text_flow_style)
+
+    let value = without_grid_line_names(value)?;
+    parse_grid_track_list(name, &value, text_flow_style)
 }
 
 fn parse_grid_track_list(
     name: &str,
-    values: &[&CssValue],
+    value: &SeparatedCssValues,
     text_flow_style: &TextFlowStyle,
 ) -> Option<Vec<GridTrack>> {
-    // A lone `none` is valid for both track-list longhands, but a token slice
-    // can no longer recognise it as the whole value the way `parse_grid_tracks`
-    // does.
-    if matches!(values, [CssValue::Keyword(keyword)] if keyword == "none") {
-        return Some(Vec::new());
-    }
-    let tracks: Vec<GridTrack> = values
-        .iter()
-        .filter_map(|value| parse_grid_track(name, value, text_flow_style))
-        .collect();
-    Some(tracks)
+    parse_grid_track_items(name, value.as_separated_slice(), text_flow_style)
 }
 
-pub fn parse_grid_placement(value: &CssValue) -> Option<GridPlacement> {
-    let values: Vec<&CssValue> = match value {
-        CssValue::List(values) => values.iter().collect(),
-        value => vec![value],
-    };
-    if matches!(values.as_slice(), [CssValue::Keyword(keyword)] if keyword == "auto") {
+fn parse_grid_track_items(
+    name: &str,
+    items: &[SeparatedCssValue],
+    text_flow_style: &TextFlowStyle,
+) -> Option<Vec<GridTrack>> {
+    items
+        .iter()
+        .map(|item| parse_grid_track(name, &item.value, text_flow_style))
+        .collect()
+}
+
+pub fn parse_grid_placement(value: &SeparatedCssValues) -> Option<GridPlacement> {
+    let values = value.as_separated_slice();
+    if matches!(
+        values,
+        separated_css_values_pat![Keyword(keyword)] if keyword == "auto"
+    ) {
         return Some(GridPlacement::default());
     }
 
     let slash = values
         .iter()
-        .position(|value| matches!(value, CssValue::Keyword(keyword) if keyword == "/"));
-    let (start_values, end_values) = slash.map_or((values.as_slice(), &[][..]), |slash| {
-        (&values[..slash], &values[slash + 1..])
-    });
+        .position(|item| matches!(&item.value, CssValue::Keyword(keyword) if keyword == "/"));
+    let (start_values, end_values): (&[SeparatedCssValue], &[SeparatedCssValue]) = slash
+        .map_or((values, &[][..]), |slash| {
+            (&values[..slash], &values[slash + 1..])
+        });
     let start = parse_positive_grid_line(start_values);
     if end_values.is_empty() {
         let span = parse_span(start_values).unwrap_or(1);
@@ -1124,8 +1119,11 @@ pub fn parse_grid_placement(value: &CssValue) -> Option<GridPlacement> {
             end: GridPlacementEnd::Span(span),
         });
     }
-    if matches!(end_values, [CssValue::Number(end)] if *end < 0.0) {
-        let [CssValue::Number(end)] = end_values else {
+    if matches!(
+        end_values,
+        separated_css_values_pat![Number(end)] if *end < 0.0
+    ) {
+        let separated_css_values_pat![Number(end)] = end_values else {
             unreachable!();
         };
         if end.fract().abs() >= f32::EPSILON {
@@ -1145,15 +1143,15 @@ pub fn parse_grid_placement(value: &CssValue) -> Option<GridPlacement> {
     })
 }
 
-fn parse_positive_grid_line(values: &[&CssValue]) -> Option<usize> {
-    let [CssValue::Number(line)] = values else {
+fn parse_positive_grid_line(values: &[SeparatedCssValue]) -> Option<usize> {
+    let separated_css_values_pat![Number(line)] = values else {
         return None;
     };
     (*line >= 1.0 && line.fract().abs() < f32::EPSILON).then_some(*line as usize)
 }
 
-fn parse_span(values: &[&CssValue]) -> Option<usize> {
-    let [CssValue::Keyword(keyword), CssValue::Number(span)] = values else {
+fn parse_span(values: &[SeparatedCssValue]) -> Option<usize> {
+    let separated_css_values_pat![Keyword(keyword) Number(span)] = values else {
         return None;
     };
     (keyword == "span" && *span >= 1.0 && span.fract().abs() < f32::EPSILON)
@@ -1179,36 +1177,36 @@ fn parse_grid_track(
         }
         CssValue::Length(factor, Unit::Fr) if *factor >= 0.0 => Some(GridTrack::Flex(*factor)),
         CssValue::Function(function, args) if function == "minmax" => {
-            let [minimum, maximum] = args.as_slice() else {
+            let separated_css_values_pat![minimum, maximum] = args.as_separated_slice() else {
                 return None;
             };
-            let minimum = minimum.first()?;
-            let maximum = maximum.first()?;
             Some(GridTrack::MinMax(
                 Box::new(parse_grid_track(name, minimum, text_flow_style)?),
                 Box::new(parse_grid_track(name, maximum, text_flow_style)?),
             ))
         }
         CssValue::Function(function, args) if function == "repeat" => {
-            let (repeat, pattern) = args.split_first()?;
-            let repeat = match repeat.first() {
-                Some(CssValue::Number(count))
-                    if *count >= 1.0 && count.fract().abs() < f32::EPSILON =>
-                {
+            let mut groups = args.comma_groups();
+            let (Some(repeat_group), Some(pattern_group), None) =
+                (groups.next(), groups.next(), groups.next())
+            else {
+                return None;
+            };
+            let [repeat] = repeat_group else {
+                return None;
+            };
+            let repeat = match &repeat.value {
+                CssValue::Number(count) if *count >= 1.0 && count.fract().abs() < f32::EPSILON => {
                     GridRepeat::Count(*count as usize)
                 }
-                Some(CssValue::Keyword(keyword)) if keyword == "auto-fit" => GridRepeat::AutoFit,
-                Some(CssValue::Keyword(keyword)) if keyword == "auto-fill" => GridRepeat::AutoFill,
+                CssValue::Keyword(keyword) if keyword == "auto-fit" => GridRepeat::AutoFit,
+                CssValue::Keyword(keyword) if keyword == "auto-fill" => GridRepeat::AutoFill,
                 _ => return None,
             };
-            let pattern = pattern
-                .iter()
-                .flatten()
-                .map(|value| parse_grid_track(name, value, text_flow_style))
-                .collect::<Option<Vec<_>>>()?;
+            let pattern = parse_grid_track_items(name, pattern_group, text_flow_style)?;
             (!pattern.is_empty()).then_some(GridTrack::Repeat(repeat, pattern))
         }
-        _ => resolve_css_len(name, std::slice::from_ref(value), text_flow_style)
+        _ => resolve_css_len(name, value, text_flow_style)
             .map(LengthOrAuto::Length)
             .map(GridTrack::Breadth),
     }
@@ -1236,10 +1234,13 @@ pub struct GridTemplate {
 /// All three longhands are always set, since a shorthand resets every longhand
 /// it covers.
 pub fn parse_grid_template(
-    value: &CssValue,
+    value: &SeparatedCssValues,
     text_flow_style: &TextFlowStyle,
 ) -> Option<GridTemplate> {
-    if matches!(value, CssValue::Keyword(keyword) if keyword == "none") {
+    if matches!(
+        value.as_separated_slice(),
+        separated_css_values_pat![Keyword(keyword)] if keyword == "none"
+    ) {
         return Some(GridTemplate {
             rows: Vec::new(),
             columns: Vec::new(),
@@ -1247,38 +1248,17 @@ pub fn parse_grid_template(
         });
     }
 
-    let values: Vec<&CssValue> = match value {
-        CssValue::List(values) => values.iter().collect(),
-        value => vec![value],
-    };
-
-    let slash = values
-        .iter()
-        .position(|value| matches!(value, CssValue::Keyword(keyword) if keyword == "/"));
-    let (head, columns) = match slash {
-        Some(slash) => (&values[..slash], Some(&values[slash + 1..])),
-        None => (values.as_slice(), None),
-    };
-
-    // Named grid lines are not modelled by `Style`, so drop them up front
-    // rather than mistake them for track sizes.
-    let head = without_grid_line_names(head)?;
-    let columns = match columns {
-        Some(columns) => Some(without_grid_line_names(columns)?),
-        None => None,
-    };
+    let (rows_vals, columns_vals) = split_grid_template_parts(value)?;
 
     // Area strings only appear in the third form.
-    if head
+    if rows_vals
         .iter()
         .any(|value| matches!(value, CssValue::String(_)))
     {
-        let (rows, areas) = parse_grid_template_row_areas(&head, text_flow_style)?;
+        let (rows, areas) = parse_grid_template_row_areas(&rows_vals, text_flow_style)?;
         // Omitting `/ <explicit-track-list>` leaves grid-template-columns none.
-        let columns = match columns {
-            Some(columns) => {
-                parse_grid_track_list("grid-template-columns", &columns, text_flow_style)?
-            }
+        let columns = match columns_vals {
+            Some(vals) => parse_grid_track_list("grid-template-columns", &vals, text_flow_style)?,
             None => Vec::new(),
         };
         return Some(GridTemplate {
@@ -1289,8 +1269,8 @@ pub fn parse_grid_template(
     }
 
     // Without a `/` a bare track list matches none of the grammar's forms.
-    let rows = parse_grid_track_list("grid-template-rows", &head, text_flow_style)?;
-    let columns = parse_grid_track_list("grid-template-columns", &columns?, text_flow_style)?;
+    let rows = parse_grid_track_list("grid-template-rows", &rows_vals, text_flow_style)?;
+    let columns = parse_grid_track_list("grid-template-columns", &columns_vals?, text_flow_style)?;
 
     // `<rows> / <columns>` sets grid-template-areas to none.
     Some(GridTemplate {
@@ -1308,26 +1288,11 @@ pub fn parse_grid_template(
 ///
 /// A shorthand resets every longhand it covers, so `grid-template-areas` is
 /// always emptied by this form.
-pub fn parse_grid(value: &CssValue, text_flow_style: &TextFlowStyle) -> Option<GridTemplate> {
-    let values: Vec<&CssValue> = match value {
-        CssValue::List(values) => values.iter().collect(),
-        value => vec![value],
-    };
-
-    let slash = values
-        .iter()
-        .position(|value| matches!(value, CssValue::Keyword(keyword) if keyword == "/"));
-    let (rows_vals, columns_vals) = match slash {
-        Some(slash) => (&values[..slash], Some(&values[slash + 1..])),
-        None => (values.as_slice(), None),
-    };
-
-    let rows_vals = without_grid_line_names(rows_vals)?;
-    let columns_vals = match columns_vals {
-        Some(vals) => Some(without_grid_line_names(vals)?),
-        None => None,
-    };
-
+pub fn parse_grid(
+    value: &SeparatedCssValues,
+    text_flow_style: &TextFlowStyle,
+) -> Option<GridTemplate> {
+    let (rows_vals, columns_vals) = split_grid_template_parts(value)?;
     let rows = parse_grid_track_list("grid-template-rows", &rows_vals, text_flow_style)?;
     let columns = match columns_vals {
         Some(vals) => parse_grid_track_list("grid-template-columns", &vals, text_flow_style)?,
@@ -1341,27 +1306,50 @@ pub fn parse_grid(value: &CssValue, text_flow_style: &TextFlowStyle) -> Option<G
     })
 }
 
+/// Split a `grid-template`/`grid` value at `/` and drop named grid lines.
+fn split_grid_template_parts(
+    value: &SeparatedCssValues,
+) -> Option<(SeparatedCssValues, Option<SeparatedCssValues>)> {
+    let slash = value
+        .as_separated_slice()
+        .iter()
+        .position(|item| matches!(&item.value, CssValue::Keyword(keyword) if keyword == "/"));
+    let rows = match slash {
+        Some(slash) => value.prefix(slash),
+        None => value.clone(),
+    };
+    // Named grid lines are not modelled by `Style`, so drop them up front
+    // rather than mistake them for track sizes.
+    let rows = without_grid_line_names(&rows)?;
+    let columns = match slash {
+        Some(slash) => Some(without_grid_line_names(&value.suffix(slash + 1))?),
+        None => None,
+    };
+    Some((rows, columns))
+}
+
 /// Parse `[ <line-names>? <string> <track-size>? <line-names>? ]+` into the
 /// `grid-template-rows` tracks and the `grid-template-areas` rows. A string
 /// with no `<track-size>` after it sizes its row `auto`.
 fn parse_grid_template_row_areas(
-    values: &[&CssValue],
+    values: &SeparatedCssValues,
     text_flow_style: &TextFlowStyle,
 ) -> Option<(Vec<GridTrack>, Vec<Vec<String>>)> {
+    let items = values.as_separated_slice();
     let mut rows = Vec::new();
     let mut strings = Vec::new();
     let mut index = 0;
-    while let Some(value) = values.get(index) {
+    while let Some(item) = items.get(index) {
         // Each group starts with an area string.
-        let CssValue::String(string) = value else {
+        let CssValue::String(string) = &item.value else {
             return None;
         };
         strings.push(string.as_str());
-        match values.get(index + 1) {
-            Some(next) if !matches!(next, CssValue::String(_)) => {
+        match items.get(index + 1) {
+            Some(next) if !matches!(next.value, CssValue::String(_)) => {
                 rows.push(parse_grid_track(
                     "grid-template-rows",
-                    next,
+                    &next.value,
                     text_flow_style,
                 )?);
                 index += 2;
@@ -1375,31 +1363,45 @@ fn parse_grid_template_row_areas(
     Some((rows, resolve_grid_template_area_rows(&strings)?))
 }
 
-/// Drop `[ <custom-ident>* ]` groups from a token slice. `None` means a group
-/// was left unterminated.
-fn without_grid_line_names<'a>(values: &[&'a CssValue]) -> Option<Vec<&'a CssValue>> {
-    let mut tracks = Vec::with_capacity(values.len());
+/// Drop `[ <custom-ident>* ]` groups from a value sequence. `None` means a
+/// group was left unterminated.
+fn without_grid_line_names(values: &SeparatedCssValues) -> Option<SeparatedCssValues> {
+    let items = values.as_separated_slice();
+    let mut kept = SeparatedCssValues::empty();
     let mut index = 0;
-    while index < values.len() {
-        index = skip_grid_line_names(values, index)?;
-        if let Some(value) = values.get(index) {
-            tracks.push(*value);
+    while index < items.len() {
+        index = skip_grid_line_names(items, index)?;
+        if let Some(item) = items.get(index) {
+            kept.push(item.value.clone(), item.separator);
             index += 1;
         }
     }
-    Some(tracks)
+    let mut normalized = kept.0;
+    if let Some(last) = normalized.last_mut() {
+        last.separator = ValueSeparator::None;
+    }
+    Some(SeparatedCssValues::new(normalized))
 }
 
 /// A `[ <custom-ident>* ]` group is tokenized as separate `[`, ident and `]`
 /// keywords. Returns the index just past the group starting at `index`, or
 /// `index` itself when no group starts there.
-fn skip_grid_line_names(values: &[&CssValue], index: usize) -> Option<usize> {
-    if !matches!(values.get(index), Some(CssValue::Keyword(keyword)) if keyword == "[") {
+fn skip_grid_line_names(values: &[SeparatedCssValue], index: usize) -> Option<usize> {
+    if !matches!(
+        values.get(index),
+        Some(item) if matches!(&item.value, CssValue::Keyword(keyword) if keyword == "[")
+    ) {
         return Some(index);
     }
     let mut index = index + 1;
-    while !matches!(values.get(index), Some(CssValue::Keyword(keyword)) if keyword == "]") {
-        if !matches!(values.get(index), Some(CssValue::Keyword(_))) {
+    while !matches!(
+        values.get(index),
+        Some(item) if matches!(&item.value, CssValue::Keyword(keyword) if keyword == "]")
+    ) {
+        if !matches!(
+            values.get(index),
+            Some(item) if matches!(&item.value, CssValue::Keyword(_))
+        ) {
             return None;
         }
         index += 1;
@@ -1407,21 +1409,22 @@ fn skip_grid_line_names(values: &[&CssValue], index: usize) -> Option<usize> {
     Some(index + 1)
 }
 
-pub fn parse_grid_template_areas(value: &CssValue) -> Option<Vec<Vec<String>>> {
-    if matches!(value, CssValue::Keyword(keyword) if keyword == "none") {
-        return Some(Vec::new());
+pub fn parse_grid_template_areas(value: &SeparatedCssValues) -> Option<Vec<Vec<String>>> {
+    let items = value.as_separated_slice();
+    match items {
+        separated_css_values_pat![Keyword(keyword)] if keyword == "none" => return Some(Vec::new()),
+        separated_css_values_pat![String(row)] => {
+            return resolve_grid_template_area_rows(&[row.as_str()]);
+        }
+        _ => {}
     }
-    let rows: Vec<&str> = match value {
-        CssValue::String(row) => vec![row],
-        CssValue::List(values) => values
-            .iter()
-            .map(|value| match value {
-                CssValue::String(row) => Some(row.as_str()),
-                _ => None,
-            })
-            .collect::<Option<_>>()?,
-        _ => return None,
-    };
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        let CssValue::String(row) = &item.value else {
+            return None;
+        };
+        rows.push(row.as_str());
+    }
     resolve_grid_template_area_rows(&rows)
 }
 
@@ -1471,32 +1474,22 @@ fn resolve_grid_template_area_rows(rows: &[&str]) -> Option<Vec<Vec<String>>> {
     Some(areas)
 }
 
-pub fn parse_grid_line(value: &CssValue) -> Option<usize> {
-    match value {
-        CssValue::Number(n) if *n >= 1.0 && n.fract() == 0.0 => Some(*n as usize),
-        _ => None,
-    }
+pub fn parse_grid_line(value: &SeparatedCssValues) -> Option<usize> {
+    let separated_css_values_pat![Number(n)] = value.as_separated_slice() else {
+        return None;
+    };
+    (*n >= 1.0 && n.fract() == 0.0).then_some(*n as usize)
 }
 
-pub fn parse_grid_line_end(value: &CssValue) -> Option<GridPlacementEnd> {
-    match value {
-        CssValue::List(values) => {
-            let refs: Vec<&CssValue> = values.iter().collect();
-            if let Some(span) = parse_span(&refs) {
-                return Some(GridPlacementEnd::Span(span));
-            }
-            let [CssValue::Number(n)] = refs.as_slice() else {
-                return None;
-            };
-            resolve_grid_line_end_number(*n)
-        }
-        value => {
-            let CssValue::Number(n) = value else {
-                return None;
-            };
-            resolve_grid_line_end_number(*n)
-        }
+pub fn parse_grid_line_end(value: &SeparatedCssValues) -> Option<GridPlacementEnd> {
+    let items = value.as_separated_slice();
+    if let Some(span) = parse_span(items) {
+        return Some(GridPlacementEnd::Span(span));
     }
+    let separated_css_values_pat![Number(n)] = items else {
+        return None;
+    };
+    resolve_grid_line_end_number(*n)
 }
 
 fn resolve_grid_line_end_number(n: f32) -> Option<GridPlacementEnd> {

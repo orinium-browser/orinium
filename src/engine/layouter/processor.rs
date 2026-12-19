@@ -71,7 +71,7 @@ pub struct LayoutTask {
     /// across relayouts to preserve component-local UI state.
     pub existing_custom_nodes: HashMap<u32, Arc<dyn CustomNode>>,
     /// Per-element animated style overrides applied on top of cascaded/base styles.
-    pub animated_overrides: HashMap<NodeId, HashMap<String, crate::engine::css::values::CssValue>>,
+    pub animated_overrides: crate::engine::animation::AnimatedOverrides,
 }
 
 /// Per-worker caches reused across layout tasks.

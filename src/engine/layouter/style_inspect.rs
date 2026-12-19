@@ -12,13 +12,13 @@ use super::css_resolver::{ResolvedDeclaration, RuleSet, StyleOrigin, resolve_inl
 use super::dom_snapshot::{DomSnapshot, NodeId};
 use super::types::InteractionState;
 use crate::engine::css::matcher::ElementChain;
-use crate::engine::css::values::CssValue;
+use crate::engine::css::values::SeparatedCssValues;
 
 /// One property declaration as shown in the Styles panel.
 #[derive(Debug, Clone)]
 pub struct InspectedDeclaration {
     pub name: String,
-    pub value: CssValue,
+    pub value: SeparatedCssValues,
     pub important: bool,
     /// Whether this declaration is the cascade winner for its property.
     pub applied: bool,

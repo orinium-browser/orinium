@@ -4,7 +4,7 @@ use crate::engine::animation::types::{
     AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationSpec, Easing,
     IterationCount, StepPosition, TimeMs, TransitionSpec,
 };
-use crate::engine::css::values::{CssValue, Unit};
+use crate::engine::css::values::{CssValue, SeparatedCssValue, SeparatedCssValues, Unit};
 
 /// CSS ファンクションの引数リストから、順番に指定された型の値を取り出すヘルパー。
 /// 各引数は `CssValue` のバリアントにマッチし、不一致の場合は `None` を返す。
@@ -45,7 +45,7 @@ pub fn parse_easing(value: &CssValue) -> Option<Easing> {
             _ => None,
         },
         CssValue::Function(name, args) if name.eq_ignore_ascii_case("cubic-bezier") => {
-            let mut iter = args.iter().flatten();
+            let mut iter = args.iter();
             Some(Easing::CubicBezier(
                 take_number(&mut iter)?,
                 take_number(&mut iter)?,
@@ -56,7 +56,7 @@ pub fn parse_easing(value: &CssValue) -> Option<Easing> {
         CssValue::Function(name, args) if name.eq_ignore_ascii_case("steps") => {
             let mut count: Option<u32> = None;
             let mut pos = StepPosition::JumpEnd;
-            for arg in args.iter().flatten() {
+            for arg in args.iter() {
                 match arg {
                     CssValue::Number(n) if *n >= 0.0 => count = Some(*n as u32),
                     CssValue::Keyword(k) => {
@@ -77,72 +77,42 @@ pub fn parse_easing(value: &CssValue) -> Option<Easing> {
     }
 }
 
-fn split_comma_list(value: &CssValue) -> Vec<Vec<CssValue>> {
-    match value {
-        CssValue::List(items) => {
-            let mut groups: Vec<Vec<CssValue>> = vec![Vec::new()];
-            for item in items {
-                if matches!(item, CssValue::Separator) {
-                    groups.push(Vec::new());
-                } else {
-                    groups.last_mut().unwrap().push(item.clone());
-                }
-            }
-            groups
-        }
-        other => vec![vec![other.clone()]],
-    }
-}
-
-fn flatten_group(group: &[CssValue]) -> Vec<CssValue> {
-    let mut out = Vec::new();
-    for v in group {
-        match v {
-            CssValue::List(inner) => out.extend(inner.clone()),
-            _ => out.push(v.clone()),
-        }
-    }
-    out
-}
-
-pub fn parse_transition_property_list(value: &CssValue) -> Vec<String> {
-    split_comma_list(value)
-        .into_iter()
-        .map(|g| {
-            flatten_group(&g)
-                .into_iter()
-                .find_map(|v| match v {
-                    CssValue::Keyword(k) => Some(k.to_string()),
-                    CssValue::String(s) => Some(s),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "all".to_string())
+fn parse_comma_list<T>(
+    value: &SeparatedCssValues,
+    parse: impl Fn(&CssValue) -> Option<T>,
+    default: impl Fn() -> T,
+) -> Vec<T> {
+    let empty: &[SeparatedCssValue] = &[];
+    value
+        .comma_groups()
+        .chain(value.is_empty().then_some(empty))
+        .map(|group| {
+            group
+                .iter()
+                .find_map(|item| parse(&item.value))
+                .unwrap_or_else(&default)
         })
         .collect()
 }
 
-pub fn parse_time_list(value: &CssValue) -> Vec<TimeMs> {
-    split_comma_list(value)
-        .into_iter()
-        .map(|g| {
-            flatten_group(&g)
-                .into_iter()
-                .find_map(|v| parse_time_ms(&v))
-                .unwrap_or(0.0)
-        })
-        .collect()
+pub fn parse_transition_property_list(value: &SeparatedCssValues) -> Vec<String> {
+    parse_comma_list(
+        value,
+        |v| match v {
+            CssValue::Keyword(k) => Some(k.to_string()),
+            CssValue::String(s) => Some(s.clone()),
+            _ => None,
+        },
+        || "all".to_string(),
+    )
 }
 
-pub fn parse_easing_list(value: &CssValue) -> Vec<Easing> {
-    split_comma_list(value)
-        .into_iter()
-        .map(|g| {
-            flatten_group(&g)
-                .into_iter()
-                .find_map(|v| parse_easing(&v))
-                .unwrap_or(Easing::Ease)
-        })
-        .collect()
+pub fn parse_time_list(value: &SeparatedCssValues) -> Vec<TimeMs> {
+    parse_comma_list(value, parse_time_ms, || 0.0)
+}
+
+pub fn parse_easing_list(value: &SeparatedCssValues) -> Vec<Easing> {
+    parse_comma_list(value, parse_easing, || Easing::Ease)
 }
 
 pub fn parse_iteration_count(value: &CssValue) -> Option<IterationCount> {
@@ -155,16 +125,8 @@ pub fn parse_iteration_count(value: &CssValue) -> Option<IterationCount> {
     }
 }
 
-pub fn parse_iteration_count_list(value: &CssValue) -> Vec<IterationCount> {
-    split_comma_list(value)
-        .into_iter()
-        .map(|g| {
-            flatten_group(&g)
-                .into_iter()
-                .find_map(|v| parse_iteration_count(&v))
-                .unwrap_or(IterationCount::Finite(1.0))
-        })
-        .collect()
+pub fn parse_iteration_count_list(value: &SeparatedCssValues) -> Vec<IterationCount> {
+    parse_comma_list(value, parse_iteration_count, || IterationCount::Finite(1.0))
 }
 
 pub fn parse_direction(value: &CssValue) -> Option<AnimationDirection> {
@@ -180,16 +142,8 @@ pub fn parse_direction(value: &CssValue) -> Option<AnimationDirection> {
     }
 }
 
-pub fn parse_direction_list(value: &CssValue) -> Vec<AnimationDirection> {
-    split_comma_list(value)
-        .into_iter()
-        .map(|g| {
-            flatten_group(&g)
-                .into_iter()
-                .find_map(|v| parse_direction(&v))
-                .unwrap_or_default()
-        })
-        .collect()
+pub fn parse_direction_list(value: &SeparatedCssValues) -> Vec<AnimationDirection> {
+    parse_comma_list(value, parse_direction, || AnimationDirection::Normal)
 }
 
 pub fn parse_fill_mode(value: &CssValue) -> Option<AnimationFillMode> {
@@ -205,16 +159,8 @@ pub fn parse_fill_mode(value: &CssValue) -> Option<AnimationFillMode> {
     }
 }
 
-pub fn parse_fill_mode_list(value: &CssValue) -> Vec<AnimationFillMode> {
-    split_comma_list(value)
-        .into_iter()
-        .map(|g| {
-            flatten_group(&g)
-                .into_iter()
-                .find_map(|v| parse_fill_mode(&v))
-                .unwrap_or_default()
-        })
-        .collect()
+pub fn parse_fill_mode_list(value: &SeparatedCssValues) -> Vec<AnimationFillMode> {
+    parse_comma_list(value, parse_fill_mode, || AnimationFillMode::None)
 }
 
 pub fn parse_play_state(value: &CssValue) -> Option<AnimationPlayState> {
@@ -228,32 +174,20 @@ pub fn parse_play_state(value: &CssValue) -> Option<AnimationPlayState> {
     }
 }
 
-pub fn parse_play_state_list(value: &CssValue) -> Vec<AnimationPlayState> {
-    split_comma_list(value)
-        .into_iter()
-        .map(|g| {
-            flatten_group(&g)
-                .into_iter()
-                .find_map(|v| parse_play_state(&v))
-                .unwrap_or_default()
-        })
-        .collect()
+pub fn parse_play_state_list(value: &SeparatedCssValues) -> Vec<AnimationPlayState> {
+    parse_comma_list(value, parse_play_state, || AnimationPlayState::Running)
 }
 
-pub fn parse_animation_name_list(value: &CssValue) -> Vec<String> {
-    split_comma_list(value)
-        .into_iter()
-        .map(|g| {
-            flatten_group(&g)
-                .into_iter()
-                .find_map(|v| match v {
-                    CssValue::Keyword(k) => Some(k.to_string()),
-                    CssValue::String(s) => Some(s),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "none".to_string())
-        })
-        .collect()
+pub fn parse_animation_name_list(value: &SeparatedCssValues) -> Vec<String> {
+    parse_comma_list(
+        value,
+        |v| match v {
+            CssValue::Keyword(k) => Some(k.to_string()),
+            CssValue::String(s) => Some(s.clone()),
+            _ => None,
+        },
+        || "none".to_string(),
+    )
 }
 
 fn list_nth<T: Clone>(list: &[T], i: usize, default: T) -> T {
@@ -264,37 +198,36 @@ fn list_nth<T: Clone>(list: &[T], i: usize, default: T) -> T {
     }
 }
 
+fn value_list<T>(
+    value: &Option<SeparatedCssValues>,
+    parse: impl Fn(&SeparatedCssValues) -> Vec<T>,
+    default: impl Fn() -> Vec<T>,
+) -> Vec<T> {
+    value
+        .as_ref()
+        .map(|value| parse(value))
+        .unwrap_or_else(default)
+}
+
 /// Build transition specs from resolved longhand/shorthand declaration values.
 /// Callers should pass the winning values for each transition-* property.
 #[derive(Debug, Clone, Default)]
 pub struct TransitionInputs {
-    pub property: Option<CssValue>,
-    pub duration: Option<CssValue>,
-    pub delay: Option<CssValue>,
-    pub timing_function: Option<CssValue>,
+    pub property: Option<SeparatedCssValues>,
+    pub duration: Option<SeparatedCssValues>,
+    pub delay: Option<SeparatedCssValues>,
+    pub timing_function: Option<SeparatedCssValues>,
 }
 
 pub fn build_transition_specs(input: &TransitionInputs) -> Vec<TransitionSpec> {
-    let properties = input
-        .property
-        .as_ref()
-        .map(parse_transition_property_list)
-        .unwrap_or_else(|| vec!["all".to_string()]);
-    let durations = input
-        .duration
-        .as_ref()
-        .map(parse_time_list)
-        .unwrap_or_else(|| vec![0.0]);
-    let delays = input
-        .delay
-        .as_ref()
-        .map(parse_time_list)
-        .unwrap_or_else(|| vec![0.0]);
-    let easings = input
-        .timing_function
-        .as_ref()
-        .map(parse_easing_list)
-        .unwrap_or_else(|| vec![Easing::Ease]);
+    let properties = value_list(&input.property, parse_transition_property_list, || {
+        vec!["all".to_string()]
+    });
+    let durations = value_list(&input.duration, parse_time_list, || vec![0.0]);
+    let delays = value_list(&input.delay, parse_time_list, || vec![0.0]);
+    let easings = value_list(&input.timing_function, parse_easing_list, || {
+        vec![Easing::Ease]
+    });
 
     let count = properties.len().max(1);
     (0..count)
@@ -310,57 +243,37 @@ pub fn build_transition_specs(input: &TransitionInputs) -> Vec<TransitionSpec> {
 /// Build animation specs from resolved animation-* declaration values.
 #[derive(Debug, Clone, Default)]
 pub struct AnimationInputs {
-    pub name: Option<CssValue>,
-    pub duration: Option<CssValue>,
-    pub delay: Option<CssValue>,
-    pub timing_function: Option<CssValue>,
-    pub iteration_count: Option<CssValue>,
-    pub direction: Option<CssValue>,
-    pub fill_mode: Option<CssValue>,
-    pub play_state: Option<CssValue>,
+    pub name: Option<SeparatedCssValues>,
+    pub duration: Option<SeparatedCssValues>,
+    pub delay: Option<SeparatedCssValues>,
+    pub timing_function: Option<SeparatedCssValues>,
+    pub iteration_count: Option<SeparatedCssValues>,
+    pub direction: Option<SeparatedCssValues>,
+    pub fill_mode: Option<SeparatedCssValues>,
+    pub play_state: Option<SeparatedCssValues>,
 }
 
 pub fn build_animation_specs(input: &AnimationInputs) -> Vec<AnimationSpec> {
-    let names = input
-        .name
-        .as_ref()
-        .map(parse_animation_name_list)
-        .unwrap_or_else(|| vec!["none".to_string()]);
-    let durations = input
-        .duration
-        .as_ref()
-        .map(parse_time_list)
-        .unwrap_or_else(|| vec![0.0]);
-    let delays = input
-        .delay
-        .as_ref()
-        .map(parse_time_list)
-        .unwrap_or_else(|| vec![0.0]);
-    let easings = input
-        .timing_function
-        .as_ref()
-        .map(parse_easing_list)
-        .unwrap_or_else(|| vec![Easing::Ease]);
-    let iterations = input
-        .iteration_count
-        .as_ref()
-        .map(parse_iteration_count_list)
-        .unwrap_or_else(|| vec![IterationCount::Finite(1.0)]);
-    let directions = input
-        .direction
-        .as_ref()
-        .map(parse_direction_list)
-        .unwrap_or_else(|| vec![AnimationDirection::Normal]);
-    let fills = input
-        .fill_mode
-        .as_ref()
-        .map(parse_fill_mode_list)
-        .unwrap_or_else(|| vec![AnimationFillMode::None]);
-    let states = input
-        .play_state
-        .as_ref()
-        .map(parse_play_state_list)
-        .unwrap_or_else(|| vec![AnimationPlayState::Running]);
+    let names = value_list(&input.name, parse_animation_name_list, || {
+        vec!["none".to_string()]
+    });
+    let durations = value_list(&input.duration, parse_time_list, || vec![0.0]);
+    let delays = value_list(&input.delay, parse_time_list, || vec![0.0]);
+    let easings = value_list(&input.timing_function, parse_easing_list, || {
+        vec![Easing::Ease]
+    });
+    let iterations = value_list(&input.iteration_count, parse_iteration_count_list, || {
+        vec![IterationCount::Finite(1.0)]
+    });
+    let directions = value_list(&input.direction, parse_direction_list, || {
+        vec![AnimationDirection::Normal]
+    });
+    let fills = value_list(&input.fill_mode, parse_fill_mode_list, || {
+        vec![AnimationFillMode::None]
+    });
+    let states = value_list(&input.play_state, parse_play_state_list, || {
+        vec![AnimationPlayState::Running]
+    });
 
     let count = names.len().max(1);
     (0..count)
@@ -379,6 +292,8 @@ pub fn build_animation_specs(input: &AnimationInputs) -> Vec<AnimationSpec> {
 
 #[cfg(test)]
 mod tests {
+    use crate::engine::css::values::SeparatedCssValues;
+
     use super::*;
 
     #[test]
@@ -403,10 +318,10 @@ mod tests {
     fn parse_easing_steps_jump_end() {
         let v = CssValue::Function(
             "steps".into(),
-            vec![vec![
+            SeparatedCssValues::space(vec![
                 CssValue::Number(4.0),
                 CssValue::Keyword("jump-end".into()),
-            ]],
+            ]),
         );
         assert_eq!(
             parse_easing(&v),
@@ -418,10 +333,10 @@ mod tests {
     fn parse_easing_steps_jump_start() {
         let v = CssValue::Function(
             "steps".into(),
-            vec![vec![
+            SeparatedCssValues::space(vec![
                 CssValue::Number(3.0),
                 CssValue::Keyword("jump-start".into()),
-            ]],
+            ]),
         );
         assert_eq!(
             parse_easing(&v),
@@ -433,10 +348,10 @@ mod tests {
     fn parse_easing_steps_jump_none() {
         let v = CssValue::Function(
             "steps".into(),
-            vec![vec![
+            SeparatedCssValues::space(vec![
                 CssValue::Number(5.0),
                 CssValue::Keyword("jump-none".into()),
-            ]],
+            ]),
         );
         assert_eq!(
             parse_easing(&v),
@@ -448,10 +363,10 @@ mod tests {
     fn parse_easing_steps_jump_both() {
         let v = CssValue::Function(
             "steps".into(),
-            vec![vec![
+            SeparatedCssValues::space(vec![
                 CssValue::Number(2.0),
                 CssValue::Keyword("jump-both".into()),
-            ]],
+            ]),
         );
         assert_eq!(
             parse_easing(&v),
@@ -461,7 +376,10 @@ mod tests {
 
     #[test]
     fn parse_easing_steps_defaults_to_jump_end() {
-        let v = CssValue::Function("steps".into(), vec![vec![CssValue::Number(3.0)]]);
+        let v = CssValue::Function(
+            "steps".into(),
+            SeparatedCssValues::single(CssValue::Number(3.0)),
+        );
         assert_eq!(
             parse_easing(&v),
             Some(Easing::Steps(3, StepPosition::JumpEnd))
@@ -470,7 +388,10 @@ mod tests {
 
     #[test]
     fn parse_easing_steps_clamp_zero_to_one() {
-        let v = CssValue::Function("steps".into(), vec![vec![CssValue::Number(0.0)]]);
+        let v = CssValue::Function(
+            "steps".into(),
+            SeparatedCssValues::single(CssValue::Number(0.0)),
+        );
         assert_eq!(
             parse_easing(&v),
             Some(Easing::Steps(1, StepPosition::JumpEnd))

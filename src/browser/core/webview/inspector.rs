@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 
 use serde_json::{Value, json};
 
-use crate::engine::css::values::CssValue;
+use crate::engine::css::values::SeparatedCssValues;
 use crate::engine::html::HtmlNodeType;
 use crate::engine::layouter::css_resolver::{MediaEnvironment, RuleSet};
 use crate::engine::layouter::dom_snapshot::NodeId;
@@ -184,7 +184,7 @@ fn style_inspection_target(
 
 /// One style-inspection answer: every matched rule plus the computed map of
 /// winning properties.
-type StyleInspection = (Vec<MatchedRule>, Vec<(String, CssValue)>);
+type StyleInspection = (Vec<MatchedRule>, Vec<(String, SeparatedCssValues)>);
 
 /// Replays the cascade for `dom_id`: every matched rule plus the computed
 /// (winning) property map.

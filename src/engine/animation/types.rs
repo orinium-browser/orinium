@@ -1,6 +1,6 @@
 //! Shared types for CSS transitions and animations.
 
-use crate::engine::css::values::CssValue;
+use crate::engine::css::values::SeparatedCssValues;
 
 /// CSS time value in milliseconds.
 pub type TimeMs = f64;
@@ -74,7 +74,7 @@ pub enum AnimationPlayState {
 pub struct KeyframeStop {
     /// Offset in the range [0.0, 1.0].
     pub offset: f32,
-    pub declarations: Vec<(String, CssValue)>,
+    pub declarations: Vec<(String, SeparatedCssValues)>,
 }
 
 /// A parsed `@keyframes` rule.

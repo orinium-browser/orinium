@@ -1,7 +1,9 @@
 //! Easing and interpolation helpers for CSS transitions/animations.
 
 use crate::engine::animation::types::{Easing, StepPosition};
-use crate::engine::css::values::{CssValue, Unit};
+use crate::engine::css::values::{
+    CssValue, SeparatedCssValue, SeparatedCssValues, Unit, could_be_css_color,
+};
 use crate::engine::layouter::resolve_css_color;
 use crate::engine::layouter::types::ColorScheme;
 
@@ -76,8 +78,8 @@ fn sample_derivative(a: f32, b: f32, t: f32) -> f32 {
 
 /// Extract the angle (in radians) from a `rotate()` function's parsed args.
 /// Args shape: `vec![vec![Length(angle, unit)]]` (or a bare Number treated as radians).
-fn transform_function_angle(args: &[Vec<CssValue>]) -> Option<f32> {
-    let v = args.first()?.first()?;
+fn transform_function_angle(args: &SeparatedCssValues) -> Option<f32> {
+    let v = args.first()?;
     match *v {
         CssValue::Length(val, Unit::Deg) => Some(val.to_radians()),
         CssValue::Length(val, Unit::Rad) => Some(val),
@@ -90,13 +92,12 @@ fn transform_function_angle(args: &[Vec<CssValue>]) -> Option<f32> {
 
 /// Extract `(sx, sy)` from a `scale()` function's parsed args.
 /// Missing `sy` defaults to `sx` (CSS `scale(s)` === `scale(s, s)`).
-fn transform_function_scale(args: &[Vec<CssValue>]) -> Option<(f32, f32)> {
-    let flat: Vec<&CssValue> = args.iter().flatten().collect();
-    let sx = match flat.first()? {
+fn transform_function_scale(args: &SeparatedCssValues) -> Option<(f32, f32)> {
+    let sx = match args.first()? {
         CssValue::Number(n) => *n,
         _ => return None,
     };
-    let sy = match flat.get(1).copied() {
+    let sy = match args.get(1) {
         Some(CssValue::Number(n)) => *n,
         _ => sx,
     };
@@ -111,8 +112,7 @@ fn transform_function_scale(args: &[Vec<CssValue>]) -> Option<(f32, f32)> {
 ///
 /// Lengths are resolved to pixels; bare numbers are treated as pixels.
 /// Percentage/viewport lengths are context-dependent and not interpolable here.
-fn transform_function_translate(fn_name: &str, args: &[Vec<CssValue>]) -> Option<(f32, f32)> {
-    let flat: Vec<&CssValue> = args.iter().flatten().collect();
+fn transform_function_translate(fn_name: &str, args: &SeparatedCssValues) -> Option<(f32, f32)> {
     let to_px = |v: &CssValue| -> Option<f32> {
         match v {
             CssValue::Number(n) => Some(*n),
@@ -120,9 +120,9 @@ fn transform_function_translate(fn_name: &str, args: &[Vec<CssValue>]) -> Option
             _ => None,
         }
     };
-    let first = flat.first()?;
+    let first = args.first()?;
     let tx_val = to_px(first)?;
-    let ty_val = match flat.get(1).copied() {
+    let ty_val = match args.get(1) {
         Some(CssValue::Number(n)) => *n,
         Some(CssValue::Length(val, Unit::Px)) => *val,
         _ => 0.0,
@@ -135,84 +135,90 @@ fn transform_function_translate(fn_name: &str, args: &[Vec<CssValue>]) -> Option
     }
 }
 
-/// Whether a `CssValue` could possibly resolve to a color. Used to avoid
-/// calling `resolve_css_color` (and logging errors) on non-color values such
-/// as transform functions and lists.
-fn could_be_css_color(value: &CssValue) -> bool {
-    match value {
-        CssValue::Color(_) => true,
-        CssValue::Keyword(_) => true,
-        CssValue::Function(name, _) => matches!(
-            name.to_ascii_lowercase().as_str(),
-            "rgb"
-                | "rgba"
-                | "hsl"
-                | "hsla"
-                | "lab"
-                | "lch"
-                | "oklab"
-                | "oklch"
-                | "color-mix"
-                | "light-dark"
-                | "hwb"
-                | "color"
-        ),
-        _ => false,
-    }
-}
-
 /// Build an identity transform matching `value`'s transform functions, so
 /// `none` ↔ `transform` transitions can interpolate instead of snapping.
-fn transform_identity_like(value: &CssValue) -> Option<CssValue> {
-    match value {
-        CssValue::Function(name, _) => {
-            let identity = match name.to_ascii_lowercase().as_str() {
-                "translate" | "translatex" | "translatey" => CssValue::Function(
-                    "translate".into(),
-                    vec![vec![
-                        CssValue::Length(0.0, Unit::Px),
-                        CssValue::Length(0.0, Unit::Px),
-                    ]],
-                ),
-                "scale" => CssValue::Function("scale".into(), vec![vec![CssValue::Number(1.0)]]),
-                "rotate" => CssValue::Function(
-                    "rotate".into(),
-                    vec![vec![CssValue::Length(0.0, Unit::Deg)]],
-                ),
+fn transform_identity_like(value: &SeparatedCssValues) -> Option<SeparatedCssValues> {
+    value
+        .as_separated_slice()
+        .iter()
+        .map(|item| {
+            let identity = match &item.value {
+                CssValue::Function(name, _) => match name.to_ascii_lowercase().as_str() {
+                    "translate" | "translatex" | "translatey" => CssValue::Function(
+                        "translate".into(),
+                        SeparatedCssValues::space(vec![
+                            CssValue::Length(0.0, Unit::Px),
+                            CssValue::Length(0.0, Unit::Px),
+                        ]),
+                    ),
+                    "scale" => CssValue::Function(
+                        "scale".into(),
+                        SeparatedCssValues::single(CssValue::Number(1.0)),
+                    ),
+                    "rotate" => CssValue::Function(
+                        "rotate".into(),
+                        SeparatedCssValues::single(CssValue::Length(0.0, Unit::Deg)),
+                    ),
+                    _ => return None,
+                },
                 _ => return None,
             };
-            Some(identity)
-        }
-        CssValue::List(items) => {
-            let identities = items
-                .iter()
-                .map(transform_identity_like)
-                .collect::<Option<Vec<_>>>()?;
-            Some(CssValue::List(identities))
-        }
-        _ => None,
-    }
+            Some(SeparatedCssValue {
+                value: identity,
+                separator: item.separator,
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(SeparatedCssValues::new)
 }
 
-/// Interpolate between two CSS values for supported animatable properties.
+fn is_transform_none(value: &SeparatedCssValues) -> bool {
+    matches!(value.try_as_single(), Some(CssValue::Keyword(k)) if k.eq_ignore_ascii_case("none"))
+}
+
+/// Interpolate between two CSS value sequences for supported animatable properties.
 /// Returns `None` when interpolation is not supported (caller should snap).
 pub fn interpolate_value(
+    from: &SeparatedCssValues,
+    to: &SeparatedCssValues,
+    t: f32,
+    color_scheme: ColorScheme,
+) -> Option<SeparatedCssValues> {
+    let t = t.clamp(0.0, 1.0);
+    if is_transform_none(from)
+        && let Some(identity) = transform_identity_like(to)
+    {
+        return interpolate_value(&identity, to, t, color_scheme);
+    }
+    if is_transform_none(to)
+        && let Some(identity) = transform_identity_like(from)
+    {
+        return interpolate_value(from, &identity, t, color_scheme);
+    }
+    if let (Some(a), Some(b)) = (from.try_as_single(), to.try_as_single()) {
+        return interpolate_css_value(a, b, t, color_scheme).map(SeparatedCssValues::single);
+    }
+    let from_items = from.as_separated_slice();
+    let to_items = to.as_separated_slice();
+    if from_items.is_empty() || from_items.len() != to_items.len() {
+        return None;
+    }
+    let mut result = Vec::with_capacity(from_items.len());
+    for (from_item, to_item) in from_items.iter().zip(to_items) {
+        result.push(SeparatedCssValue {
+            value: interpolate_css_value(&from_item.value, &to_item.value, t, color_scheme)?,
+            separator: from_item.separator,
+        });
+    }
+    Some(SeparatedCssValues::new(result))
+}
+
+fn interpolate_css_value(
     from: &CssValue,
     to: &CssValue,
     t: f32,
     color_scheme: ColorScheme,
 ) -> Option<CssValue> {
-    let t = t.clamp(0.0, 1.0);
-    if matches!(from, CssValue::Keyword(value) if value.eq_ignore_ascii_case("none"))
-        && let Some(identity) = transform_identity_like(to)
-    {
-        return interpolate_value(&identity, to, t, color_scheme);
-    }
-    if matches!(to, CssValue::Keyword(value) if value.eq_ignore_ascii_case("none"))
-        && let Some(identity) = transform_identity_like(from)
-    {
-        return interpolate_value(from, &identity, t, color_scheme);
-    }
     match (from, to) {
         (CssValue::Number(a), CssValue::Number(b)) => Some(CssValue::Number(a + (b - a) * t)),
         (CssValue::Length(a, ua), CssValue::Length(b, ub)) if ua == ub => {
@@ -256,7 +262,10 @@ pub fn interpolate_value(
                     let interp = a0 + (a1 - a0) * t;
                     Some(CssValue::Function(
                         "rotate".into(),
-                        vec![vec![CssValue::Length(interp.to_degrees(), Unit::Deg)]],
+                        SeparatedCssValues::single(CssValue::Length(
+                            interp.to_degrees(),
+                            Unit::Deg,
+                        )),
                     ))
                 }
                 "scale" => {
@@ -267,12 +276,15 @@ pub fn interpolate_value(
                     if (sx - sy).abs() < f32::EPSILON {
                         Some(CssValue::Function(
                             "scale".into(),
-                            vec![vec![CssValue::Number(sx)]],
+                            SeparatedCssValues::single(CssValue::Number(sx)),
                         ))
                     } else {
                         Some(CssValue::Function(
                             "scale".into(),
-                            vec![vec![CssValue::Number(sx)], vec![CssValue::Number(sy)]],
+                            SeparatedCssValues::comma(vec![
+                                CssValue::Number(sx),
+                                CssValue::Number(sy),
+                            ]),
                         ))
                     }
                 }
@@ -283,29 +295,14 @@ pub fn interpolate_value(
                     let ty = ty0 + (ty1 - ty0) * t;
                     Some(CssValue::Function(
                         "translate".into(),
-                        vec![vec![
+                        SeparatedCssValues::space(vec![
                             CssValue::Length(tx, Unit::Px),
                             CssValue::Length(ty, Unit::Px),
-                        ]],
+                        ]),
                     ))
                 }
                 _ => None,
             }
-        }
-        // Transform function lists (e.g. `translateX(0) scale(1)` → `translateX(50) scale(1.5)`):
-        // interpolate element-wise when both sides have the same number of functions.
-        (CssValue::List(from_list), CssValue::List(to_list)) => {
-            if from_list.is_empty() || from_list.len() != to_list.len() {
-                return None;
-            }
-            let mut result = Vec::with_capacity(from_list.len());
-            for (from_fn, to_fn) in from_list.iter().zip(to_list.iter()) {
-                {
-                    let v = interpolate_value(from_fn, to_fn, t, color_scheme)?;
-                    result.push(v)
-                }
-            }
-            Some(CssValue::List(result))
         }
         _ => {
             // Only attempt color resolution for values that could be colors.
@@ -345,6 +342,15 @@ pub fn interpolate_value(
 mod tests {
     use super::*;
 
+    fn single(value: CssValue) -> SeparatedCssValues {
+        SeparatedCssValues::single(value)
+    }
+
+    fn interpolate_one(from: CssValue, to: CssValue, t: f32) -> Option<CssValue> {
+        interpolate_value(&single(from), &single(to), t, ColorScheme::Light)
+            .and_then(|v| v.try_as_single().cloned())
+    }
+
     #[test]
     fn easing_linear_identity() {
         assert!((apply_easing(0.0, Easing::Linear) - 0.0).abs() < 1e-6);
@@ -368,19 +374,12 @@ mod tests {
 
     #[test]
     fn interpolate_numbers_and_lengths() {
-        let n = interpolate_value(
-            &CssValue::Number(0.0),
-            &CssValue::Number(10.0),
-            0.5,
-            ColorScheme::Light,
-        )
-        .unwrap();
+        let n = interpolate_one(CssValue::Number(0.0), CssValue::Number(10.0), 0.5).unwrap();
         assert_eq!(n, CssValue::Number(5.0));
-        let l = interpolate_value(
-            &CssValue::Length(0.0, Unit::Px),
-            &CssValue::Length(100.0, Unit::Px),
+        let l = interpolate_one(
+            CssValue::Length(0.0, Unit::Px),
+            CssValue::Length(100.0, Unit::Px),
             0.25,
-            ColorScheme::Light,
         )
         .unwrap();
         assert_eq!(l, CssValue::Length(25.0, Unit::Px));
@@ -389,27 +388,26 @@ mod tests {
     fn rotate_fn(deg: f32) -> CssValue {
         CssValue::Function(
             "rotate".into(),
-            vec![vec![CssValue::Length(deg, Unit::Deg)]],
+            SeparatedCssValues::single(CssValue::Length(deg, Unit::Deg)),
         )
     }
 
     fn scale_fn(sx: f32, sy: f32) -> CssValue {
         CssValue::Function(
             "scale".into(),
-            vec![vec![CssValue::Number(sx)], vec![CssValue::Number(sy)]],
+            SeparatedCssValues::comma(vec![CssValue::Number(sx), CssValue::Number(sy)]),
         )
     }
 
     #[test]
     fn interpolate_rotate_degrees() {
-        let v =
-            interpolate_value(&rotate_fn(0.0), &rotate_fn(90.0), 0.5, ColorScheme::Light).unwrap();
+        let v = interpolate_one(rotate_fn(0.0), rotate_fn(90.0), 0.5).unwrap();
         match v {
             CssValue::Function(name, args) if name == "rotate" => {
-                let CssValue::Length(deg, Unit::Deg) = args[0][0] else {
+                let Some(CssValue::Length(deg, Unit::Deg)) = args.first() else {
                     panic!("expected Length deg, got {args:?}")
                 };
-                assert!((deg - 45.0).abs() < 1e-4, "got {deg}");
+                assert!((*deg - 45.0).abs() < 1e-4, "got {deg}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -420,16 +418,16 @@ mod tests {
         // 0.5turn = 180deg; interpolate to 90deg => 135deg
         let from = CssValue::Function(
             "rotate".into(),
-            vec![vec![CssValue::Length(0.5, Unit::Turn)]],
+            SeparatedCssValues::single(CssValue::Length(0.5, Unit::Turn)),
         );
         let to = rotate_fn(90.0);
-        let v = interpolate_value(&from, &to, 0.5, ColorScheme::Light).unwrap();
+        let v = interpolate_one(from, to, 0.5).unwrap();
         match v {
             CssValue::Function(name, args) if name == "rotate" => {
-                let CssValue::Length(deg, Unit::Deg) = args[0][0] else {
+                let Some(CssValue::Length(deg, Unit::Deg)) = args.first() else {
                     panic!("expected Length deg, got {args:?}")
                 };
-                assert!((deg - 135.0).abs() < 1e-4, "got {deg}");
+                assert!((*deg - 135.0).abs() < 1e-4, "got {deg}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -437,20 +435,14 @@ mod tests {
 
     #[test]
     fn interpolate_scale_uniform() {
-        let v = interpolate_value(
-            &scale_fn(1.0, 1.0),
-            &scale_fn(2.0, 2.0),
-            0.25,
-            ColorScheme::Light,
-        )
-        .unwrap();
+        let v = interpolate_one(scale_fn(1.0, 1.0), scale_fn(2.0, 2.0), 0.25).unwrap();
         match v {
             CssValue::Function(name, args) if name == "scale" => {
                 assert_eq!(args.len(), 1);
-                let CssValue::Number(s) = args[0][0] else {
+                let Some(CssValue::Number(s)) = args.first() else {
                     panic!("expected Number, got {args:?}")
                 };
-                assert!((s - 1.25).abs() < 1e-4, "got {s}");
+                assert!((*s - 1.25).abs() < 1e-4, "got {s}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -458,24 +450,18 @@ mod tests {
 
     #[test]
     fn interpolate_scale_non_uniform() {
-        let v = interpolate_value(
-            &scale_fn(1.0, 2.0),
-            &scale_fn(3.0, 4.0),
-            0.5,
-            ColorScheme::Light,
-        )
-        .unwrap();
+        let v = interpolate_one(scale_fn(1.0, 2.0), scale_fn(3.0, 4.0), 0.5).unwrap();
         match v {
             CssValue::Function(name, args) if name == "scale" => {
                 assert_eq!(args.len(), 2);
-                let CssValue::Number(sx) = args[0][0] else {
+                let Some(CssValue::Number(sx)) = args.get(0) else {
                     panic!("expected Number, got {args:?}")
                 };
-                let CssValue::Number(sy) = args[1][0] else {
+                let Some(CssValue::Number(sy)) = args.get(1) else {
                     panic!("expected Number, got {args:?}")
                 };
-                assert!((sx - 2.0).abs() < 1e-4, "got {sx}");
-                assert!((sy - 3.0).abs() < 1e-4, "got {sy}");
+                assert!((*sx - 2.0).abs() < 1e-4, "got {sx}");
+                assert!((*sy - 3.0).abs() < 1e-4, "got {sy}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -483,27 +469,28 @@ mod tests {
 
     #[test]
     fn interpolate_mismatched_transform_functions_returns_none() {
-        let v = interpolate_value(
-            &rotate_fn(0.0),
-            &scale_fn(1.0, 1.0),
-            0.5,
-            ColorScheme::Light,
-        );
+        let v = interpolate_one(rotate_fn(0.0), scale_fn(1.0, 1.0), 0.5);
         assert!(v.is_none());
     }
 
     #[test]
     fn interpolate_single_arg_scale_defaults_sy() {
-        let from = CssValue::Function("scale".into(), vec![vec![CssValue::Number(1.0)]]);
-        let to = CssValue::Function("scale".into(), vec![vec![CssValue::Number(3.0)]]);
-        let v = interpolate_value(&from, &to, 0.5, ColorScheme::Light).unwrap();
+        let from = CssValue::Function(
+            "scale".into(),
+            SeparatedCssValues::single(CssValue::Number(1.0)),
+        );
+        let to = CssValue::Function(
+            "scale".into(),
+            SeparatedCssValues::single(CssValue::Number(3.0)),
+        );
+        let v = interpolate_one(from, to, 0.5).unwrap();
         match v {
             CssValue::Function(name, args) if name == "scale" => {
                 assert_eq!(args.len(), 1);
-                let CssValue::Number(s) = args[0][0] else {
+                let Some(CssValue::Number(s)) = args.first() else {
                     panic!("expected Number, got {args:?}")
                 };
-                assert!((s - 2.0).abs() < 1e-4, "got {s}");
+                assert!((*s - 2.0).abs() < 1e-4, "got {s}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -512,47 +499,41 @@ mod tests {
     fn translate_fn(tx: f32, ty: f32) -> CssValue {
         CssValue::Function(
             "translate".into(),
-            vec![vec![
+            SeparatedCssValues::space(vec![
                 CssValue::Length(tx, Unit::Px),
                 CssValue::Length(ty, Unit::Px),
-            ]],
+            ]),
         )
     }
 
     fn translatex_fn(tx: f32) -> CssValue {
         CssValue::Function(
             "translateX".into(),
-            vec![vec![CssValue::Length(tx, Unit::Px)]],
+            SeparatedCssValues::single(CssValue::Length(tx, Unit::Px)),
         )
     }
 
     fn translatey_fn(ty: f32) -> CssValue {
         CssValue::Function(
             "translateY".into(),
-            vec![vec![CssValue::Length(ty, Unit::Px)]],
+            SeparatedCssValues::single(CssValue::Length(ty, Unit::Px)),
         )
     }
 
     #[test]
     fn interpolate_translate() {
-        let v = interpolate_value(
-            &translate_fn(0.0, 0.0),
-            &translate_fn(100.0, 200.0),
-            0.25,
-            ColorScheme::Light,
-        )
-        .unwrap();
+        let v = interpolate_one(translate_fn(0.0, 0.0), translate_fn(100.0, 200.0), 0.25).unwrap();
         match v {
             CssValue::Function(name, args) if name == "translate" => {
-                assert_eq!(args.len(), 1);
-                let CssValue::Length(x, Unit::Px) = args[0][0] else {
+                assert_eq!(args.len(), 2);
+                let Some(CssValue::Length(x, Unit::Px)) = args.get(0) else {
                     panic!("expected Length px, got {args:?}")
                 };
-                let CssValue::Length(y, Unit::Px) = args[0][1] else {
+                let Some(CssValue::Length(y, Unit::Px)) = args.get(1) else {
                     panic!("expected Length px, got {args:?}")
                 };
-                assert!((x - 25.0).abs() < 1e-4, "got {x}");
-                assert!((y - 50.0).abs() < 1e-4, "got {y}");
+                assert!((*x - 25.0).abs() < 1e-4, "got {x}");
+                assert!((*y - 50.0).abs() < 1e-4, "got {y}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -560,23 +541,17 @@ mod tests {
 
     #[test]
     fn interpolate_translatex() {
-        let v = interpolate_value(
-            &translatex_fn(0.0),
-            &translatex_fn(100.0),
-            0.5,
-            ColorScheme::Light,
-        )
-        .unwrap();
+        let v = interpolate_one(translatex_fn(0.0), translatex_fn(100.0), 0.5).unwrap();
         match v {
             CssValue::Function(name, args) if name == "translate" => {
-                let CssValue::Length(x, Unit::Px) = args[0][0] else {
+                let Some(CssValue::Length(x, Unit::Px)) = args.get(0) else {
                     panic!("expected Length px, got {args:?}")
                 };
-                let CssValue::Length(y, Unit::Px) = args[0][1] else {
+                let Some(CssValue::Length(y, Unit::Px)) = args.get(1) else {
                     panic!("expected Length px, got {args:?}")
                 };
-                assert!((x - 50.0).abs() < 1e-4, "got {x}");
-                assert_eq!(y, 0.0);
+                assert!((*x - 50.0).abs() < 1e-4, "got {x}");
+                assert_eq!(*y, 0.0);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -584,23 +559,17 @@ mod tests {
 
     #[test]
     fn interpolate_translatey() {
-        let v = interpolate_value(
-            &translatey_fn(0.0),
-            &translatey_fn(100.0),
-            0.5,
-            ColorScheme::Light,
-        )
-        .unwrap();
+        let v = interpolate_one(translatey_fn(0.0), translatey_fn(100.0), 0.5).unwrap();
         match v {
             CssValue::Function(name, args) if name == "translate" => {
-                let CssValue::Length(x, Unit::Px) = args[0][0] else {
+                let Some(CssValue::Length(x, Unit::Px)) = args.get(0) else {
                     panic!("expected Length px, got {args:?}")
                 };
-                let CssValue::Length(y, Unit::Px) = args[0][1] else {
+                let Some(CssValue::Length(y, Unit::Px)) = args.get(1) else {
                     panic!("expected Length px, got {args:?}")
                 };
-                assert_eq!(x, 0.0);
-                assert!((y - 50.0).abs() < 1e-4, "got {y}");
+                assert_eq!(*x, 0.0);
+                assert!((*y - 50.0).abs() < 1e-4, "got {y}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -609,23 +578,17 @@ mod tests {
     #[test]
     fn interpolate_translate_family_mixed_names() {
         // translateX(0) animating to translate(100, 200) should still interpolate
-        let v = interpolate_value(
-            &translatex_fn(0.0),
-            &translate_fn(100.0, 200.0),
-            0.5,
-            ColorScheme::Light,
-        )
-        .unwrap();
+        let v = interpolate_one(translatex_fn(0.0), translate_fn(100.0, 200.0), 0.5).unwrap();
         match v {
             CssValue::Function(name, args) if name == "translate" => {
-                let CssValue::Length(x, Unit::Px) = args[0][0] else {
+                let Some(CssValue::Length(x, Unit::Px)) = args.get(0) else {
                     panic!("expected Length px, got {args:?}")
                 };
-                let CssValue::Length(y, Unit::Px) = args[0][1] else {
+                let Some(CssValue::Length(y, Unit::Px)) = args.get(1) else {
                     panic!("expected Length px, got {args:?}")
                 };
-                assert!((x - 50.0).abs() < 1e-4, "got {x}");
-                assert!((y - 100.0).abs() < 1e-4, "got {y}");
+                assert!((*x - 50.0).abs() < 1e-4, "got {x}");
+                assert!((*y - 100.0).abs() < 1e-4, "got {y}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -633,53 +596,60 @@ mod tests {
 
     #[test]
     fn interpolate_translate_vs_scale_returns_none() {
-        let v = interpolate_value(
-            &translate_fn(0.0, 0.0),
-            &CssValue::Function("scale".into(), vec![vec![CssValue::Number(2.0)]]),
+        let v = interpolate_one(
+            translate_fn(0.0, 0.0),
+            CssValue::Function(
+                "scale".into(),
+                SeparatedCssValues::single(CssValue::Number(2.0)),
+            ),
             0.5,
-            ColorScheme::Light,
         );
         assert!(v.is_none());
     }
 
-    fn transform_list(functions: Vec<CssValue>) -> CssValue {
-        CssValue::List(functions)
+    fn transform_list(functions: Vec<CssValue>) -> SeparatedCssValues {
+        SeparatedCssValues::space(functions)
     }
 
     #[test]
     fn interpolate_transform_list_element_wise() {
         let from = transform_list(vec![
             translatex_fn(0.0),
-            CssValue::Function("scale".into(), vec![vec![CssValue::Number(1.0)]]),
+            CssValue::Function(
+                "scale".into(),
+                SeparatedCssValues::single(CssValue::Number(1.0)),
+            ),
         ]);
         let to = transform_list(vec![
             translatex_fn(100.0),
-            CssValue::Function("scale".into(), vec![vec![CssValue::Number(3.0)]]),
+            CssValue::Function(
+                "scale".into(),
+                SeparatedCssValues::single(CssValue::Number(3.0)),
+            ),
         ]);
         let v = interpolate_value(&from, &to, 0.5, ColorScheme::Light).unwrap();
-        match v {
-            CssValue::List(items) => {
-                assert_eq!(items.len(), 2);
-                match &items[0] {
-                    CssValue::Function(name, args) if name == "translate" => {
-                        let CssValue::Length(x, Unit::Px) = args[0][0] else {
+        match v.len() {
+            2 => {
+                match v.get(0) {
+                    Some(CssValue::Function(name, args)) if name == "translate" => {
+                        let Some(CssValue::Length(x, Unit::Px)) = args.get(0) else {
                             panic!("expected Length px, got {args:?}")
                         };
-                        assert!((x - 50.0).abs() < 1e-4, "got {x}");
+                        assert!((*x - 50.0).abs() < 1e-4, "got {x}");
                     }
                     other => panic!("expected translate function, got {other:?}"),
                 }
-                match &items[1] {
-                    CssValue::Function(name, args) if name == "scale" => {
-                        let CssValue::Number(s) = args[0][0] else {
+                match v.get(1) {
+                    Some(CssValue::Function(name, args)) if name == "scale" => {
+                        let Some(CssValue::Number(s)) = args.first() else {
                             panic!("expected Number, got {args:?}")
                         };
-                        assert!((s - 2.0).abs() < 1e-4, "got {s}");
+                        assert!((*s - 2.0).abs() < 1e-4, "got {s}");
                     }
                     other => panic!("expected scale function, got {other:?}"),
                 }
             }
-            other => panic!("expected List, got {other:?}"),
+            other => panic!("expected 2 values, got {other}"),
         }
     }
 
@@ -695,7 +665,7 @@ mod tests {
     fn interpolate_transform_list_non_color_values_do_not_log_error() {
         // Both are non-color Lists; must return None without calling
         // resolve_css_color (which would log an error).
-        let from = CssValue::Keyword("red".into());
+        let from = single(CssValue::Keyword("red".into()));
         let to = transform_list(vec![translatex_fn(0.0), translatex_fn(100.0)]);
         let v = interpolate_value(&from, &to, 0.5, ColorScheme::Light);
         assert!(v.is_none());
@@ -703,8 +673,8 @@ mod tests {
 
     #[test]
     fn interpolate_empty_transform_list_returns_none() {
-        let from = CssValue::List(vec![]);
-        let to = CssValue::List(vec![]);
+        let from = SeparatedCssValues::default();
+        let to = SeparatedCssValues::default();
         let v = interpolate_value(&from, &to, 0.5, ColorScheme::Light);
         assert!(v.is_none());
     }

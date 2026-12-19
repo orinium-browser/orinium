@@ -3432,8 +3432,9 @@ fn push_container_computed(declarations: &mut Vec<(String, String)>, style: &Con
 
 fn css_object_axis(axis: BackgroundPositionAxis) -> String {
     let (base, sign, offset) = match axis {
-        BackgroundPositionAxis::Start(offset) => (0.0, 1.0, offset),
-        BackgroundPositionAxis::Center(offset) => (50.0, 1.0, offset),
+        BackgroundPositionAxis::Start(offset)
+        | BackgroundPositionAxis::StartFromPositioningArea(offset) => (0.0, 1.0, offset),
+        BackgroundPositionAxis::Center => (50.0, 1.0, BackgroundOffset::Zero),
         BackgroundPositionAxis::End(offset) => (100.0, -1.0, offset),
     };
     let (fraction, px) = match offset {

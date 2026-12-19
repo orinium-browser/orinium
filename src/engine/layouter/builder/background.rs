@@ -1,12 +1,21 @@
-use crate::engine::css::values::{CssValue, Unit};
+use crate::{
+    engine::{
+        css::values::{
+            CssValue, SeparatedCssValue, SeparatedCssValues, Unit, ValueSeparator,
+            could_be_css_color, could_be_css_length,
+        },
+        layouter::resolve_css_color,
+    },
+    separated_css_values_pat,
+};
 
 use super::css_resolve::round_to_step;
-use super::{resolve_css_color, resolve_css_len};
+use super::resolve_css_len;
 use crate::engine::layouter::types::{
     Background, BackgroundDimension, BackgroundImage, BackgroundLayer, BackgroundOffset,
     BackgroundPosition, BackgroundPositionAxis, BackgroundRepeat, BackgroundSize, Color,
-    ColorScheme, ColorStop, ContainerStyle, Gradient, GradientKind, GradientSpread, RadialShape,
-    RadialSizeKind, TextFlowStyle, TextStyle,
+    ColorScheme, ColorStop, Gradient, GradientKind, GradientSpread, RadialShape, RadialSizeKind,
+    TextFlowStyle, TextStyle,
 };
 
 use ui_layout::Length;
@@ -27,92 +36,32 @@ fn background_dimension(value: &CssValue, font_size: f32) -> Option<BackgroundDi
     }
 }
 
-/// Split a `CssValue::List` into comma-separated groups. Returns `None` if the
-/// value is not a `List`. Each group is a `Vec<&CssValue>` of the items between
-/// `Separator` entries. A single value without commas yields one group with all
-/// items.
-fn split_on_separator<'a>(value: &'a CssValue) -> Option<Vec<Vec<&'a CssValue>>> {
-    let items: Vec<&'a CssValue> = match value {
-        CssValue::List(values) => values.iter().collect(),
-        _ => return None,
-    };
-    let mut groups: Vec<Vec<&'a CssValue>> = Vec::new();
-    let mut current: Vec<&'a CssValue> = Vec::new();
-    for item in items {
-        if matches!(item, CssValue::Separator) {
-            if !current.is_empty() {
-                groups.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(item);
-        }
-    }
-    if !current.is_empty() {
-        groups.push(current);
-    }
-    if groups.is_empty() {
-        groups.push(Vec::new());
-    }
-    Some(groups)
-}
-
-/// Like [`split_on_separator`] but returns `Some(vec![value])` for non-List
-/// values, so callers can uniformly handle both single and multi-layer values.
-fn split_on_separator_or_single(value: &CssValue) -> Vec<Vec<&CssValue>> {
-    match value {
-        CssValue::List(_) => split_on_separator(value).unwrap_or_default(),
-        _ => vec![vec![value]],
-    }
-}
-
-pub fn parse_background_size(value: &CssValue, font_size: f32) -> Vec<BackgroundSize> {
-    let groups = split_on_separator_or_single(value);
-    if groups.is_empty() {
-        return vec![];
-    }
-    // If there's exactly one group, try the existing single-layer heuristic
-    // (two dimensions → [width, height] for one layer).
-    if groups.len() == 1 {
-        let items = &groups[0];
-        if items.len() == 2
-            && let (Some(w), Some(h)) = (
-                background_dimension(items[0], font_size),
-                background_dimension(items[1], font_size),
-            )
-        {
-            return vec![BackgroundSize::Explicit {
+fn parse_background_size_group(
+    group: &[SeparatedCssValue],
+    font_size: f32,
+) -> Option<BackgroundSize> {
+    match group {
+        [single] => parse_single_background_size(&single.value, font_size),
+        [width, height] => {
+            let w = background_dimension(&width.value, font_size)?;
+            let h = background_dimension(&height.value, font_size)?;
+            Some(BackgroundSize::Explicit {
                 width: w,
                 height: h,
-            }];
+            })
         }
-        return items
-            .iter()
-            .filter_map(|v| parse_single_background_size(v, font_size))
-            .collect();
+        _ => None,
     }
-    // Multiple comma-separated groups: parse each as one layer's size.
+}
+
+pub fn parse_background_size(
+    value: &SeparatedCssValues,
+    font_size: f32,
+) -> Option<Vec<BackgroundSize>> {
+    let mut groups = value.comma_groups().peekable();
+    groups.peek()?;
     groups
-        .iter()
-        .map(|group| {
-            // A group like [width, height] → Explicit; [size] → Explicit with
-            // height Auto; [keyword] → Contain/Cover/Auto.
-            if group.len() == 2
-                && let (Some(w), Some(h)) = (
-                    background_dimension(group[0], font_size),
-                    background_dimension(group[1], font_size),
-                )
-            {
-                return BackgroundSize::Explicit {
-                    width: w,
-                    height: h,
-                };
-            }
-            if group.len() == 1 {
-                return parse_single_background_size(group[0], font_size)
-                    .unwrap_or(BackgroundSize::Auto);
-            }
-            BackgroundSize::Auto
-        })
+        .map(|group| parse_background_size_group(group, font_size))
         .collect()
 }
 
@@ -135,17 +84,14 @@ fn parse_single_background_size(value: &CssValue, font_size: f32) -> Option<Back
 }
 
 fn background_offset(value: &CssValue, font_size: f32) -> Option<BackgroundOffset> {
-    if !matches!(
-        value,
-        CssValue::Length(..) | CssValue::Number(0.0) | CssValue::Function(..)
-    ) {
+    if !could_be_css_length(value) {
         return None;
     }
     let flow = TextFlowStyle {
         font_size,
         ..Default::default()
     };
-    let length = resolve_css_len("position", std::slice::from_ref(value), &flow)?;
+    let length = resolve_css_len("position", value, &flow)?;
     let (fraction, px) = position_terms(&length)?;
     if !fraction.is_finite() || !px.is_finite() {
         return None;
@@ -185,243 +131,318 @@ fn position_terms(length: &Length) -> Option<(f32, f32)> {
     }
 }
 
-pub fn parse_background_position(value: &CssValue, font_size: f32) -> Vec<BackgroundPosition> {
-    let groups = split_on_separator_or_single(value);
-    if groups.is_empty() {
-        return vec![];
-    }
-    // Multiple comma-separated groups: parse each as one layer's position.
-    if groups.len() > 1 {
-        return groups
-            .iter()
-            .map(|group| {
-                let group_value = if group.len() == 1 {
-                    group[0].clone()
-                } else {
-                    CssValue::List(group.iter().map(|v| (*v).clone()).collect())
-                };
-                parse_single_position(&group_value, font_size).unwrap_or_default()
-            })
-            .collect();
-    }
-    // Single group: existing single-layer logic.
-    let items = &groups[0];
-    // First try parsing as a single position (existing behavior)
-    if let Some(pos) = parse_single_position(
-        &CssValue::List(items.iter().map(|v| (*v).clone()).collect()),
-        font_size,
-    ) {
-        return vec![pos];
-    }
-    // If that fails, split dimension items into pairs for multiple layers
-    // (e.g. `0 0, 8px 8px` → [(0,0), (8px,8px)]).
-    if items.len() < 4 || items.len() % 2 != 0 {
-        return vec![];
-    }
-    if !items
-        .iter()
-        .all(|v| matches!(v, CssValue::Length(_, _)) || matches!(v, CssValue::Number(0.0)))
-    {
-        return vec![];
-    }
-    let mut positions = Vec::with_capacity(items.len() / 2);
-    for chunk in items.chunks(2) {
-        let Some(pos) = parse_position_from_lengths(chunk[0], chunk[1], font_size) else {
-            return vec![];
-        };
-        positions.push(pos);
-    }
-    positions
+pub fn parse_background_position(
+    value: &SeparatedCssValues,
+    font_size: f32,
+) -> Option<Vec<BackgroundPosition>> {
+    let mut groups = value.comma_groups().peekable();
+    groups.peek()?;
+    groups
+        .map(|group| parse_background_position_group(group, font_size))
+        .collect()
 }
 
-/// An object position takes one, two, or four components. Three components
-/// and offsets from center are not part of the four-value edge syntax.
+/// `object-position` uses the generic `<position>` grammar, which does not
+/// accept the three-value syntax or a comma-separated list.
 pub(super) fn parse_object_position(
-    value: &CssValue,
+    value: &SeparatedCssValues,
     font_size: f32,
 ) -> Option<BackgroundPosition> {
-    if let CssValue::List(values) = value {
-        match values.as_slice() {
-            [_] | [_, _] => {}
-            [CssValue::Keyword(a), _, CssValue::Keyword(b), _]
-                if !a.eq_ignore_ascii_case("center") && !b.eq_ignore_ascii_case("center") => {}
-            _ => return None,
-        }
-    }
-    parse_single_position(value, font_size)
-}
-
-/// Parse one CSS position for a background layer or a replaced object.
-fn parse_single_position(value: &CssValue, font_size: f32) -> Option<BackgroundPosition> {
-    let values: Vec<&CssValue> = match value {
-        CssValue::List(values) => values.iter().collect(),
-        _ => vec![value],
-    };
-    if values.is_empty() || values.len() > 4 {
+    if value
+        .as_separated_slice()
+        .iter()
+        .any(|item| item.separator == ValueSeparator::Comma)
+    {
         return None;
     }
+    parse_generic_position(value.as_separated_slice(), font_size)
+}
 
-    // The 3/4-value syntax consists of edge-and-offset pairs and may put the
-    // vertical pair first (Scratch uses `bottom 32px right 50%`).
-    if values.len() >= 3 {
-        let mut position = BackgroundPosition::default();
-        let mut has_x = false;
-        let mut has_y = false;
-        let mut index = 0;
-        while index < values.len() {
-            let CssValue::Keyword(edge) = values[index] else {
-                return None;
-            };
-            let offset = values
-                .get(index + 1)
-                .and_then(|value| background_offset(value, font_size));
-            let consumed_offset = offset.is_some();
-            let offset = offset.unwrap_or_default();
-            match edge.to_ascii_lowercase().as_str() {
-                "left" if !has_x => {
-                    position.x = BackgroundPositionAxis::Start(offset);
-                    has_x = true;
-                }
-                "right" if !has_x => {
-                    position.x = BackgroundPositionAxis::End(offset);
-                    has_x = true;
-                }
-                "top" if !has_y => {
-                    position.y = BackgroundPositionAxis::Start(offset);
-                    has_y = true;
-                }
-                "bottom" if !has_y => {
-                    position.y = BackgroundPositionAxis::End(offset);
-                    has_y = true;
-                }
-                "center" if !has_x => {
-                    position.x = BackgroundPositionAxis::Center(offset);
-                    has_x = true;
-                }
-                "center" if !has_y => {
-                    position.y = BackgroundPositionAxis::Center(offset);
-                    has_y = true;
-                }
-                _ => return None,
-            }
-            index += if consumed_offset { 2 } else { 1 };
-        }
-        if !has_x {
-            position.x = BackgroundPositionAxis::Center(BackgroundOffset::Zero);
-        }
-        if !has_y {
-            position.y = BackgroundPositionAxis::Center(BackgroundOffset::Zero);
-        }
-        return Some(position);
-    }
+enum PositionPart {
+    Edge {
+        horizontal: bool,
+        axis: BackgroundPositionAxis,
+    },
+    Center,
+    Offset(BackgroundOffset),
+}
 
-    fn keyword_axis(keyword: &str, horizontal: bool) -> Option<BackgroundPositionAxis> {
-        let zero = BackgroundOffset::Zero;
-        match (keyword, horizontal) {
-            ("left", true) | ("top", false) => Some(BackgroundPositionAxis::Start(zero)),
-            ("right", true) | ("bottom", false) => Some(BackgroundPositionAxis::End(zero)),
-            ("center", _) => Some(BackgroundPositionAxis::Center(zero)),
-            _ => None,
-        }
-    }
-
-    if values.len() == 1 {
-        return match values[0] {
-            CssValue::Keyword(keyword) => {
-                let keyword = keyword.to_ascii_lowercase();
-                if matches!(keyword.as_str(), "top" | "bottom") {
-                    Some(BackgroundPosition {
-                        x: BackgroundPositionAxis::Center(BackgroundOffset::Zero),
-                        y: keyword_axis(&keyword, false)?,
-                    })
-                } else {
-                    Some(BackgroundPosition {
-                        x: keyword_axis(&keyword, true)?,
-                        y: BackgroundPositionAxis::Center(BackgroundOffset::Zero),
-                    })
-                }
-            }
-            value => Some(BackgroundPosition {
-                x: BackgroundPositionAxis::Start(background_offset(value, font_size)?),
-                y: BackgroundPositionAxis::Center(BackgroundOffset::Zero),
-            }),
-        };
-    }
-
-    let first_keyword = match values[0] {
-        CssValue::Keyword(keyword) => Some(keyword.to_ascii_lowercase()),
+fn position_keyword(value: &CssValue) -> Option<&'static str> {
+    let CssValue::Keyword(keyword) = value else {
+        return None;
+    };
+    match keyword.to_ascii_lowercase().as_str() {
+        "left" => Some("left"),
+        "right" => Some("right"),
+        "top" => Some("top"),
+        "bottom" => Some("bottom"),
+        "center" => Some("center"),
         _ => None,
-    };
-    let second_keyword = match values[1] {
-        CssValue::Keyword(keyword) => Some(keyword.to_ascii_lowercase()),
-        _ => None,
-    };
-    let reversed = matches!(
-        (first_keyword.as_deref(), second_keyword.as_deref()),
-        (Some("top" | "bottom"), Some("left" | "right" | "center"))
-            | (Some("center"), Some("left" | "right"))
-    );
-    let axis = |value: &CssValue, horizontal: bool| match value {
-        CssValue::Keyword(keyword) => keyword_axis(&keyword.to_ascii_lowercase(), horizontal),
-        value => Some(BackgroundPositionAxis::Start(background_offset(
-            value, font_size,
-        )?)),
-    };
-    if reversed {
-        Some(BackgroundPosition {
-            x: axis(values[1], true)?,
-            y: axis(values[0], false)?,
-        })
-    } else {
-        Some(BackgroundPosition {
-            x: axis(values[0], true)?,
-            y: axis(values[1], false)?,
-        })
     }
 }
 
-/// Parse a position from two length values (x, y).
-fn parse_position_from_lengths(
-    x_val: &CssValue,
-    y_val: &CssValue,
+fn parse_position_part(value: &CssValue, font_size: f32) -> Option<PositionPart> {
+    if let Some(keyword) = position_keyword(value) {
+        let zero = BackgroundOffset::Zero;
+        return Some(match keyword {
+            "left" => PositionPart::Edge {
+                horizontal: true,
+                axis: BackgroundPositionAxis::Start(zero),
+            },
+            "right" => PositionPart::Edge {
+                horizontal: true,
+                axis: BackgroundPositionAxis::End(zero),
+            },
+            "top" => PositionPart::Edge {
+                horizontal: false,
+                axis: BackgroundPositionAxis::Start(zero),
+            },
+            "bottom" => PositionPart::Edge {
+                horizontal: false,
+                axis: BackgroundPositionAxis::End(zero),
+            },
+            "center" => PositionPart::Center,
+            _ => return None,
+        });
+    }
+    Some(PositionPart::Offset(background_offset(value, font_size)?))
+}
+
+/// One `background-position` layer: `<bg-position>` allows the 3/4-value
+/// edge-and-offset syntax, including `center` covering the other axis.
+fn parse_background_position_group(
+    items: &[SeparatedCssValue],
     font_size: f32,
 ) -> Option<BackgroundPosition> {
-    let x_offset = match x_val {
-        CssValue::Number(0.0) => BackgroundOffset::Length(0.0),
-        _ => background_offset(x_val, font_size)?,
-    };
-    let y_offset = match y_val {
-        CssValue::Number(0.0) => BackgroundOffset::Length(0.0),
-        _ => background_offset(y_val, font_size)?,
-    };
-    Some(BackgroundPosition {
-        x: BackgroundPositionAxis::Start(x_offset),
-        y: BackgroundPositionAxis::Start(y_offset),
-    })
+    match items {
+        [] => None,
+        [_] | [_, _] => parse_short_position(items, font_size),
+        _ => parse_edge_positions(items, font_size, true),
+    }
 }
 
-pub fn parse_background_repeat(value: &CssValue) -> Vec<BackgroundRepeat> {
-    let groups = split_on_separator_or_single(value);
-    groups
-        .iter()
-        .filter_map(|group| {
-            // A group may be a single keyword or two keywords (repeat-x repeat-y).
-            if group.len() == 1 {
-                parse_single_background_repeat(group[0])
-            } else if group.len() == 2 {
-                // Two-value syntax: [repeat-x, repeat-y]
-                let rx = parse_single_background_repeat(group[0]);
-                let ry = parse_single_background_repeat(group[1]);
-                match (rx, ry) {
-                    (Some(r), _) => Some(r),
-                    (None, Some(r)) => Some(r),
-                    _ => None,
-                }
-            } else {
-                None
+/// Generic `<position>` (for `object-position` and gradient `at`): one, two,
+/// or four values. The four-value form requires an offset on both edges and
+/// does not accept the three-value background-position syntax.
+fn parse_generic_position(
+    items: &[SeparatedCssValue],
+    font_size: f32,
+) -> Option<BackgroundPosition> {
+    match items {
+        [] => None,
+        [_] | [_, _] => parse_short_position(items, font_size),
+        [_, _, _, _] => parse_edge_positions(items, font_size, false),
+        _ => None,
+    }
+}
+
+fn parse_short_position(items: &[SeparatedCssValue], font_size: f32) -> Option<BackgroundPosition> {
+    match items {
+        [single] => {
+            let (x, y) = match parse_position_part(&single.value, font_size)? {
+                PositionPart::Edge {
+                    horizontal: true,
+                    axis,
+                } => (axis, BackgroundPositionAxis::Center),
+                PositionPart::Edge {
+                    horizontal: false,
+                    axis,
+                } => (BackgroundPositionAxis::Center, axis),
+                PositionPart::Center => (
+                    BackgroundPositionAxis::Center,
+                    BackgroundPositionAxis::Center,
+                ),
+                PositionPart::Offset(offset) => (
+                    BackgroundPositionAxis::Start(offset),
+                    BackgroundPositionAxis::Center,
+                ),
+            };
+            Some(BackgroundPosition { x, y })
+        }
+        [first, second] => {
+            let (x, y) = match (
+                parse_position_part(&first.value, font_size)?,
+                parse_position_part(&second.value, font_size)?,
+            ) {
+                (
+                    PositionPart::Edge {
+                        horizontal: true,
+                        axis: x,
+                    },
+                    PositionPart::Edge {
+                        horizontal: false,
+                        axis: y,
+                    },
+                )
+                | (
+                    PositionPart::Edge {
+                        horizontal: false,
+                        axis: y,
+                    },
+                    PositionPart::Edge {
+                        horizontal: true,
+                        axis: x,
+                    },
+                ) => (x, y),
+                (
+                    PositionPart::Edge {
+                        horizontal: true,
+                        axis: x,
+                    },
+                    PositionPart::Offset(y),
+                ) => (x, BackgroundPositionAxis::Start(y)),
+                (
+                    PositionPart::Offset(x),
+                    PositionPart::Edge {
+                        horizontal: false,
+                        axis: y,
+                    },
+                ) => (BackgroundPositionAxis::Start(x), y),
+                (PositionPart::Offset(x), PositionPart::Offset(y)) => (
+                    BackgroundPositionAxis::Start(x),
+                    BackgroundPositionAxis::Start(y),
+                ),
+                (PositionPart::Center, PositionPart::Offset(y)) => (
+                    BackgroundPositionAxis::Center,
+                    BackgroundPositionAxis::Start(y),
+                ),
+                (PositionPart::Offset(x), PositionPart::Center) => (
+                    BackgroundPositionAxis::Start(x),
+                    BackgroundPositionAxis::Center,
+                ),
+                (
+                    PositionPart::Edge {
+                        horizontal: true,
+                        axis: x,
+                    },
+                    PositionPart::Center,
+                )
+                | (
+                    PositionPart::Center,
+                    PositionPart::Edge {
+                        horizontal: true,
+                        axis: x,
+                    },
+                ) => (x, BackgroundPositionAxis::Center),
+                (
+                    PositionPart::Edge {
+                        horizontal: false,
+                        axis: y,
+                    },
+                    PositionPart::Center,
+                )
+                | (
+                    PositionPart::Center,
+                    PositionPart::Edge {
+                        horizontal: false,
+                        axis: y,
+                    },
+                ) => (BackgroundPositionAxis::Center, y),
+                (PositionPart::Center, PositionPart::Center) => (
+                    BackgroundPositionAxis::Center,
+                    BackgroundPositionAxis::Center,
+                ),
+                _ => return None,
+            };
+            Some(BackgroundPosition { x, y })
+        }
+        _ => None,
+    }
+}
+
+/// Parse the edge-and-offset syntax. `allow_three_values` is true for
+/// `background-position` (offsets and `center` are optional). For generic
+/// `<position>`, both horizontal and vertical offsets are required.
+fn parse_edge_positions(
+    items: &[SeparatedCssValue],
+    font_size: f32,
+    allow_three_values: bool,
+) -> Option<BackgroundPosition> {
+    if items.len() > 4 || (!allow_three_values && items.len() != 4) {
+        return None;
+    }
+    let mut x: Option<BackgroundPositionAxis> = None;
+    let mut y: Option<BackgroundPositionAxis> = None;
+    let mut has_center = false;
+    let mut index = 0;
+    while index < items.len() {
+        let keyword = position_keyword(&items[index].value)?;
+        if keyword == "center" {
+            if !allow_three_values || has_center {
+                return None;
             }
-        })
-        .collect()
+            if items
+                .get(index + 1)
+                .is_some_and(|next| position_keyword(&next.value).is_none())
+            {
+                return None;
+            }
+            has_center = true;
+            index += 1;
+            continue;
+        }
+        let offset = match items
+            .get(index + 1)
+            .filter(|next| position_keyword(&next.value).is_none())
+        {
+            Some(next) => {
+                let offset = background_offset(&next.value, font_size)?;
+                index += 2;
+                offset
+            }
+            None if allow_three_values => {
+                index += 1;
+                BackgroundOffset::Zero
+            }
+            None => return None,
+        };
+        let axis = match keyword {
+            "left" | "top" => BackgroundPositionAxis::StartFromPositioningArea(offset),
+            "right" | "bottom" => BackgroundPositionAxis::End(offset),
+            _ => return None,
+        };
+        if matches!(keyword, "left" | "right") {
+            if x.replace(axis).is_some() {
+                return None;
+            }
+        } else if y.replace(axis).is_some() {
+            return None;
+        }
+    }
+    if has_center {
+        match (x, y) {
+            (Some(x), None) => Some(BackgroundPosition {
+                x,
+                y: BackgroundPositionAxis::Center,
+            }),
+            (None, Some(y)) => Some(BackgroundPosition {
+                x: BackgroundPositionAxis::Center,
+                y,
+            }),
+            _ => None,
+        }
+    } else {
+        Some(BackgroundPosition { x: x?, y: y? })
+    }
+}
+
+pub fn parse_background_repeat(value: &SeparatedCssValues) -> Option<Vec<BackgroundRepeat>> {
+    let mut groups = value.comma_groups().peekable();
+    groups.peek()?;
+    groups.map(parse_background_repeat_group).collect()
+}
+
+fn parse_background_repeat_group(group: &[SeparatedCssValue]) -> Option<BackgroundRepeat> {
+    match group {
+        // A group may be a single keyword or two keywords (repeat-x repeat-y).
+        [single] => parse_single_background_repeat(&single.value),
+        [x, y] => {
+            let repeat = parse_single_background_repeat(&x.value)?;
+            parse_single_background_repeat(&y.value)?;
+            Some(repeat)
+        }
+        _ => None,
+    }
 }
 
 fn parse_single_background_repeat(value: &CssValue) -> Option<BackgroundRepeat> {
@@ -438,283 +459,273 @@ fn parse_single_background_repeat(value: &CssValue) -> Option<BackgroundRepeat> 
     }
 }
 
-pub fn apply_background_shorthand_geometry(
-    value: &CssValue,
-    font_size: f32,
-    container_style: &mut ContainerStyle,
-) {
-    // Handle url() function: each arg sublist is already a per-layer group.
-    if let CssValue::Function(fn_name, args) = value
-        && fn_name.eq_ignore_ascii_case("url")
+fn is_background_size_token(value: &CssValue, font_size: f32) -> bool {
+    background_dimension(value, font_size).is_some()
+        || matches!(
+            value,
+            CssValue::Keyword(keyword)
+                if matches!(
+                    keyword.to_ascii_lowercase().as_str(),
+                    "contain" | "cover" | "auto"
+                )
+        )
+}
+
+fn is_background_position_token(value: &CssValue, font_size: f32) -> bool {
+    background_offset(value, font_size).is_some()
+        || matches!(
+            value,
+            CssValue::Keyword(keyword)
+                if matches!(
+                    keyword.to_ascii_lowercase().as_str(),
+                    "left" | "right" | "top" | "bottom" | "center"
+                )
+        )
+}
+
+#[derive(Default, Clone, Copy)]
+struct BackgroundGeometry {
+    repeat: Option<BackgroundRepeat>,
+    size: Option<BackgroundSize>,
+    position: Option<BackgroundPosition>,
+}
+
+fn matched_items_adjacent(
+    items: &[SeparatedCssValue],
+    matches: impl Fn(&CssValue) -> bool,
+) -> Option<Vec<SeparatedCssValue>> {
+    let mut matched = Vec::new();
+    let mut first = None;
+    let mut last = None;
+    for (index, item) in items.iter().enumerate() {
+        if matches(&item.value) {
+            first.get_or_insert(index);
+            last = Some(index);
+            matched.push(item.clone());
+        }
+    }
+    if let (Some(first), Some(last)) = (first, last)
+        && last - first + 1 != matched.len()
     {
-        // Per-layer repeat from url() sublists.
-        for (i, arg_group) in args.iter().enumerate() {
-            if let Some(repeat) = arg_group.iter().find_map(parse_single_background_repeat)
-                && let Some(layer) = container_style.background.layers.get_mut(i)
-            {
-                layer.repeat = repeat;
-            }
-        }
-        // Per-layer size from url() sublists (after slash within each sublist).
-        for (i, arg_group) in args.iter().enumerate() {
-            if let Some(slash) = arg_group
-                .iter()
-                .position(|v| matches!(v, CssValue::Keyword(keyword) if keyword.as_str() == "/"))
-            {
-                let size_values: Vec<CssValue> = arg_group[slash + 1..]
-                    .iter()
-                    .take_while(|v| {
-                        background_dimension(v, font_size).is_some()
-                            || matches!(
-                                v,
-                                CssValue::Keyword(keyword)
-                                    if matches!(
-                                        keyword.to_ascii_lowercase().as_str(),
-                                        "contain" | "cover" | "auto"
-                                    )
-                            )
-                    })
-                    .map(|v| (*v).clone())
-                    .collect();
-                if !size_values.is_empty() {
-                    let size_value = if size_values.len() == 1 {
-                        size_values[0].clone()
-                    } else {
-                        CssValue::List(size_values)
-                    };
-                    let sizes = parse_background_size(&size_value, font_size);
-                    if let Some(layer) = container_style.background.layers.get_mut(i) {
-                        layer.size = sizes.first().copied().unwrap_or_default();
-                    }
-                }
-            }
-        }
-        // Per-layer position from url() sublists (before slash).
-        for (i, arg_group) in args.iter().enumerate() {
-            let slash = arg_group
-                .iter()
-                .position(|v| matches!(v, CssValue::Keyword(keyword) if keyword.as_str() == "/"));
-            let pos_items: Vec<CssValue> = arg_group[..slash.unwrap_or(arg_group.len())]
-                .iter()
-                .filter(|v| {
-                    background_offset(v, font_size).is_some()
-                        || matches!(
-                            v,
-                            CssValue::Keyword(keyword)
-                                if matches!(
-                                    keyword.to_ascii_lowercase().as_str(),
-                                    "left" | "right" | "top" | "bottom" | "center"
-                                )
-                        )
-                })
-                .map(|v| (*v).clone())
-                .collect();
-            if !pos_items.is_empty() {
-                let pos_value = if pos_items.len() == 1 {
-                    pos_items[0].clone()
-                } else {
-                    CssValue::List(pos_items)
-                };
-                let positions = parse_background_position(&pos_value, font_size);
-                if let Some(layer) = container_style.background.layers.get_mut(i) {
-                    layer.position = positions.first().copied().unwrap_or_default();
-                }
-            }
-        }
-        return;
+        return None;
     }
+    Some(matched)
+}
 
-    // Top-level list: split on comma Separator into per-layer groups.
-    let groups = split_on_separator_or_single(value);
-
-    // Per-layer repeat: parse repeat from each group.
-    for (i, group) in groups.iter().enumerate() {
-        let repeat = group.iter().find_map(|v| parse_single_background_repeat(v));
-        if let Some(r) = repeat
-            && let Some(layer) = container_style.background.layers.get_mut(i)
-        {
-            layer.repeat = r;
+fn parse_background_geometry_group(
+    group: &[SeparatedCssValue],
+    font_size: f32,
+) -> Option<BackgroundGeometry> {
+    let mut slash = None;
+    for (index, item) in group.iter().enumerate() {
+        if matches!(&item.value, CssValue::Keyword(keyword) if keyword == "/") {
+            if slash.is_some() {
+                return None;
+            }
+            slash = Some(index);
         }
     }
 
-    // Per-layer size: find slash within each group.
-    for (i, group) in groups.iter().enumerate() {
-        if let Some(slash) = group
-            .iter()
-            .position(|v| matches!(v, CssValue::Keyword(keyword) if keyword.as_str() == "/"))
-        {
-            let size_values: Vec<CssValue> = group[slash + 1..]
-                .iter()
-                .take_while(|v| {
-                    background_dimension(v, font_size).is_some()
-                        || matches!(
-                            v,
-                            CssValue::Keyword(keyword)
-                                if matches!(
-                                    keyword.to_ascii_lowercase().as_str(),
-                                    "contain" | "cover" | "auto"
-                                )
-                        )
-                })
-                .map(|v| (*v).clone())
-                .collect();
-            if !size_values.is_empty() {
-                let size_value = if size_values.len() == 1 {
-                    size_values[0].clone()
-                } else {
-                    CssValue::List(size_values)
-                };
-                let sizes = parse_background_size(&size_value, font_size);
-                if let Some(layer) = container_style.background.layers.get_mut(i) {
-                    layer.size = sizes.first().copied().unwrap_or_default();
-                }
-            }
-        }
+    let before = match slash {
+        Some(index) => &group[..index],
+        None => group,
+    };
+    // Size-only tokens such as `cover` are valid only after `/`.
+    if before.iter().any(|item| {
+        !is_background_position_token(&item.value, font_size)
+            && is_background_size_token(&item.value, font_size)
+    }) {
+        return None;
     }
+    let pos_items = matched_items_adjacent(before, |value| {
+        is_background_position_token(value, font_size)
+    })?;
+    let position = if pos_items.is_empty() {
+        None
+    } else {
+        Some(parse_background_position_group(&pos_items, font_size)?)
+    };
 
-    // Per-layer position: position values before slash within each group.
-    for (i, group) in groups.iter().enumerate() {
-        let slash = group
+    // These repeat keywords are not supported by the longhand parser.
+    if group.iter().any(|item| {
+        matches!(
+            &item.value,
+            CssValue::Keyword(keyword)
+                if matches!(keyword.to_ascii_lowercase().as_str(), "space" | "round")
+        )
+    }) {
+        return None;
+    }
+    let repeat_items = matched_items_adjacent(group, |value| {
+        parse_single_background_repeat(value).is_some()
+    })?;
+    let repeat = if repeat_items.is_empty() {
+        None
+    } else {
+        Some(parse_background_repeat_group(&repeat_items)?)
+    };
+
+    let size = if let Some(index) = slash {
+        let after = &group[index + 1..];
+        let consumed = after
             .iter()
-            .position(|v| matches!(v, CssValue::Keyword(keyword) if keyword.as_str() == "/"));
-        let pos_items: Vec<CssValue> = group[..slash.unwrap_or(group.len())]
-            .iter()
-            .filter(|v| {
-                background_offset(v, font_size).is_some()
-                    || matches!(
-                        v,
-                        CssValue::Keyword(keyword)
-                            if matches!(
-                                keyword.to_ascii_lowercase().as_str(),
-                                "left" | "right" | "top" | "bottom" | "center"
-                            )
-                    )
-            })
-            .map(|v| (*v).clone())
-            .collect();
-        if !pos_items.is_empty() {
-            let pos_value = if pos_items.len() == 1 {
-                pos_items[0].clone()
-            } else {
-                CssValue::List(pos_items)
-            };
-            let positions = parse_background_position(&pos_value, font_size);
-            if let Some(layer) = container_style.background.layers.get_mut(i) {
-                layer.position = positions.first().copied().unwrap_or_default();
-            }
+            .take_while(|item| is_background_size_token(&item.value, font_size))
+            .count();
+        if consumed == 0 {
+            return None;
         }
+        let size = parse_background_size_group(&after[..consumed], font_size)?;
+        let has_extra_geometry = after[consumed..].iter().any(|item| {
+            is_background_position_token(&item.value, font_size)
+                || is_background_size_token(&item.value, font_size)
+        });
+        if has_extra_geometry {
+            return None;
+        }
+        Some(size)
+    } else {
+        None
+    };
+
+    Some(BackgroundGeometry {
+        repeat,
+        size,
+        position,
+    })
+}
+
+fn apply_background_geometry(layer: &mut BackgroundLayer, geometry: BackgroundGeometry) {
+    if let Some(repeat) = geometry.repeat {
+        layer.repeat = repeat;
+    }
+    if let Some(size) = geometry.size {
+        layer.size = size;
+    }
+    if let Some(position) = geometry.position {
+        layer.position = position;
     }
 }
 
 pub fn parse_background_shorthand(
-    _name: &str,
-    value: &CssValue,
+    name: &str,
+    value: &SeparatedCssValues,
     text_style: &TextStyle,
     text_flow_style: &TextFlowStyle,
     color_scheme: ColorScheme,
-) -> Background {
+) -> Option<Background> {
+    let groups: Vec<_> = value.comma_groups().collect();
+    if groups.is_empty() || groups.iter().any(|group| group.is_empty()) {
+        return None;
+    }
+    let last_group = groups.len() - 1;
     let mut color: Option<Color> = None;
-    let mut layers: Vec<BackgroundLayer> = Vec::new();
+    let mut layers = Vec::new();
 
-    match value {
-        CssValue::List(items) => {
-            for v in items {
-                parse_shorthand_item(
-                    v,
-                    text_style,
-                    text_flow_style,
-                    color_scheme,
-                    &mut color,
-                    &mut layers,
-                );
+    for (group_index, group) in groups.iter().copied().enumerate() {
+        let (group_color, group_layer) = parse_background_shorthand_group(
+            name,
+            group,
+            text_style,
+            text_flow_style,
+            color_scheme,
+        )?;
+        if let Some(group_color) = group_color {
+            // The color belongs only to the final layer and can appear once.
+            if group_index != last_group || color.is_some() {
+                return None;
             }
+            color = Some(group_color);
         }
-        CssValue::Function(fn_name, args) if fn_name.eq_ignore_ascii_case("url") => {
-            // CSS パーサーは url(...) の中にカンマ区切りの複数グループを
-            // サブリストとして保持する。各サブリストを別レイヤーとして処理。
-            for arg_group in args.iter() {
-                parse_url_layer_group(arg_group, &mut color, &mut layers);
-            }
-        }
-        _ => {
-            parse_shorthand_item(
-                value,
-                text_style,
-                text_flow_style,
-                color_scheme,
-                &mut color,
-                &mut layers,
-            );
+        if let Some(layer) = group_layer {
+            layers.push(layer);
         }
     }
-
-    Background { color, layers }
+    Some(Background { color, layers })
 }
 
-/// Parse a single top-level shorthand item into either a background color or
-/// an image/gradient layer.
-fn parse_shorthand_item(
-    v: &CssValue,
+fn parse_background_shorthand_group(
+    name: &str,
+    group: &[SeparatedCssValue],
     text_style: &TextStyle,
     text_flow_style: &TextFlowStyle,
     color_scheme: ColorScheme,
-    color: &mut Option<Color>,
-    layers: &mut Vec<BackgroundLayer>,
-) {
-    if let Some(layer) =
-        parse_single_background_layer("", v, text_style, text_flow_style, color_scheme)
-    {
+) -> Option<(Option<Color>, Option<BackgroundLayer>)> {
+    let geometry = parse_background_geometry_group(group, text_flow_style.font_size)?;
+    let mut color = None;
+    let mut image = None;
+    for item in group {
+        // Geometry tokens have already been validated for this group. Skip
+        // them so tokens such as `0` are never parsed as colors.
+        if is_background_shorthand_token(&item.value, text_flow_style.font_size) {
+            continue;
+        }
+        let layer = parse_background_layer(
+            name,
+            std::slice::from_ref(item),
+            text_style,
+            text_flow_style,
+            color_scheme,
+        )?;
         match layer {
-            ParsedLayer::Color(c) => *color = Some(c),
-            ParsedLayer::Image(layer) => layers.push(layer),
+            ParsedLayer::Color(c) => {
+                if color.replace(c).is_some() {
+                    return None;
+                }
+            }
+            ParsedLayer::Image(mut layer) => {
+                if image.is_some() {
+                    return None;
+                }
+                apply_background_geometry(&mut layer, geometry);
+                image = Some(layer);
+            }
         }
     }
+    Some((color, image))
 }
 
-/// Parse one comma-separated group from inside a `url(...)` call. Each group
-/// may contain an image source (String), a background color (Color), or nested
-/// url() calls. Keywords (repeat/size/position) are handled later by
-/// `apply_background_shorthand_geometry`.
-fn parse_url_layer_group(
-    group: &[CssValue],
-    color: &mut Option<Color>,
-    layers: &mut Vec<BackgroundLayer>,
-) {
-    let mut source: Option<String> = None;
-    for item in group.iter() {
-        match item {
-            CssValue::String(s) => {
-                source = Some(s.clone());
-            }
-            CssValue::Color(c) => {
-                if let Some((r, g, b, a)) = CssValue::Color(c.clone()).to_rgba_tuple() {
-                    *color = Some(Color(r, g, b, a));
-                }
-            }
-            CssValue::Function(fn_name, args) if fn_name.eq_ignore_ascii_case("url") => {
-                // Nested url() call: extract the image source recursively.
-                for nested_group in args.iter() {
-                    for nested_item in nested_group.iter() {
-                        if let CssValue::String(s) = nested_item {
-                            source = Some(s.clone());
-                        }
-                    }
-                }
-            }
-            _ => {}
+pub fn parse_background_image(
+    name: &str,
+    value: &SeparatedCssValues,
+    text_style: &TextStyle,
+    text_flow_style: &TextFlowStyle,
+    color_scheme: ColorScheme,
+) -> Option<Vec<BackgroundLayer>> {
+    let mut groups = value.comma_groups().peekable();
+    groups.peek()?;
+    let mut layers = Vec::new();
+    for group in groups {
+        if group.len() != 1 {
+            return None;
+        }
+        match parse_background_layer(name, group, text_style, text_flow_style, color_scheme)? {
+            ParsedLayer::Image(layer) => layers.push(layer),
+            ParsedLayer::Color(_) => return None,
         }
     }
-    if let Some(src) = source {
-        layers.push(BackgroundLayer {
-            image: Some(BackgroundImage::Image {
-                source: src,
-                image: None,
-            }),
-            position: Default::default(),
-            size: Default::default(),
-            repeat: Default::default(),
-        });
+    if layers.iter().all(|layer| layer.image.is_none()) {
+        layers.clear();
     }
+    Some(layers)
+}
+
+fn is_background_geometry_token(value: &CssValue, font_size: f32) -> bool {
+    is_background_position_token(value, font_size)
+        || is_background_size_token(value, font_size)
+        || parse_single_background_repeat(value).is_some()
+        || matches!(value, CssValue::Keyword(keyword) if keyword == "/")
+}
+
+fn is_background_shorthand_token(value: &CssValue, font_size: f32) -> bool {
+    is_background_geometry_token(value, font_size)
+        || matches!(
+            value,
+            CssValue::Keyword(keyword)
+                if matches!(
+                    keyword.to_ascii_lowercase().as_str(),
+                    "scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box"
+                )
+        )
 }
 
 /// Result of parsing a single shorthand item: either a background color or an image layer.
@@ -723,168 +734,175 @@ enum ParsedLayer {
     Image(BackgroundLayer),
 }
 
-fn parse_single_background_layer(
+fn parse_background_layer(
     name: &str,
-    v: &CssValue,
+    v: &[SeparatedCssValue],
     text_style: &TextStyle,
     text_flow_style: &TextFlowStyle,
     color_scheme: ColorScheme,
 ) -> Option<ParsedLayer> {
-    // inherit
-    if let CssValue::Keyword(kw) = v {
-        if kw.eq_ignore_ascii_case("inherit") {
-            return Some(ParsedLayer::Color(text_style.color));
-        }
-        if kw.eq_ignore_ascii_case("currentColor") {
-            return Some(ParsedLayer::Color(text_style.color));
-        }
-        if kw.eq_ignore_ascii_case("none")
-            || kw.eq_ignore_ascii_case("initial")
-            || kw.eq_ignore_ascii_case("unset")
+    match v {
+        // Inherit and currentColor.
+        separated_css_values_pat![Keyword(keyword)]
+            if keyword.eq_ignore_ascii_case("inherit")
+                || keyword.eq_ignore_ascii_case("currentColor") =>
         {
-            return Some(ParsedLayer::Color(Color(0, 0, 0, 0)));
+            Some(ParsedLayer::Color(text_style.color))
         }
-    }
 
-    if let CssValue::Number(0.0) = v {
-        return Some(ParsedLayer::Color(Color(0, 0, 0, 0)));
-    }
+        // `none` is an image layer without an image.
+        separated_css_values_pat![Keyword(keyword)] if keyword.eq_ignore_ascii_case("none") => {
+            Some(ParsedLayer::Image(BackgroundLayer::default()))
+        }
 
-    // gradient
-    if let CssValue::Function(fn_name, args) = v
-        && matches!(
-            fn_name.as_str(),
-            "linear-gradient"
-                | "repeating-linear-gradient"
-                | "radial-gradient"
-                | "repeating-radial-gradient"
-                | "conic-gradient"
-                | "repeating-conic-gradient"
-        )
-    {
-        return Some(ParsedLayer::Image(BackgroundLayer {
-            image: Some(BackgroundImage::Gradient(parse_gradient(
-                fn_name,
-                args,
-                text_style,
-                text_flow_style,
-                color_scheme,
-            )?)),
-            position: Default::default(),
-            size: Default::default(),
-            repeat: Default::default(),
-        }));
-    }
+        // Transparent values.
+        separated_css_values_pat![Keyword(keyword)]
+            if ["initial", "unset"]
+                .iter()
+                .any(|value| keyword.eq_ignore_ascii_case(value)) =>
+        {
+            Some(ParsedLayer::Color(Color(0, 0, 0, 0)))
+        }
 
-    if let CssValue::Function(fn_name, args) = v
-        && fn_name.eq_ignore_ascii_case("url")
-    {
-        let source = args.iter().flatten().find_map(|value| match value {
-            CssValue::String(source) => Some(source.clone()),
-            CssValue::Keyword(source) => Some(source.to_string()),
-            _ => None,
-        })?;
-        return Some(ParsedLayer::Image(BackgroundLayer {
-            image: Some(BackgroundImage::Image {
-                source,
-                image: None,
-            }),
-            position: Default::default(),
-            size: Default::default(),
-            repeat: Default::default(),
-        }));
-    }
+        separated_css_values_pat![Number(0.0)] => Some(ParsedLayer::Color(Color(0, 0, 0, 0))),
 
-    // Only color-shaped values should reach the color resolver.
-    let is_color_value = matches!(v, CssValue::Color(_))
-        || matches!(
-            v,
-            CssValue::Function(function, _)
-                if matches!(
-                    function.as_str(),
-                    "rgb" | "rgba" | "hsl" | "hsla" | "light-dark" | "color-mix"
-                )
-        )
-        || matches!(
-            v,
-            CssValue::Keyword(keyword)
-                if !matches!(
-                    keyword.to_ascii_lowercase().as_str(),
-                    "none"
-                        | "repeat"
-                        | "repeat-x"
-                        | "repeat-y"
-                        | "no-repeat"
-                        | "space"
-                        | "round"
-                        | "scroll"
-                        | "fixed"
-                        | "local"
-                        | "left"
-                        | "right"
-                        | "top"
-                        | "bottom"
-                        | "center"
-                        | "cover"
-                        | "contain"
-                        | "auto"
-                        | "border-box"
-                        | "padding-box"
-                        | "content-box"
-                        | "/"
-                )
-        );
-    if is_color_value {
-        return resolve_css_color(name, v, color_scheme).map(ParsedLayer::Color);
-    }
+        // Gradients.
+        separated_css_values_pat![Function(fn_name, args)]
+            if matches!(
+                fn_name.as_str(),
+                "linear-gradient"
+                    | "repeating-linear-gradient"
+                    | "radial-gradient"
+                    | "repeating-radial-gradient"
+                    | "conic-gradient"
+                    | "repeating-conic-gradient"
+            ) =>
+        {
+            Some(ParsedLayer::Image(BackgroundLayer {
+                image: Some(BackgroundImage::Gradient(parse_gradient(
+                    fn_name,
+                    args,
+                    text_style,
+                    text_flow_style,
+                    color_scheme,
+                )?)),
+                position: Default::default(),
+                size: Default::default(),
+                repeat: Default::default(),
+            }))
+        }
 
-    None
+        // URL images.
+        separated_css_values_pat![Function(fn_name, args)]
+            if fn_name.eq_ignore_ascii_case("url") =>
+        {
+            let source = args.iter().find_map(|value| match value {
+                CssValue::String(source) => Some(source.clone()),
+                CssValue::Keyword(source) => Some(source.to_string()),
+                _ => None,
+            })?;
+
+            Some(ParsedLayer::Image(BackgroundLayer {
+                image: Some(BackgroundImage::Image {
+                    source,
+                    image: None,
+                }),
+                position: Default::default(),
+                size: Default::default(),
+                repeat: Default::default(),
+            }))
+        }
+
+        // Color keywords.
+        separated_css_values_pat![Keyword(keyword)]
+            if !matches!(
+                keyword.to_ascii_lowercase().as_str(),
+                "none"
+                    | "repeat"
+                    | "repeat-x"
+                    | "repeat-y"
+                    | "no-repeat"
+                    | "space"
+                    | "round"
+                    | "scroll"
+                    | "fixed"
+                    | "local"
+                    | "left"
+                    | "right"
+                    | "top"
+                    | "bottom"
+                    | "center"
+                    | "cover"
+                    | "contain"
+                    | "auto"
+                    | "border-box"
+                    | "padding-box"
+                    | "content-box"
+                    | "/"
+            ) =>
+        {
+            resolve_css_color(name, &v[0].value, color_scheme).map(ParsedLayer::Color)
+        }
+
+        _ if v.len() == 1 && could_be_css_color(&v[0].value) => {
+            resolve_css_color(name, &v[0].value, color_scheme).map(ParsedLayer::Color)
+        }
+
+        _ => None,
+    }
 }
 
 pub fn parse_gradient(
     fn_name: &str,
-    args: &[Vec<CssValue>],
+    args: &SeparatedCssValues,
     text_style: &TextStyle,
     text_flow_style: &TextFlowStyle,
     color_scheme: ColorScheme,
 ) -> Option<Gradient> {
     match fn_name {
-        "linear-gradient" | "repeating-linear-gradient" => {
-            parse_linear_gradient(args, text_style, text_flow_style, color_scheme)
-        }
-        "radial-gradient" | "repeating-radial-gradient" => {
-            parse_radial_gradient(args, text_style, text_flow_style, color_scheme)
-        }
-        "conic-gradient" | "repeating-conic-gradient" => {
-            parse_conic_gradient(args, text_style, text_flow_style, color_scheme)
-        }
+        "linear-gradient" | "repeating-linear-gradient" => parse_linear_gradient(
+            args.comma_groups(),
+            text_style,
+            text_flow_style,
+            color_scheme,
+        ),
+        "radial-gradient" | "repeating-radial-gradient" => parse_radial_gradient(
+            args.comma_groups(),
+            text_style,
+            text_flow_style,
+            color_scheme,
+        ),
+        "conic-gradient" | "repeating-conic-gradient" => parse_conic_gradient(
+            args.comma_groups(),
+            text_style,
+            text_flow_style,
+            color_scheme,
+        ),
         _ => None,
     }
 }
 
-fn parse_linear_gradient(
-    args: &[Vec<CssValue>],
+fn parse_linear_gradient<'a>(
+    args: impl Iterator<Item = &'a [SeparatedCssValue]>,
     text_style: &TextStyle,
     text_flow_style: &TextFlowStyle,
     color_scheme: ColorScheme,
 ) -> Option<Gradient> {
+    let mut args = args.peekable();
     // Optional leading direction group: `<angle>` or `to <side-or-corner>`,
     // taken only when it makes up the whole group; otherwise it is a stop.
-    let direction = args.first().and_then(|group| {
+    let direction = args.peek().and_then(|&group| {
         let (consumed, angle) = parse_linear_direction(group);
         match angle {
             Some(angle) if consumed == group.len() => Some(angle),
             _ => None,
         }
     });
-    let stop_start = if direction.is_some() { 1 } else { 0 };
+    if direction.is_some() {
+        args.next();
+    }
 
-    let stops = parse_color_stops(
-        &args[stop_start..],
-        text_style,
-        text_flow_style,
-        color_scheme,
-    )?;
+    let stops = parse_color_stops(args, text_style, text_flow_style, color_scheme)?;
     Some(Gradient {
         kind: GradientKind::Linear {
             angle: direction.unwrap_or(180.0),
@@ -899,8 +917,9 @@ fn parse_linear_gradient(
 /// Returns `(consumed, angle_in_degrees)` where `angle` is `None` when no
 /// direction is present (the caller should default to `180deg`). Only the
 /// prelude portion is consumed; color stops must follow.
-fn parse_linear_direction(args: &[CssValue]) -> (usize, Option<f32>) {
-    let Some(first) = args.first() else {
+fn parse_linear_direction(args: &[SeparatedCssValue]) -> (usize, Option<f32>) {
+    let items = args;
+    let Some(first) = items.first().map(|item| &item.value) else {
         return (0, None);
     };
 
@@ -920,8 +939,8 @@ fn parse_linear_direction(args: &[CssValue]) -> (usize, Option<f32>) {
     // Consume the following side keywords (case-insensitive), up to two.
     let mut sides: Vec<&'static str> = Vec::new();
     let mut idx = 1;
-    while idx < args.len() && sides.len() < 2 {
-        let CssValue::Keyword(k) = &args[idx] else {
+    while idx < items.len() && sides.len() < 2 {
+        let CssValue::Keyword(k) = &items[idx].value else {
             break;
         };
         let side = match k.to_ascii_lowercase().as_str() {
@@ -968,10 +987,11 @@ fn parse_linear_direction(args: &[CssValue]) -> (usize, Option<f32>) {
 /// Only the two-percentage (ellipse) form is representable here; mixed lengths
 /// and single-length circle radii yield `None` and reject the gradient.
 fn parse_explicit_radial_size(
-    args: &[CssValue],
+    args: &[SeparatedCssValue],
 ) -> Option<(usize, RadialSizeKind, Option<RadialShape>)> {
+    let items = args;
     let (CssValue::Length(rx, Unit::Percent), CssValue::Length(ry, Unit::Percent)) =
-        (args.first()?, args.get(1)?)
+        (&items.first()?.value, &items.get(1)?.value)
     else {
         return None;
     };
@@ -991,7 +1011,11 @@ fn parse_explicit_radial_size(
 /// The radial-gradient prelude — `[<ending-shape> || <size>]? [at <position>]?` —
 /// as a single comma group. `None` means the group is not (fully) a prelude,
 /// in which case the caller treats it as a color stop.
-fn parse_radial_prelude(group: &[CssValue]) -> Option<(RadialShape, RadialSizeKind, (f32, f32))> {
+fn parse_radial_prelude(
+    group: &[SeparatedCssValue],
+    font_size: f32,
+) -> Option<(RadialShape, RadialSizeKind, (f32, f32))> {
+    let items = group;
     let mut shape = RadialShape::Ellipse;
     let mut size = RadialSizeKind::default();
     let mut position = (0.5, 0.5);
@@ -1002,15 +1026,18 @@ fn parse_radial_prelude(group: &[CssValue]) -> Option<(RadialShape, RadialSizeKi
     // Consume the shape and size (in any order, case-insensitively) before a
     // possible "at <position>" clause. At most one shape and one size are valid;
     // duplicates are rejected.
-    while idx < group.len() {
+    while idx < items.len() {
         // Explicit size (`<length-percentage>`): the size may precede the shape
         // keyword (e.g. `30% 50% ellipse`), so consume it here too.
-        if matches!(&group[idx], CssValue::Length(_, Unit::Percent | Unit::Px)) {
+        if matches!(
+            &items[idx].value,
+            CssValue::Length(_, Unit::Percent | Unit::Px)
+        ) {
             if size_seen {
                 return None;
             }
             let (consumed, parsed_size, inferred_shape) =
-                parse_explicit_radial_size(&group[idx..])?;
+                parse_explicit_radial_size(&items[idx..])?;
             size = parsed_size;
             size_seen = true;
             if let Some(shape_hint) = inferred_shape {
@@ -1027,7 +1054,7 @@ fn parse_radial_prelude(group: &[CssValue]) -> Option<(RadialShape, RadialSizeKi
             idx += consumed;
             continue;
         }
-        let CssValue::Keyword(k) = &group[idx] else {
+        let CssValue::Keyword(k) = &items[idx].value else {
             break;
         };
         match k.to_ascii_lowercase().as_str() {
@@ -1084,11 +1111,11 @@ fn parse_radial_prelude(group: &[CssValue]) -> Option<(RadialShape, RadialSizeKi
     }
 
     // Optional "at <position>".
-    if idx < group.len()
-        && let CssValue::Keyword(k) = &group[idx]
+    if idx < items.len()
+        && let CssValue::Keyword(k) = &items[idx].value
         && k.eq_ignore_ascii_case("at")
     {
-        let (consumed, parsed) = parse_gradient_position(&group[idx + 1..])?;
+        let (consumed, parsed) = parse_gradient_position(&items[idx + 1..], font_size)?;
         if consumed == 0 {
             return None;
         }
@@ -1098,29 +1125,29 @@ fn parse_radial_prelude(group: &[CssValue]) -> Option<(RadialShape, RadialSizeKi
 
     // A group is a prelude only when it starts with (and is fully consumed
     // by) shape/size/`at` clauses; anything else is a color stop.
-    if idx == 0 || idx != group.len() {
+    if idx == 0 || idx != items.len() {
         return None;
     }
     Some((shape, size, position))
 }
 
-fn parse_radial_gradient(
-    args: &[Vec<CssValue>],
+fn parse_radial_gradient<'a>(
+    args: impl Iterator<Item = &'a [SeparatedCssValue]>,
     text_style: &TextStyle,
     text_flow_style: &TextFlowStyle,
     color_scheme: ColorScheme,
 ) -> Option<Gradient> {
-    let prelude = args.first().and_then(|group| parse_radial_prelude(group));
-    let stop_start = if prelude.is_some() { 1 } else { 0 };
+    let mut args = args.peekable();
+    let prelude = args
+        .peek()
+        .and_then(|&group| parse_radial_prelude(group, text_flow_style.font_size));
+    if prelude.is_some() {
+        args.next();
+    }
     let (shape, size, position) =
         prelude.unwrap_or_else(|| (RadialShape::Ellipse, RadialSizeKind::default(), (0.5, 0.5)));
 
-    let stops = parse_color_stops(
-        &args[stop_start..],
-        text_style,
-        text_flow_style,
-        color_scheme,
-    )?;
+    let stops = parse_color_stops(args, text_style, text_flow_style, color_scheme)?;
     Some(Gradient {
         kind: GradientKind::Radial {
             shape,
@@ -1132,91 +1159,47 @@ fn parse_radial_gradient(
     })
 }
 
-/// Parse a CSS `<position>` (as used by radial/conic `at`) into normalized
-/// `(x, y)` fractions. Handles the single/two keyword and corner forms plus a
-/// bare `<percentage>` value, ignoring keyword case.
-///
-/// Returns `(consumed, (x, y))`; `None` when no valid position is present.
-/// Percentage/length offsets alongside a keyword (e.g. `at left 10px`) are not
-/// representable and yield `None` (the caller rejects the gradient). The second
-/// value may be absent when the position ends its group.
-fn parse_gradient_position(args: &[CssValue]) -> Option<(usize, (f32, f32))> {
-    // `(coordinate, is_vertical)` for a side keyword.
-    fn keyword_axis(kw: &str) -> Option<(f32, bool)> {
-        match kw {
-            "left" => Some((0.0, false)),
-            "right" => Some((1.0, false)),
-            "top" => Some((0.0, true)),
-            "bottom" => Some((1.0, true)),
-            _ => None,
-        }
-    }
-    fn percent_fraction(v: &CssValue) -> Option<f32> {
-        match v {
-            CssValue::Length(value, Unit::Percent) => Some(*value / 100.0),
-            _ => None,
-        }
-    }
-
-    let k0 = args.first()?;
-
-    // A bare <length-percentage>. One value means x with y centered;
-    // two values are (x, y) horizontal-then-vertical.
-    if let Some(x) = percent_fraction(k0) {
-        if let Some(y) = args.get(1).and_then(percent_fraction) {
-            return Some((2, (x, y)));
-        }
-        return Some((1, (x, 0.5)));
-    }
-
-    let CssValue::Keyword(k0) = k0 else {
+/// Parse a generic `<position>` (as used by radial/conic `at`) into
+/// normalized `(x, y)` fractions. Returns `(consumed, (x, y))`; lengths and
+/// other values that need the gradient box are not representable and yield
+/// `None`.
+fn parse_gradient_position(
+    args: &[SeparatedCssValue],
+    font_size: f32,
+) -> Option<(usize, (f32, f32))> {
+    let items = args;
+    if items.is_empty() {
         return None;
-    };
-    let k0 = k0.to_ascii_lowercase();
-
-    // center + optional bare percent → (0.5, y) or (0.5, 0.5).
-    if k0 == "center" {
-        if let Some(y) = args.get(1).and_then(percent_fraction) {
-            return Some((2, (0.5, y)));
-        }
-        return Some((1, (0.5, 0.5)));
     }
-
-    let (v0, is_v0) = keyword_axis(&k0)?;
-
-    // keyword + bare <length-percentage> → perpendicular axis.
-    if let Some(y) = args.get(1).and_then(percent_fraction) {
-        return if is_v0 {
-            Some((2, (y, v0))) // k0 vertical, percentage is horizontal
-        } else {
-            Some((2, (v0, y))) // k0 horizontal, percentage is vertical
-        };
-    }
-
-    // Two keywords forming a corner (one horizontal, one vertical).
-    if let Some(CssValue::Keyword(k1)) = args.get(1) {
-        let k1 = k1.to_ascii_lowercase();
-        if let Some((v1, is_v1)) = keyword_axis(&k1)
-            && is_v0 != is_v1
-        {
-            return if is_v0 {
-                Some((2, (v1, v0))) // k0 vertical (y), k1 horizontal (x)
-            } else {
-                Some((2, (v0, v1)))
-            };
-        }
-    }
-
-    // Single side keyword.
-    Some(if is_v0 {
-        (1, (0.5, v0))
-    } else {
-        (1, (v0, 0.5))
-    })
+    let position = parse_generic_position(args, font_size)?;
+    Some((
+        items.len(),
+        (
+            gradient_position_axis(position.x)?,
+            gradient_position_axis(position.y)?,
+        ),
+    ))
 }
 
-fn parse_color_stops(
-    args: &[Vec<CssValue>],
+fn gradient_position_axis(axis: BackgroundPositionAxis) -> Option<f32> {
+    let (base, sign, offset) = match axis {
+        BackgroundPositionAxis::Start(offset)
+        | BackgroundPositionAxis::StartFromPositioningArea(offset) => (0.0, 1.0, offset),
+        BackgroundPositionAxis::Center => return Some(0.5),
+        BackgroundPositionAxis::End(offset) => (1.0, -1.0, offset),
+    };
+    let fraction = match offset {
+        BackgroundOffset::Zero => 0.0,
+        BackgroundOffset::Length(px) if px == 0.0 => 0.0,
+        BackgroundOffset::Percent(fraction) => fraction,
+        BackgroundOffset::Calc { fraction, px } if px == 0.0 => fraction,
+        _ => return None,
+    };
+    Some(base + sign * fraction)
+}
+
+fn parse_color_stops<'a>(
+    args: impl Iterator<Item = &'a [SeparatedCssValue]>,
     text_style: &TextStyle,
     text_flow_style: &TextFlowStyle,
     color_scheme: ColorScheme,
@@ -1224,19 +1207,21 @@ fn parse_color_stops(
     let mut stops = Vec::new();
 
     for group in args {
-        let (first, rest) = group.split_first()?;
-        let color = match first {
+        let items = group;
+        let (first, rest) = items.split_first()?;
+        let color = match &first.value {
             CssValue::Keyword(kw) if kw.eq_ignore_ascii_case("currentColor") => text_style.color,
-            _ => resolve_css_color("gradient", first, color_scheme)?,
+            _ => resolve_css_color("gradient", &first.value, color_scheme)?,
         };
 
         // Consume up to two position lengths (a double-position stop is
         // equivalent to two stops at the same color).
         let mut positions: Vec<f32> = Vec::new();
-        for value in rest {
+        for item in rest {
             if positions.len() == 2 {
                 return None;
             }
+            let value = &item.value;
             // Absolute lengths (px/vw/vh/…) cannot be resolved without the
             // gradient box; they are dropped here and treated as auto stops.
             if matches!(
@@ -1278,16 +1263,17 @@ fn parse_color_stops(
 /// The conic-gradient prelude — `from <angle>? && at <position>?` — as a
 /// single comma group. `None` means the group is not (fully) a prelude, in
 /// which case the caller treats it as a color stop.
-fn parse_conic_prelude(group: &[CssValue]) -> Option<(f32, (f32, f32))> {
+fn parse_conic_prelude(group: &[SeparatedCssValue], font_size: f32) -> Option<(f32, (f32, f32))> {
+    let items = group;
     let mut angle = 0.0;
     let mut position = (0.5, 0.5);
     let mut idx = 0;
 
     // Optional `from <angle>`
-    if let Some(CssValue::Keyword(k)) = group.get(idx)
+    if let Some(CssValue::Keyword(k)) = items.get(idx).map(|item| &item.value)
         && k.eq_ignore_ascii_case("from")
     {
-        match group.get(idx + 1) {
+        match items.get(idx + 1).map(|item| &item.value) {
             Some(CssValue::Length(v, Unit::Deg)) => {
                 angle = *v;
                 idx += 2;
@@ -1297,10 +1283,10 @@ fn parse_conic_prelude(group: &[CssValue]) -> Option<(f32, (f32, f32))> {
     }
 
     // Optional `at <position>`
-    if let Some(CssValue::Keyword(k)) = group.get(idx)
+    if let Some(CssValue::Keyword(k)) = items.get(idx).map(|item| &item.value)
         && k.eq_ignore_ascii_case("at")
     {
-        let (consumed, parsed) = parse_gradient_position(&group[idx + 1..])?;
+        let (consumed, parsed) = parse_gradient_position(&items[idx + 1..], font_size)?;
         if consumed == 0 {
             return None;
         }
@@ -1310,28 +1296,28 @@ fn parse_conic_prelude(group: &[CssValue]) -> Option<(f32, (f32, f32))> {
 
     // A group is a prelude only when it starts with (and is fully consumed
     // by) a `from`/`at` clause; anything else is a color stop.
-    if idx == 0 || idx != group.len() {
+    if idx == 0 || idx != items.len() {
         return None;
     }
     Some((angle, position))
 }
 
-fn parse_conic_gradient(
-    args: &[Vec<CssValue>],
+fn parse_conic_gradient<'a>(
+    args: impl Iterator<Item = &'a [SeparatedCssValue]>,
     text_style: &TextStyle,
     text_flow_style: &TextFlowStyle,
     color_scheme: ColorScheme,
 ) -> Option<Gradient> {
-    let prelude = args.first().and_then(|group| parse_conic_prelude(group));
-    let stop_start = if prelude.is_some() { 1 } else { 0 };
+    let mut args = args.peekable();
+    let prelude = args
+        .peek()
+        .and_then(|&group| parse_conic_prelude(group, text_flow_style.font_size));
+    if prelude.is_some() {
+        args.next();
+    }
     let (angle, position) = prelude.unwrap_or((0.0, (0.5, 0.5)));
 
-    let stops = parse_color_stops(
-        &args[stop_start..],
-        text_style,
-        text_flow_style,
-        color_scheme,
-    )?;
+    let stops = parse_color_stops(args, text_style, text_flow_style, color_scheme)?;
     Some(Gradient {
         kind: GradientKind::Conic { angle, position },
         stops,
@@ -1347,14 +1333,10 @@ fn resolve_gradient_position(value: &CssValue, text_flow_style: &TextFlowStyle) 
         CssValue::Length(v, Unit::Percent) => Some(*v / 100.0),
         CssValue::Length(v, Unit::Deg) => Some(*v / 360.0),
         CssValue::Number(0.0) => Some(0.0),
-        // calc()/min()/max()/clamp()/round() and other math functions reduce to a
-        // Length via the shared resolver, then to a gradient fraction.
-        CssValue::Function(fn_name, args)
-            if matches!(fn_name.as_str(), "calc" | "min" | "max" | "clamp" | "round") =>
-        {
-            let value = CssValue::Function(fn_name.clone(), args.clone());
-            let length =
-                resolve_css_len("gradient", std::slice::from_ref(&value), text_flow_style)?;
+        // Math functions reduce to a Length via the shared resolver, then to a
+        // gradient fraction.
+        CssValue::Function(_, _) if could_be_css_length(value) => {
+            let length = resolve_css_len("gradient", value, text_flow_style)?;
             length_to_fraction(&length)
         }
         _ => None,

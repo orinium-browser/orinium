@@ -2075,11 +2075,7 @@ mod tests {
             176.0
         );
         assert_eq!(
-            resolve_background_axis(
-                400.0,
-                height,
-                BackgroundPositionAxis::Center(BackgroundOffset::Zero),
-            ),
+            resolve_background_axis(400.0, height, BackgroundPositionAxis::Center,),
             37.5
         );
     }

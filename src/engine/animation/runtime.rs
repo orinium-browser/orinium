@@ -7,7 +7,7 @@ use crate::engine::animation::types::{
     AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationSpec, Easing,
     IterationCount, KeyframesRule, TransitionSpec,
 };
-use crate::engine::css::values::CssValue;
+use crate::engine::css::values::SeparatedCssValues;
 use crate::engine::layouter::css_resolver::KeyframesRegistry;
 use crate::engine::layouter::dom_snapshot::NodeId;
 use crate::engine::layouter::types::ColorScheme;
@@ -18,7 +18,7 @@ pub struct ElementAnimationState {
     pub transitions: Vec<TransitionSpec>,
     pub animations: Vec<AnimationSpec>,
     /// Current base (non-animated) values for animatable properties.
-    pub base_values: HashMap<String, CssValue>,
+    pub base_values: HashMap<String, SeparatedCssValues>,
 }
 
 pub type AnimationInputs = HashMap<NodeId, ElementAnimationState>;
@@ -26,8 +26,8 @@ pub type AnimationInputs = HashMap<NodeId, ElementAnimationState>;
 #[derive(Debug, Clone)]
 struct TransitionInstance {
     _property: String,
-    from: CssValue,
-    to: CssValue,
+    from: SeparatedCssValues,
+    to: SeparatedCssValues,
     start_ms: f64,
     duration_ms: f64,
     delay_ms: f64,
@@ -46,7 +46,7 @@ struct AnimationInstance {
 struct ElementRuntimeState {
     transitions: HashMap<String, TransitionInstance>,
     animations: Vec<AnimationInstance>,
-    prev_base: HashMap<String, CssValue>,
+    prev_base: HashMap<String, SeparatedCssValues>,
     prev_animation_specs: Vec<AnimationSpec>,
 }
 
@@ -57,7 +57,7 @@ pub struct AnimationRuntime {
 
 #[derive(Debug, Clone, Default)]
 pub struct SampleResult {
-    pub overrides: HashMap<NodeId, HashMap<String, CssValue>>,
+    pub overrides: HashMap<NodeId, HashMap<String, SeparatedCssValues>>,
     pub active: bool,
     pub dirty: bool,
 }
@@ -85,7 +85,7 @@ impl AnimationRuntime {
             return SampleResult::default();
         }
 
-        let mut overrides: HashMap<NodeId, HashMap<String, CssValue>> = HashMap::new();
+        let mut overrides: HashMap<NodeId, HashMap<String, SeparatedCssValues>> = HashMap::new();
         let mut active = false;
 
         // Remove elements no longer present.
@@ -93,7 +93,7 @@ impl AnimationRuntime {
 
         for (node_id, input) in inputs {
             let state = self.elements.entry(*node_id).or_default();
-            let mut node_overrides: HashMap<String, CssValue> = HashMap::new();
+            let mut node_overrides: HashMap<String, SeparatedCssValues> = HashMap::new();
             let first_seen = state.prev_base.is_empty()
                 && state.transitions.is_empty()
                 && state.animations.is_empty()
@@ -238,7 +238,7 @@ fn sample_transition_value(
     inst: &TransitionInstance,
     now_ms: f64,
     color_scheme: ColorScheme,
-) -> Option<CssValue> {
+) -> Option<SeparatedCssValues> {
     let start = inst.start_ms + inst.delay_ms;
     if now_ms < start {
         return None;
@@ -266,7 +266,7 @@ fn sample_animation(
     rule: &KeyframesRule,
     now_ms: f64,
     color_scheme: ColorScheme,
-) -> Option<(bool, HashMap<String, CssValue>)> {
+) -> Option<(bool, HashMap<String, SeparatedCssValues>)> {
     let spec = &inst.spec;
     if spec.play_state == AnimationPlayState::Paused {
         // Paused 状態では進捗を固定。初回は現在時刻から進捗を計算し保存、
@@ -469,7 +469,7 @@ fn sample_keyframes(
     _iteration: u32,
     easing: Easing,
     color_scheme: ColorScheme,
-) -> HashMap<String, CssValue> {
+) -> HashMap<String, SeparatedCssValues> {
     let mut stops = rule.stops.clone();
     if stops.is_empty() {
         return HashMap::new();
@@ -494,7 +494,7 @@ fn sample_keyframes(
     let p = progress.clamp(0.0, 1.0);
     for prop in props {
         // Gather stops that define this property, sorted by offset
-        let prop_stops: Vec<(f32, CssValue)> = stops
+        let prop_stops: Vec<(f32, SeparatedCssValues)> = stops
             .iter()
             .filter_map(|s| {
                 s.declarations
@@ -551,14 +551,25 @@ mod tests {
         AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationSpec, Easing,
         IterationCount, KeyframeStop, KeyframesRule, TransitionSpec,
     };
-    use crate::engine::css::values::{CssValue, Unit};
+    use crate::engine::css::values::{CssValue, SeparatedCssValues, Unit};
     use crate::engine::layouter::css_resolver::KeyframesRegistry;
     use crate::engine::layouter::dom_snapshot::NodeId;
     use crate::engine::layouter::types::ColorScheme;
 
+    fn overridden_value<'a>(
+        result: &'a super::SampleResult,
+        node: NodeId,
+        property: &str,
+    ) -> Option<&'a CssValue> {
+        result.overrides.get(&node)?.get(property)?.try_as_single()
+    }
+
     fn inputs_with_opacity(node: NodeId, opacity: f32, transition: bool) -> AnimationInputs {
         let mut base = HashMap::new();
-        base.insert("opacity".to_string(), CssValue::Number(opacity));
+        base.insert(
+            "opacity".to_string(),
+            SeparatedCssValues::single(CssValue::Number(opacity)),
+        );
         let transitions = if transition {
             vec![TransitionSpec {
                 property: "opacity".to_string(),
@@ -601,7 +612,7 @@ mod tests {
             ColorScheme::Light,
         );
         assert!(res.active || res.dirty);
-        if let Some(CssValue::Number(v)) = res.overrides.get(&node).and_then(|m| m.get("opacity")) {
+        if let Some(CssValue::Number(v)) = overridden_value(&res, node, "opacity") {
             assert!(*v >= 0.0 && *v <= 1.0);
         }
     }
@@ -641,11 +652,17 @@ mod tests {
                 stops: vec![
                     KeyframeStop {
                         offset: 0.0,
-                        declarations: vec![("opacity".into(), CssValue::Number(0.0))],
+                        declarations: vec![(
+                            "opacity".into(),
+                            SeparatedCssValues::single(CssValue::Number(0.0)),
+                        )],
                     },
                     KeyframeStop {
                         offset: 1.0,
-                        declarations: vec![("opacity".into(), CssValue::Number(1.0))],
+                        declarations: vec![(
+                            "opacity".into(),
+                            SeparatedCssValues::single(CssValue::Number(1.0)),
+                        )],
                     },
                 ],
             },
@@ -671,11 +688,7 @@ mod tests {
         let r0 = rt.sample(0.0, true, &map, &kf, ColorScheme::Light);
         assert!(r0.active);
         let r1 = rt.sample(50.0, true, &map, &kf, ColorScheme::Light);
-        let v = r1
-            .overrides
-            .get(&node)
-            .and_then(|m| m.get("opacity"))
-            .cloned();
+        let v = overridden_value(&r1, node, "opacity").cloned();
         match v {
             Some(CssValue::Number(n)) => assert!(n > 0.0 && n < 1.0, "got {n}"),
             other => panic!("unexpected {other:?}"),
@@ -694,11 +707,17 @@ mod tests {
                 stops: vec![
                     KeyframeStop {
                         offset: 0.0,
-                        declarations: vec![("opacity".into(), CssValue::Number(0.0))],
+                        declarations: vec![(
+                            "opacity".into(),
+                            SeparatedCssValues::single(CssValue::Number(0.0)),
+                        )],
                     },
                     KeyframeStop {
                         offset: 1.0,
-                        declarations: vec![("opacity".into(), CssValue::Number(1.0))],
+                        declarations: vec![(
+                            "opacity".into(),
+                            SeparatedCssValues::single(CssValue::Number(1.0)),
+                        )],
                     },
                 ],
             },
@@ -723,11 +742,7 @@ mod tests {
         );
         let _ = rt.sample(0.0, true, &map, &kf, ColorScheme::Light);
         let r_end = rt.sample(150.0, true, &map, &kf, ColorScheme::Light);
-        let v = r_end
-            .overrides
-            .get(&node)
-            .and_then(|m| m.get("opacity"))
-            .cloned();
+        let v = overridden_value(&r_end, node, "opacity").cloned();
         assert_eq!(v, Some(CssValue::Number(1.0)));
     }
 
@@ -737,7 +752,10 @@ mod tests {
         let node = 4u32;
         let kf = KeyframesRegistry::new();
         let mut base0 = HashMap::new();
-        base0.insert("opacity".to_string(), CssValue::Number(0.0));
+        base0.insert(
+            "opacity".to_string(),
+            SeparatedCssValues::single(CssValue::Number(0.0)),
+        );
         let mut map0 = AnimationInputs::new();
         map0.insert(
             node,
@@ -755,7 +773,10 @@ mod tests {
         let _ = rt.sample(0.0, true, &map0, &kf, ColorScheme::Light);
 
         let mut base1 = HashMap::new();
-        base1.insert("opacity".to_string(), CssValue::Number(1.0));
+        base1.insert(
+            "opacity".to_string(),
+            SeparatedCssValues::single(CssValue::Number(1.0)),
+        );
         let mut map1 = AnimationInputs::new();
         map1.insert(
             node,
@@ -774,7 +795,7 @@ mod tests {
         let _ = rt.sample(50.0, true, &map1, &kf, ColorScheme::Light);
         let res = rt.sample(100.0, true, &map1, &kf, ColorScheme::Light);
         assert!(res.active || res.dirty);
-        if let Some(CssValue::Number(v)) = res.overrides.get(&node).and_then(|m| m.get("opacity")) {
+        if let Some(CssValue::Number(v)) = overridden_value(&res, node, "opacity") {
             assert!(*v > 0.0 && *v < 1.0, "expected mid transition, got {v}");
         } else {
             panic!("expected opacity override");
@@ -795,20 +816,20 @@ mod tests {
                         offset: 0.0,
                         declarations: vec![(
                             "transform".into(),
-                            CssValue::Function(
+                            SeparatedCssValues::single(CssValue::Function(
                                 "rotate".into(),
-                                vec![vec![CssValue::Length(0.0, Unit::Deg)]],
-                            ),
+                                SeparatedCssValues::single(CssValue::Length(0.0, Unit::Deg)),
+                            )),
                         )],
                     },
                     KeyframeStop {
                         offset: 1.0,
                         declarations: vec![(
                             "transform".into(),
-                            CssValue::Function(
+                            SeparatedCssValues::single(CssValue::Function(
                                 "rotate".into(),
-                                vec![vec![CssValue::Length(360.0, Unit::Deg)]],
-                            ),
+                                SeparatedCssValues::single(CssValue::Length(360.0, Unit::Deg)),
+                            )),
                         )],
                     },
                 ],
@@ -834,17 +855,13 @@ mod tests {
         );
         let _ = rt.sample(0.0, true, &map, &kf, ColorScheme::Light);
         let r_mid = rt.sample(50.0, true, &map, &kf, ColorScheme::Light);
-        let v = r_mid
-            .overrides
-            .get(&node)
-            .and_then(|m| m.get("transform"))
-            .cloned();
+        let v = overridden_value(&r_mid, node, "transform").cloned();
         match v {
             Some(CssValue::Function(name, args)) if name == "rotate" => {
-                let CssValue::Length(deg, Unit::Deg) = args[0][0] else {
+                let Some(CssValue::Length(deg, Unit::Deg)) = args.first() else {
                     panic!("expected Length deg, got {args:?}")
                 };
-                assert!((deg - 180.0).abs() < 1e-4, "expected 180deg, got {deg}");
+                assert!((*deg - 180.0).abs() < 1e-4, "expected 180deg, got {deg}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -864,26 +881,26 @@ mod tests {
                         offset: 0.0,
                         declarations: vec![(
                             "transform".into(),
-                            CssValue::Function(
+                            SeparatedCssValues::single(CssValue::Function(
                                 "translate".into(),
-                                vec![vec![
+                                SeparatedCssValues::space(vec![
                                     CssValue::Length(0.0, Unit::Px),
                                     CssValue::Length(0.0, Unit::Px),
-                                ]],
-                            ),
+                                ]),
+                            )),
                         )],
                     },
                     KeyframeStop {
                         offset: 1.0,
                         declarations: vec![(
                             "transform".into(),
-                            CssValue::Function(
+                            SeparatedCssValues::single(CssValue::Function(
                                 "translate".into(),
-                                vec![vec![
+                                SeparatedCssValues::space(vec![
                                     CssValue::Length(200.0, Unit::Px),
                                     CssValue::Length(100.0, Unit::Px),
-                                ]],
-                            ),
+                                ]),
+                            )),
                         )],
                     },
                 ],
@@ -909,22 +926,18 @@ mod tests {
         );
         let _ = rt.sample(0.0, true, &map, &kf, ColorScheme::Light);
         let r_mid = rt.sample(50.0, true, &map, &kf, ColorScheme::Light);
-        let v = r_mid
-            .overrides
-            .get(&node)
-            .and_then(|m| m.get("transform"))
-            .cloned();
+        let v = overridden_value(&r_mid, node, "transform").cloned();
         match v {
             Some(CssValue::Function(name, args)) if name == "translate" => {
-                assert_eq!(args.len(), 1);
-                let CssValue::Length(x, Unit::Px) = args[0][0] else {
+                assert_eq!(args.len(), 2);
+                let Some(CssValue::Length(x, Unit::Px)) = args.get(0) else {
                     panic!("expected Length px, got {args:?}")
                 };
-                let CssValue::Length(y, Unit::Px) = args[0][1] else {
+                let Some(CssValue::Length(y, Unit::Px)) = args.get(1) else {
                     panic!("expected Length px, got {args:?}")
                 };
-                assert!((x - 100.0).abs() < 1e-4, "expected 100px, got {x}");
-                assert!((y - 50.0).abs() < 1e-4, "expected 50px, got {y}");
+                assert!((*x - 100.0).abs() < 1e-4, "expected 100px, got {x}");
+                assert!((*y - 50.0).abs() < 1e-4, "expected 50px, got {y}");
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -942,11 +955,17 @@ mod tests {
                 stops: vec![
                     KeyframeStop {
                         offset: 0.0,
-                        declarations: vec![("opacity".into(), CssValue::Number(0.0))],
+                        declarations: vec![(
+                            "opacity".into(),
+                            SeparatedCssValues::single(CssValue::Number(0.0)),
+                        )],
                     },
                     KeyframeStop {
                         offset: 1.0,
-                        declarations: vec![("opacity".into(), CssValue::Number(1.0))],
+                        declarations: vec![(
+                            "opacity".into(),
+                            SeparatedCssValues::single(CssValue::Number(1.0)),
+                        )],
                     },
                 ],
             },
@@ -974,11 +993,11 @@ mod tests {
         let r1 = rt.sample(50.0, true, &map, &kf, ColorScheme::Light);
         // mid second iteration (reversed) -> decreasing
         let r2 = rt.sample(150.0, true, &map, &kf, ColorScheme::Light);
-        let v1 = match r1.overrides.get(&node).and_then(|m| m.get("opacity")) {
+        let v1 = match overridden_value(&r1, node, "opacity") {
             Some(CssValue::Number(v)) => *v,
             other => panic!("unexpected {other:?}"),
         };
-        let v2 = match r2.overrides.get(&node).and_then(|m| m.get("opacity")) {
+        let v2 = match overridden_value(&r2, node, "opacity") {
             Some(CssValue::Number(v)) => *v,
             other => panic!("unexpected {other:?}"),
         };
@@ -999,11 +1018,17 @@ mod tests {
                 stops: vec![
                     KeyframeStop {
                         offset: 0.0,
-                        declarations: vec![("opacity".into(), CssValue::Number(0.0))],
+                        declarations: vec![(
+                            "opacity".into(),
+                            SeparatedCssValues::single(CssValue::Number(0.0)),
+                        )],
                     },
                     KeyframeStop {
                         offset: 1.0,
-                        declarations: vec![("opacity".into(), CssValue::Number(1.0))],
+                        declarations: vec![(
+                            "opacity".into(),
+                            SeparatedCssValues::single(CssValue::Number(1.0)),
+                        )],
                     },
                 ],
             },
@@ -1028,7 +1053,7 @@ mod tests {
         );
         let _ = rt.sample(0.0, true, &map, &kf, ColorScheme::Light);
         let mid = rt.sample(50.0, true, &map, &kf, ColorScheme::Light);
-        match mid.overrides.get(&node).and_then(|m| m.get("opacity")) {
+        match overridden_value(&mid, node, "opacity") {
             // CSS `ease` is already well past linear halfway through the segment.
             Some(CssValue::Number(v)) => assert!(*v > 0.7, "expected eased progress, got {v}"),
             other => panic!("unexpected {other:?}"),
@@ -1048,7 +1073,10 @@ mod tests {
         }];
 
         let mut base0 = HashMap::new();
-        base0.insert("transform".to_string(), CssValue::Keyword("none".into()));
+        base0.insert(
+            "transform".to_string(),
+            SeparatedCssValues::single(CssValue::Keyword("none".into())),
+        );
         let mut map0 = AnimationInputs::new();
         map0.insert(
             node,
@@ -1063,10 +1091,10 @@ mod tests {
         let mut base1 = HashMap::new();
         base1.insert(
             "transform".to_string(),
-            CssValue::Function(
+            SeparatedCssValues::single(CssValue::Function(
                 "translateX".into(),
-                vec![vec![CssValue::Length(100.0, Unit::Px)]],
-            ),
+                SeparatedCssValues::single(CssValue::Length(100.0, Unit::Px)),
+            )),
         );
         let mut map1 = AnimationInputs::new();
         map1.insert(
@@ -1079,12 +1107,12 @@ mod tests {
         );
         let _ = rt.sample(50.0, true, &map1, &kf, ColorScheme::Light);
         let mid = rt.sample(100.0, true, &map1, &kf, ColorScheme::Light);
-        match mid.overrides.get(&node).and_then(|m| m.get("transform")) {
+        match overridden_value(&mid, node, "transform") {
             Some(CssValue::Function(name, args)) if name == "translate" => {
-                let CssValue::Length(x, Unit::Px) = args[0][0] else {
+                let Some(CssValue::Length(x, Unit::Px)) = args.first() else {
                     panic!("expected Length px, got {args:?}")
                 };
-                assert!((x - 50.0).abs() < 1e-3, "expected 50px, got {x}");
+                assert!((*x - 50.0).abs() < 1e-3, "expected 50px, got {x}");
             }
             other => panic!("unexpected {other:?}"),
         }

@@ -1,6 +1,7 @@
 use super::args::{ArgResolver, CssGroupCursor, ParseError};
-use crate::engine::css::values::{CssValue, Unit};
+use crate::engine::css::values::{CssValue, SeparatedCssValue, SeparatedCssValues, Unit};
 use crate::engine::layouter::types::{Color, ColorScheme, TextFlowStyle};
+use crate::separated_css_values_pat;
 
 fn mix_colors(colors: &[Color], weights: &[f32], space: &str) -> Color {
     let n = colors.len().min(weights.len());
@@ -163,36 +164,36 @@ fn lch_to_color(l: f32, chroma: f32, hue: f32, alpha: f32) -> Color {
 }
 
 /// Parse `color-mix(in <space>, <color> [<percentage>], ...)`.
-fn parse_color_mix(args: &[CssValue], name: &str, color_scheme: ColorScheme) -> Option<Color> {
-    // args: [Keyword("in"), Keyword("<space>"), <color>..., ...]
-    if !matches!(args.first(), Some(CssValue::Keyword(k)) if k.eq_ignore_ascii_case("in")) {
+fn parse_color_mix(
+    args: &SeparatedCssValues,
+    name: &str,
+    color_scheme: ColorScheme,
+) -> Option<Color> {
+    let mut groups = args.comma_groups();
+    let first = groups.next()?;
+    let separated_css_values_pat![Keyword(in_keyword) Keyword(space_keyword)] = first else {
+        return None;
+    };
+    if !in_keyword.eq_ignore_ascii_case("in") {
         return None;
     }
-    let space = match args.get(1) {
-        Some(CssValue::Keyword(k)) => k.to_ascii_lowercase(),
-        _ => return None,
-    };
+    let space = space_keyword.to_ascii_lowercase();
 
     let mut colors: Vec<Color> = Vec::new();
     let mut weights: Vec<Option<f32>> = Vec::new();
-    let mut i = 2;
-    while i < args.len() {
-        let color = resolve_css_color(name, &args[i], color_scheme)?;
-        i += 1;
-        let mut weight = None;
-        if i < args.len() {
-            match &args[i] {
-                CssValue::Number(n) => {
-                    weight = Some(*n);
-                    i += 1;
-                }
-                CssValue::Length(p, Unit::Percent) => {
-                    weight = Some(*p);
-                    i += 1;
-                }
-                _ => {}
-            }
-        }
+    for group in groups {
+        let (color_item, weight_item) = match group {
+            [color] => (color, None),
+            [color, weight] => (color, Some(weight)),
+            _ => return None,
+        };
+        let color = resolve_css_color(name, &color_item.value, color_scheme)?;
+        let weight = match weight_item.map(|item| &item.value) {
+            None => None,
+            Some(CssValue::Number(n)) => Some(*n),
+            Some(CssValue::Length(p, Unit::Percent)) => Some(*p),
+            Some(_) => return None,
+        };
         colors.push(color);
         weights.push(weight);
     }
@@ -234,31 +235,28 @@ fn resolve_channel(value: &CssValue) -> Option<f32> {
         CssValue::Length(p, Unit::Percent) => Some(*p),
         CssValue::Function(fn_name, args) => resolve_channel_function(fn_name, args),
         CssValue::List(items) => {
+            let items = items.as_separated_slice();
             // A list acts like an inline calc expression: [a, +, b]
             // or a calc result with a unit suffix: [calc(100 / 2), "%"]
             if items.len() == 1 {
-                return resolve_channel(&items[0]);
+                return resolve_channel(&items[0].value);
             }
             // If the last element is a bare "%" keyword, the preceding
             // elements form the numeric expression (the result is a percent).
-            if let Some(CssValue::Keyword(pct)) = items.last()
+            if let Some(last) = items.last()
+                && let CssValue::Keyword(pct) = &last.value
                 && pct == "%"
             {
-                let expr: Vec<&CssValue> = items[..items.len() - 1].iter().collect();
-                return if expr.len() == 1 {
-                    resolve_channel(expr[0])
-                } else {
-                    resolve_channel_expr(&expr)
-                };
+                return resolve_channel_expr(&items[..items.len() - 1]);
             }
-            resolve_channel_slice(items)
+            resolve_channel_expr(items)
         }
         _ => None,
     }
 }
 
 /// Resolve the arguments of a CSS math function to a plain `f32`.
-fn resolve_channel_function(fn_name: &str, args: &[Vec<CssValue>]) -> Option<f32> {
+fn resolve_channel_function(fn_name: &str, args: &SeparatedCssValues) -> Option<f32> {
     let text_flow_style = &TextFlowStyle::default();
     match fn_name {
         "calc" => parse_args! {
@@ -289,22 +287,22 @@ fn resolve_channel_function(fn_name: &str, args: &[Vec<CssValue>]) -> Option<f32
     }
 }
 
-/// Evaluate a flat expression slice (e.g. `[a, *, b, +, c]`) to a single `f32`.
+/// Evaluate an expression slice (e.g. `[a, *, b, +, c]`) to a single `f32`.
 ///
 /// Applies standard operator precedence: `*` and `/` bind tighter than `+` and `-`.
-fn resolve_channel_expr(components: &[&CssValue]) -> Option<f32> {
+fn resolve_channel_expr(components: &[SeparatedCssValue]) -> Option<f32> {
     // Parse multiplication / division first (higher precedence).
     fn parse_product<'a>(
-        iter: &mut std::iter::Peekable<impl Iterator<Item = &'a CssValue>>,
+        iter: &mut std::iter::Peekable<impl Iterator<Item = &'a SeparatedCssValue>>,
     ) -> Option<f32> {
-        let mut result = resolve_channel(iter.next()?)?;
+        let mut result = resolve_channel(&iter.next()?.value)?;
         loop {
-            let op = match iter.peek() {
+            let op = match iter.peek().map(|item| &item.value) {
                 Some(CssValue::Keyword(k)) if k == "*" || k == "/" => iter.next()?,
                 _ => break,
             };
-            let rhs = resolve_channel(iter.next()?)?;
-            result = match op {
+            let rhs = resolve_channel(&iter.next()?.value)?;
+            result = match &op.value {
                 CssValue::Keyword(o) if o == "*" => result * rhs,
                 CssValue::Keyword(o) if o == "/" => {
                     if rhs == 0.0 {
@@ -318,15 +316,15 @@ fn resolve_channel_expr(components: &[&CssValue]) -> Option<f32> {
         Some(result)
     }
 
-    let mut iter = components.iter().copied().peekable();
+    let mut iter = components.iter().peekable();
     let mut result = parse_product(&mut iter)?;
     loop {
-        let op = match iter.peek() {
+        let op = match iter.peek().map(|item| &item.value) {
             Some(CssValue::Keyword(k)) if k == "+" || k == "-" => iter.next()?,
             _ => break,
         };
         let rhs = parse_product(&mut iter)?;
-        result = match op {
+        result = match &op.value {
             CssValue::Keyword(o) if o == "+" => result + rhs,
             CssValue::Keyword(o) if o == "-" => result - rhs,
             _ => return None,
@@ -335,16 +333,13 @@ fn resolve_channel_expr(components: &[&CssValue]) -> Option<f32> {
     Some(result)
 }
 
-/// Resolve a slice of `&CssValue` to a plain `f32`.
-/// Used for flat inline expressions like `[Number(10), Keyword("+"), Number(3)]`.
-fn resolve_channel_slice(items: &[CssValue]) -> Option<f32> {
-    let refs: Vec<&CssValue> = items.iter().collect();
-    resolve_channel_expr(&refs)
-}
-
 impl ArgResolver for f32 {
-    fn resolve(_name: &str, _text_flow_style: &TextFlowStyle, group: &[CssValue]) -> Option<Self> {
-        resolve_channel_slice(group)
+    fn resolve(
+        _name: &str,
+        _text_flow_style: &TextFlowStyle,
+        group: &[SeparatedCssValue],
+    ) -> Option<Self> {
+        resolve_channel_expr(group)
     }
 }
 
@@ -479,7 +474,7 @@ struct Walked {
 /// Handles `/` separators, bare `%` retroactive fixes, unit suffixes, and
 /// the per-function extra-value policies. Returns `None` when a slot is
 /// missing or rgb's exact arity check fails.
-fn walk_channels(spec: &ChannelSpec, args: &[Vec<CssValue>]) -> Option<Walked> {
+fn walk_channels(spec: &ChannelSpec, args: &SeparatedCssValues) -> Option<Walked> {
     let n = spec.scales.len();
     let mut slots: [Option<f32>; 3] = [None; 3];
     let mut index = 0usize;
@@ -488,7 +483,7 @@ fn walk_channels(spec: &ChannelSpec, args: &[Vec<CssValue>]) -> Option<Walked> {
     let mut after_slash = false;
     let mut pct = false;
 
-    for arg in args.iter().flatten() {
+    for arg in args.iter() {
         match arg {
             CssValue::Keyword(k) if k == "/" => {
                 after_slash = true;
@@ -911,18 +906,20 @@ pub fn resolve_css_color(
         }
 
         // light-dark(<light-color>, <dark-color>)
-        CssValue::Function(func, args) if func == "light-dark" && args.len() == 2 => {
+        CssValue::Function(func, args) if func == "light-dark" => {
+            let separated_css_values_pat![light, dark] = args.as_separated_slice() else {
+                return None;
+            };
             let chosen = match color_scheme {
-                ColorScheme::Light => args[0].first()?,
-                ColorScheme::Dark => args[1].first()?,
+                ColorScheme::Light => light,
+                ColorScheme::Dark => dark,
             };
             resolve_css_color(name, chosen, color_scheme)
         }
 
         // color-mix(in <space>, <color> [<percentage>], <color> [<percentage>])
         CssValue::Function(func, args) if func == "color-mix" => {
-            let flat_args: Vec<CssValue> = args.iter().flatten().cloned().collect();
-            parse_color_mix(&flat_args, name, color_scheme)
+            parse_color_mix(args, name, color_scheme)
         }
 
         // Any other value reaching here is a pipeline error

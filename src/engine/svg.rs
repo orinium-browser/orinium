@@ -44,6 +44,7 @@ use crate::engine::renderer_model::{
     line_path, polygon_path, polyline_path, rect_path, rounded_rect_path, stroke_path,
     transform_path,
 };
+use crate::separated_css_values_pat;
 
 /// An `SVG viewBox` rectangle: `(min-x, min-y, width, height)`.
 pub type ViewBox = (f32, f32, f32, f32);
@@ -547,15 +548,19 @@ pub(crate) fn parse_svg_fill(
     current_color: Color,
 ) -> Option<Color> {
     let css = resolve_inline_value(value.trim())?;
-    match &css {
-        CssValue::Keyword(kw) if is_transparent_keyword(kw) => Some(Color(0, 0, 0, 0)),
-        CssValue::Keyword(kw) if kw.eq_ignore_ascii_case("currentColor") => Some(current_color),
-        CssValue::Keyword(kw) if kw.eq_ignore_ascii_case("inherit") => None,
+    match css.as_separated_slice() {
+        separated_css_values_pat![Keyword(kw)] if is_transparent_keyword(kw) => {
+            Some(Color(0, 0, 0, 0))
+        }
+        separated_css_values_pat![Keyword(kw)] if kw.eq_ignore_ascii_case("currentColor") => {
+            Some(current_color)
+        }
+        separated_css_values_pat![Keyword(kw)] if kw.eq_ignore_ascii_case("inherit") => None,
         // `url(...)` names a gradient paint server, never a solid color. Falling
         // through to the CSS pipeline would log a spurious error and return
         // `None` anyway, so short-circuit to keep the log clean.
-        CssValue::Function(name, _) if name.eq_ignore_ascii_case("url") => None,
-        _ => resolve_css_color("fill", &css, color_scheme),
+        separated_css_values_pat![Function(name, _)] if name.eq_ignore_ascii_case("url") => None,
+        _ => resolve_css_color("fill", css.try_as_single()?, color_scheme),
     }
 }
 
@@ -563,14 +568,14 @@ pub(crate) fn parse_svg_fill(
 /// `fill="url(#blinearGradient971)"`. Returns `None` for any other value.
 pub(crate) fn parse_svg_url(value: &str) -> Option<String> {
     let css = resolve_inline_value(value.trim())?;
-    let CssValue::Function(name, args) = &css else {
+    let separated_css_values_pat![Function(name, args)] = css.as_separated_slice() else {
         return None;
     };
     if !name.eq_ignore_ascii_case("url") {
         return None;
     }
     // The fragment is either an unquoted identifier or a quoted string.
-    let fragment = args.first()?.iter().find_map(|arg| match arg {
+    let fragment = args.iter().find_map(|arg| match arg {
         CssValue::Keyword(kw) => Some(kw.to_string()),
         CssValue::String(s) => Some(s.clone()),
         _ => None,
