@@ -449,6 +449,86 @@ impl CssValue {
     }
 }
 
+/// CSS color functions supported by `resolve_css_color`.
+pub const CSS_COLOR_FUNCTIONS: &[&str] = &[
+    "rgb",
+    "rgba",
+    "hsl",
+    "hsla",
+    "hwb",
+    "lab",
+    "light-dark",
+    "color-mix",
+];
+
+/// Whether `name` is a supported CSS color function (case-insensitive).
+pub fn is_css_color_function(name: &str) -> bool {
+    CSS_COLOR_FUNCTIONS
+        .iter()
+        .any(|function| name.eq_ignore_ascii_case(function))
+}
+
+/// Whether a `CssValue` could possibly resolve to a `<color>`.
+///
+/// Keywords are included because CSS named colors are keywords. Used to
+/// avoid calling the color resolver (and logging errors) on values that
+/// cannot be colors, such as numbers or transform functions.
+pub fn could_be_css_color(value: &CssValue) -> bool {
+    match value {
+        CssValue::Color(_) => true,
+        CssValue::Keyword(_) => true,
+        CssValue::Function(name, _) => is_css_color_function(name),
+        _ => false,
+    }
+}
+
+/// CSS length units supported by `resolve_length`.
+pub const CSS_LENGTH_UNITS: &[Unit] = &[
+    Unit::Px,
+    Unit::Cm,
+    Unit::Mm,
+    Unit::In,
+    Unit::Pt,
+    Unit::Pc,
+    Unit::Em,
+    Unit::Rem,
+    Unit::Percent,
+    Unit::Vw,
+    Unit::Vh,
+    Unit::Vmin,
+    Unit::Vmax,
+];
+
+/// Whether `unit` is a supported CSS length unit.
+pub fn is_css_length_unit(unit: Unit) -> bool {
+    CSS_LENGTH_UNITS.contains(&unit)
+}
+
+/// CSS math functions that can resolve to a `<length>`.
+pub const CSS_LENGTH_FUNCTIONS: &[&str] = &[
+    "calc", "min", "max", "clamp", "round", "abs", "mod", "rem", "hypot",
+];
+
+/// Whether `name` is a supported CSS length function (case-insensitive).
+pub fn is_css_length_function(name: &str) -> bool {
+    CSS_LENGTH_FUNCTIONS
+        .iter()
+        .any(|function| name.eq_ignore_ascii_case(function))
+}
+
+/// Whether a `CssValue` could possibly resolve to a `<length>`.
+///
+/// Includes length units, unitless zero, and math functions that can yield
+/// a length. Used to avoid calling the length resolver on unrelated values.
+pub fn could_be_css_length(value: &CssValue) -> bool {
+    match value {
+        CssValue::Length(_, unit) => is_css_length_unit(*unit),
+        CssValue::Number(0.0) => true,
+        CssValue::Function(name, _) => is_css_length_function(name),
+        _ => false,
+    }
+}
+
 impl Unit {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
