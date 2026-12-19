@@ -329,6 +329,9 @@ pub struct BackgroundLayer {
     pub position: BackgroundPosition,
     pub size: BackgroundSize,
     pub repeat: BackgroundRepeat,
+    pub clip: BackgroundClip,
+    pub origin: BackgroundOrigin,
+    pub attachment: BackgroundAttachment,
 }
 
 /// The whole background for an element: an independent bottom-most color plus
@@ -342,14 +345,73 @@ pub struct Background {
     pub layers: Vec<BackgroundLayer>,
 }
 
-/// How a CSS background image is repeated inside its painting area.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BackgroundRepeat {
-    #[default]
+/// Repeat behavior for one axis of a background image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundRepeatAxis {
     Repeat,
-    RepeatX,
-    RepeatY,
+    Space,
+    Round,
     NoRepeat,
+}
+
+/// Repeat behavior for both axes of a background image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundRepeat {
+    pub x: BackgroundRepeatAxis,
+    pub y: BackgroundRepeatAxis,
+}
+
+#[allow(non_upper_case_globals)]
+impl BackgroundRepeat {
+    pub const Repeat: Self = Self {
+        x: BackgroundRepeatAxis::Repeat,
+        y: BackgroundRepeatAxis::Repeat,
+    };
+    pub const RepeatX: Self = Self {
+        x: BackgroundRepeatAxis::Repeat,
+        y: BackgroundRepeatAxis::NoRepeat,
+    };
+    pub const RepeatY: Self = Self {
+        x: BackgroundRepeatAxis::NoRepeat,
+        y: BackgroundRepeatAxis::Repeat,
+    };
+    pub const NoRepeat: Self = Self {
+        x: BackgroundRepeatAxis::NoRepeat,
+        y: BackgroundRepeatAxis::NoRepeat,
+    };
+}
+
+impl Default for BackgroundRepeat {
+    fn default() -> Self {
+        Self::Repeat
+    }
+}
+
+/// Box used to clip a background image layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundClip {
+    #[default]
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+}
+
+/// Box used to position and size a background image layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundOrigin {
+    BorderBox,
+    #[default]
+    PaddingBox,
+    ContentBox,
+}
+
+/// Scroll attachment of a background image layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundAttachment {
+    #[default]
+    Scroll,
+    Fixed,
+    Local,
 }
 
 /// A component of `background-size`.

@@ -18,7 +18,8 @@ use ui_layout::{
 };
 
 use super::{
-    CalcValue, extract_font_families, length_to_px, one_or_two_values, parse_background_image,
+    CalcValue, extract_font_families, length_to_px, one_or_two_values, parse_background_attachment,
+    parse_background_clip, parse_background_image, parse_background_origin,
     parse_background_position, parse_background_repeat, parse_background_shorthand,
     parse_background_size, parse_grid_line, parse_grid_line_end, parse_grid_placement,
     parse_grid_template_areas, parse_grid_tracks, resolve_css_calc_value, resolve_css_color,
@@ -1277,6 +1278,33 @@ pub fn apply_declaration(
                 &positions,
                 &mut container_style.background.layers,
                 |layer, position| layer.position = position,
+            );
+        }
+
+        ("background-clip", _) => {
+            let clips = parse_background_clip(value)?;
+            repeat_over_layers(
+                &clips,
+                &mut container_style.background.layers,
+                |layer, clip| layer.clip = clip,
+            );
+        }
+
+        ("background-origin", _) => {
+            let origins = parse_background_origin(value)?;
+            repeat_over_layers(
+                &origins,
+                &mut container_style.background.layers,
+                |layer, origin| layer.origin = origin,
+            );
+        }
+
+        ("background-attachment", _) => {
+            let attachments = parse_background_attachment(value)?;
+            repeat_over_layers(
+                &attachments,
+                &mut container_style.background.layers,
+                |layer, attachment| layer.attachment = attachment,
             );
         }
 

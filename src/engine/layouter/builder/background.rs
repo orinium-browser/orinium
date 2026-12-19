@@ -12,8 +12,9 @@ use crate::{
 use super::css_resolve::round_to_step;
 use super::resolve_css_len;
 use crate::engine::layouter::types::{
-    Background, BackgroundDimension, BackgroundImage, BackgroundLayer, BackgroundOffset,
-    BackgroundPosition, BackgroundPositionAxis, BackgroundRepeat, BackgroundSize, Color,
+    Background, BackgroundAttachment, BackgroundClip, BackgroundDimension, BackgroundImage,
+    BackgroundLayer, BackgroundOffset, BackgroundOrigin, BackgroundPosition,
+    BackgroundPositionAxis, BackgroundRepeat, BackgroundRepeatAxis, BackgroundSize, Color,
     ColorScheme, ColorStop, Gradient, GradientKind, GradientSpread, RadialShape, RadialSizeKind,
     TextFlowStyle, TextStyle,
 };
@@ -434,29 +435,139 @@ pub fn parse_background_repeat(value: &SeparatedCssValues) -> Option<Vec<Backgro
 
 fn parse_background_repeat_group(group: &[SeparatedCssValue]) -> Option<BackgroundRepeat> {
     match group {
-        // A group may be a single keyword or two keywords (repeat-x repeat-y).
         [single] => parse_single_background_repeat(&single.value),
-        [x, y] => {
-            let repeat = parse_single_background_repeat(&x.value)?;
-            parse_single_background_repeat(&y.value)?;
-            Some(repeat)
-        }
+        [x, y] => Some(BackgroundRepeat {
+            x: parse_background_repeat_axis(&x.value)?,
+            y: parse_background_repeat_axis(&y.value)?,
+        }),
+        _ => None,
+    }
+}
+
+fn parse_background_repeat_axis(value: &CssValue) -> Option<BackgroundRepeatAxis> {
+    let CssValue::Keyword(keyword) = value else {
+        return None;
+    };
+    match keyword.to_ascii_lowercase().as_str() {
+        "repeat" => Some(BackgroundRepeatAxis::Repeat),
+        "space" => Some(BackgroundRepeatAxis::Space),
+        "round" => Some(BackgroundRepeatAxis::Round),
+        "no-repeat" => Some(BackgroundRepeatAxis::NoRepeat),
         _ => None,
     }
 }
 
 fn parse_single_background_repeat(value: &CssValue) -> Option<BackgroundRepeat> {
-    let keyword = match value {
-        CssValue::Keyword(keyword) => keyword.as_str(),
-        _ => return None,
+    let CssValue::Keyword(keyword) = value else {
+        return None;
     };
     match keyword.to_ascii_lowercase().as_str() {
-        "repeat" => Some(BackgroundRepeat::Repeat),
         "repeat-x" => Some(BackgroundRepeat::RepeatX),
         "repeat-y" => Some(BackgroundRepeat::RepeatY),
-        "no-repeat" => Some(BackgroundRepeat::NoRepeat),
+        _ => {
+            let axis = parse_background_repeat_axis(value)?;
+            Some(BackgroundRepeat { x: axis, y: axis })
+        }
+    }
+}
+
+fn parse_background_box_keyword(value: &CssValue) -> Option<(BackgroundClip, BackgroundOrigin)> {
+    let CssValue::Keyword(keyword) = value else {
+        return None;
+    };
+    match keyword.to_ascii_lowercase().as_str() {
+        "border-box" => Some((BackgroundClip::BorderBox, BackgroundOrigin::BorderBox)),
+        "padding-box" => Some((BackgroundClip::PaddingBox, BackgroundOrigin::PaddingBox)),
+        "content-box" => Some((BackgroundClip::ContentBox, BackgroundOrigin::ContentBox)),
         _ => None,
     }
+}
+
+fn parse_single_background_attachment(value: &CssValue) -> Option<BackgroundAttachment> {
+    let CssValue::Keyword(keyword) = value else {
+        return None;
+    };
+    match keyword.to_ascii_lowercase().as_str() {
+        "scroll" => Some(BackgroundAttachment::Scroll),
+        "fixed" => Some(BackgroundAttachment::Fixed),
+        "local" => Some(BackgroundAttachment::Local),
+        _ => None,
+    }
+}
+
+fn parse_background_clip_list(
+    value: &SeparatedCssValues,
+    parse: impl Fn(&CssValue) -> Option<BackgroundClip>,
+) -> Option<Vec<BackgroundClip>> {
+    let mut groups = value.comma_groups().peekable();
+    groups.peek()?;
+    groups
+        .map(|group| {
+            let [item] = group else {
+                return None;
+            };
+            parse(&item.value)
+        })
+        .collect()
+}
+
+fn parse_background_origin_list(
+    value: &SeparatedCssValues,
+    parse: impl Fn(&CssValue) -> Option<BackgroundOrigin>,
+) -> Option<Vec<BackgroundOrigin>> {
+    let mut groups = value.comma_groups().peekable();
+    groups.peek()?;
+    groups
+        .map(|group| {
+            let [item] = group else {
+                return None;
+            };
+            parse(&item.value)
+        })
+        .collect()
+}
+
+pub fn parse_background_clip(value: &SeparatedCssValues) -> Option<Vec<BackgroundClip>> {
+    parse_background_clip_list(value, |value| {
+        let CssValue::Keyword(keyword) = value else {
+            return None;
+        };
+        match keyword.to_ascii_lowercase().as_str() {
+            "border-box" => Some(BackgroundClip::BorderBox),
+            "padding-box" => Some(BackgroundClip::PaddingBox),
+            "content-box" => Some(BackgroundClip::ContentBox),
+            _ => None,
+        }
+    })
+}
+
+pub fn parse_background_origin(value: &SeparatedCssValues) -> Option<Vec<BackgroundOrigin>> {
+    parse_background_origin_list(value, |value| {
+        let CssValue::Keyword(keyword) = value else {
+            return None;
+        };
+        match keyword.to_ascii_lowercase().as_str() {
+            "border-box" => Some(BackgroundOrigin::BorderBox),
+            "padding-box" => Some(BackgroundOrigin::PaddingBox),
+            "content-box" => Some(BackgroundOrigin::ContentBox),
+            _ => None,
+        }
+    })
+}
+
+pub fn parse_background_attachment(
+    value: &SeparatedCssValues,
+) -> Option<Vec<BackgroundAttachment>> {
+    let mut groups = value.comma_groups().peekable();
+    groups.peek()?;
+    groups
+        .map(|group| {
+            let [item] = group else {
+                return None;
+            };
+            parse_single_background_attachment(&item.value)
+        })
+        .collect()
 }
 
 fn is_background_size_token(value: &CssValue, font_size: f32) -> bool {
@@ -488,6 +599,9 @@ struct BackgroundGeometry {
     repeat: Option<BackgroundRepeat>,
     size: Option<BackgroundSize>,
     position: Option<BackgroundPosition>,
+    clip: Option<BackgroundClip>,
+    origin: Option<BackgroundOrigin>,
+    attachment: Option<BackgroundAttachment>,
 }
 
 fn matched_items_adjacent(
@@ -546,16 +660,6 @@ fn parse_background_geometry_group(
         Some(parse_background_position_group(&pos_items, font_size)?)
     };
 
-    // These repeat keywords are not supported by the longhand parser.
-    if group.iter().any(|item| {
-        matches!(
-            &item.value,
-            CssValue::Keyword(keyword)
-                if matches!(keyword.to_ascii_lowercase().as_str(), "space" | "round")
-        )
-    }) {
-        return None;
-    }
     let repeat_items = matched_items_adjacent(group, |value| {
         parse_single_background_repeat(value).is_some()
     })?;
@@ -587,10 +691,34 @@ fn parse_background_geometry_group(
         None
     };
 
+    let mut attachment = None;
+    let mut boxes = Vec::new();
+    for item in group {
+        if let Some(parsed) = parse_single_background_attachment(&item.value) {
+            if attachment.replace(parsed).is_some() {
+                return None;
+            }
+        } else if let Some(parsed) = parse_background_box_keyword(&item.value) {
+            if boxes.len() == 2 {
+                return None;
+            }
+            boxes.push(parsed);
+        }
+    }
+    let (clip, origin) = match boxes.as_slice() {
+        [] => (None, None),
+        [(clip, origin)] => (Some(*clip), Some(*origin)),
+        [(_, origin), (clip, _)] => (Some(*clip), Some(*origin)),
+        _ => return None,
+    };
+
     Some(BackgroundGeometry {
         repeat,
         size,
         position,
+        clip,
+        origin,
+        attachment,
     })
 }
 
@@ -603,6 +731,15 @@ fn apply_background_geometry(layer: &mut BackgroundLayer, geometry: BackgroundGe
     }
     if let Some(position) = geometry.position {
         layer.position = position;
+    }
+    if let Some(clip) = geometry.clip {
+        layer.clip = clip;
+    }
+    if let Some(origin) = geometry.origin {
+        layer.origin = origin;
+    }
+    if let Some(attachment) = geometry.attachment {
+        layer.attachment = attachment;
     }
 }
 
@@ -789,6 +926,7 @@ fn parse_background_layer(
                 position: Default::default(),
                 size: Default::default(),
                 repeat: Default::default(),
+                ..Default::default()
             }))
         }
 
@@ -810,6 +948,7 @@ fn parse_background_layer(
                 position: Default::default(),
                 size: Default::default(),
                 repeat: Default::default(),
+                ..Default::default()
             }))
         }
 

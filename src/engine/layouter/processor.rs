@@ -193,9 +193,11 @@ impl LayoutProcessor {
                     perf_scope!(worker_total);
 
                     let mut cache = cache.lock().expect("layout worker cache poisoned");
+                    let media_environment_changed =
+                        cache.media_environment != task.media_environment;
                     let cache_hit = cache.have_rule_set
                         && cache.styles_version == task.styles_version
-                        && cache.media_environment == task.media_environment;
+                        && !media_environment_changed;
 
                     #[cfg(any(feature = "profile", debug_assertions))]
                     let ruleset_build_time;
@@ -205,12 +207,19 @@ impl LayoutProcessor {
                             ruleset_build_time = std::time::Duration::ZERO;
                         }
                     } else {
-                        // TODO: Add incremental RuleSet updates
                         perf_scope!(ruleset_build);
-                        cache.rule_set = RuleSet::from_declarations(
-                            &task.resolved_styles,
-                            &task.media_environment,
-                        );
+                        let selectors_preserved = cache.have_rule_set
+                            && cache.rule_set.update_from_declarations(
+                                &task.resolved_styles,
+                                &task.media_environment,
+                                media_environment_changed,
+                            );
+                        if !cache.have_rule_set {
+                            cache.rule_set = RuleSet::from_declarations(
+                                &task.resolved_styles,
+                                &task.media_environment,
+                            );
+                        }
                         #[cfg(any(feature = "profile", debug_assertions))]
                         {
                             ruleset_build_time = ruleset_build.elapsed();
@@ -219,8 +228,10 @@ impl LayoutProcessor {
                         cache.media_environment = task.media_environment;
                         cache.have_rule_set = true;
                         // Cached matches are keyed by selector allocation and
-                        // node id; a rebuilt rule set allocates new selectors.
-                        cache.match_cache.clear();
+                        // node id; clear them only when selectors were rebuilt.
+                        if !selectors_preserved {
+                            cache.match_cache.clear();
+                        }
                     }
 
                     // Selector match results also embed the DOM (ancestors,

@@ -74,7 +74,7 @@ impl PseudoElement {
 /// 2. cascade `origin`
 /// 3. `specificity` (higher specificity wins)
 /// 4. `order` (later declarations win)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedDeclaration {
     pub selector: Arc<ComplexSelector>,
     /// The `::before`/`::after` pseudo-element this declaration styles, if any.
@@ -160,6 +160,15 @@ pub struct RuleSet {
     part_rules: Vec<usize>,
 }
 
+enum RuleIndex {
+    Universal,
+    Part,
+    Id(String),
+    Class(String),
+    Tag(String),
+    Attribute(String),
+}
+
 /// Declarations whose selectors are structurally identical. Matching
 /// `selector` once is sufficient to cascade every declaration in `decls`;
 /// `decls` holds indices into [`RuleSet::declarations`].
@@ -205,54 +214,109 @@ impl RuleSet {
             }
         }
 
-        let mut id_rules: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut class_rules: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut tag_rules: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut attribute_rules: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut universal_rules = Vec::new();
-        let mut part_rules = Vec::new();
+        let mut rule_set = Self {
+            declarations: declarations.to_vec(),
+            groups,
+            ..Self::default()
+        };
+        for group_idx in 0..rule_set.groups.len() {
+            rule_set.index_group(group_idx);
+        }
+        rule_set
+    }
 
-        for (group_idx, group) in groups.iter().enumerate() {
+    /// Update the rule set after declarations change. If the old declarations
+    /// are still an unchanged prefix and the media environment is unchanged,
+    /// only the appended declarations are added. Existing selector groups keep
+    /// their `Arc` allocations, so selector match cache entries remain valid.
+    /// Returns `true` when existing selector allocations were preserved.
+    pub fn update_from_declarations(
+        &mut self,
+        declarations: &[ResolvedDeclaration],
+        media_env: &MediaEnvironment,
+        media_environment_changed: bool,
+    ) -> bool {
+        let old_len = self.declarations.len();
+        if media_environment_changed
+            || old_len > declarations.len()
+            || self.declarations.as_slice() != &declarations[..old_len]
+        {
+            *self = Self::from_declarations(declarations, media_env);
+            return false;
+        }
+        if old_len == declarations.len() {
+            return true;
+        }
+
+        let mut group_by_selector: HashMap<(Arc<ComplexSelector>, Option<u64>), usize> = self
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(idx, group)| ((Arc::clone(&group.selector), group.origin_shadow_root), idx))
+            .collect();
+        for (offset, decl) in declarations[old_len..].iter().enumerate() {
+            let decl_idx = old_len + offset;
+            if !decl.matches_media(media_env) {
+                continue;
+            }
+            let key = (Arc::clone(&decl.selector), decl.origin_shadow_root);
+            match group_by_selector.get(&key) {
+                Some(&group_idx) => self.groups[group_idx].decls.push(decl_idx),
+                None => {
+                    let group_idx = self.groups.len();
+                    self.groups.push(SelectorGroup {
+                        selector: Arc::clone(&decl.selector),
+                        decls: vec![decl_idx],
+                        origin_shadow_root: decl.origin_shadow_root,
+                    });
+                    group_by_selector.insert(key, group_idx);
+                    self.index_group(group_idx);
+                }
+            }
+        }
+        self.declarations
+            .extend_from_slice(&declarations[old_len..]);
+        true
+    }
+
+    fn index_group(&mut self, group_idx: usize) {
+        let index = {
+            let group = &self.groups[group_idx];
             // ComplexSelector parts are stored right-to-left: parts[0] is the subject selector.
             let Some(subject_part) = group.selector.parts.first() else {
-                universal_rules.push(group_idx);
-                continue;
+                return self.universal_rules.push(group_idx);
             };
             let sel = &subject_part.selector;
             // A `::part()` subject styles the part element inside the host's
             // shadow tree, so the subject's own tag/id/class does not say which
             // elements can match it.
             if group.selector.subject_part_name().is_some() {
-                part_rules.push(group_idx);
+                RuleIndex::Part
             } else if let Some(id) = &sel.id {
-                id_rules.entry(id.clone()).or_default().push(group_idx);
+                RuleIndex::Id(id.clone())
             } else if let Some(first_class) = sel.classes.first() {
                 // Index by the first class to prevent duplicate indexing
-                class_rules
-                    .entry(first_class.clone())
-                    .or_default()
-                    .push(group_idx);
+                RuleIndex::Class(first_class.clone())
             } else if let Some(tag) = &sel.tag {
-                tag_rules.entry(tag.clone()).or_default().push(group_idx);
+                RuleIndex::Tag(tag.clone())
             } else if let Some(first_attr) = sel.attributes.first() {
-                attribute_rules
-                    .entry(first_attr.name.clone())
-                    .or_default()
-                    .push(group_idx);
+                RuleIndex::Attribute(first_attr.name.clone())
             } else {
-                universal_rules.push(group_idx);
+                RuleIndex::Universal
             }
-        }
-
-        Self {
-            declarations: declarations.to_vec(),
-            groups,
-            id_rules,
-            class_rules,
-            tag_rules,
-            attribute_rules,
-            universal_rules,
-            part_rules,
+        };
+        let group_idx = group_idx;
+        match index {
+            RuleIndex::Part => self.part_rules.push(group_idx),
+            RuleIndex::Id(id) => self.id_rules.entry(id).or_default().push(group_idx),
+            RuleIndex::Class(class) => self.class_rules.entry(class).or_default().push(group_idx),
+            RuleIndex::Tag(tag) => self.tag_rules.entry(tag).or_default().push(group_idx),
+            RuleIndex::Attribute(name) => self
+                .attribute_rules
+                .entry(name)
+                .or_default()
+                .push(group_idx),
+            RuleIndex::Universal => self.universal_rules.push(group_idx),
         }
     }
 
@@ -1442,6 +1506,33 @@ mod tests {
         // Should NOT include id (#header) or class (.btn)
         assert!(!candidates2.iter().any(|d| d.name == "color"));
         assert!(!candidates2.iter().any(|d| d.name == "display"));
+    }
+
+    #[test]
+    fn rule_set_incremental_append_preserves_selector_allocations() {
+        let mut styles = resolve("div { color: red; }", StyleOrigin::Author);
+        let env = MediaEnvironment::new((800.0, 600.0), ColorScheme::Light);
+        let mut rule_set = RuleSet::from_declarations(&styles, &env);
+        let original_selector = Arc::clone(&rule_set.groups[0].selector);
+        let original_ptr = Arc::as_ptr(&original_selector);
+
+        let incoming = resolve("p { padding: 1px; }", StyleOrigin::Author);
+        append_resolved_styles(&mut styles, incoming);
+        assert!(rule_set.update_from_declarations(&styles, &env, false));
+        assert_eq!(Arc::as_ptr(&rule_set.groups[0].selector), original_ptr);
+
+        let paragraph = crate::engine::css::matcher::ElementInfo {
+            tag_name: "p".into(),
+            ..Default::default()
+        };
+        assert!(
+            rule_set
+                .query_candidates(&paragraph)
+                .flat_map(|group| group.decls.iter())
+                .any(|&idx| rule_set.declarations()[idx].name == "padding-top")
+        );
+
+        assert!(!rule_set.update_from_declarations(&styles, &env, true));
     }
 
     #[test]

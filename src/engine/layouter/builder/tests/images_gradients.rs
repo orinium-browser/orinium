@@ -3,8 +3,9 @@ use crate::engine::renderer_model::{Brush, DrawCommand, Image, rect_path};
 
 use crate::engine::css::values::ValueSeparator;
 use crate::engine::layouter::types::{
-    Background, BackgroundDimension, BackgroundImage, BackgroundLayer, BackgroundOffset,
-    BackgroundPosition, BackgroundPositionAxis, BackgroundRepeat, BackgroundSize, Color,
+    Background, BackgroundAttachment, BackgroundClip, BackgroundDimension, BackgroundImage,
+    BackgroundLayer, BackgroundOffset, BackgroundOrigin, BackgroundPosition,
+    BackgroundPositionAxis, BackgroundRepeat, BackgroundRepeatAxis, BackgroundSize, Color,
     CursorKeyword, CursorStyle, CustomCursor, Gradient, GradientKind,
 };
 
@@ -162,13 +163,9 @@ fn invalid_background_declarations_keep_existing_layers() {
             "background-repeat",
             "background-repeat: no-repeat, invalid;",
         ),
-        ("background-repeat", "background-repeat: no-repeat space;"),
-        ("background-repeat", "background-repeat: round;"),
         ("background-size", "background-size: 10px 10px, invalid;"),
         ("background-size", "background-size: 10px 20px 30px;"),
         ("background", "background: url(\"a.png\") unknown;"),
-        ("background", "background: url(\"a.png\") space;"),
-        ("background", "background: url(\"a.png\") round;"),
         ("background", "background: url(\"a.png\") 1px 2px 3px;"),
         ("background", "background: url(\"a.png\") / 10px 20px 30px;"),
         (
@@ -254,6 +251,82 @@ fn background_lists_repeat_across_layers() {
             _ => panic!("expected explicit size for layer"),
         }
     }
+}
+
+#[test]
+fn background_repeat_supports_space_and_round_axes() {
+    let css = declaration_value(
+        r#"background: url("a.png") 5px 7px space round, url("b.png") no-repeat space;"#,
+    );
+    let cs = apply_container_property("background", css);
+    assert_eq!(cs.background.layers.len(), 2);
+    assert_eq!(
+        cs.background.layers[0].repeat.x,
+        BackgroundRepeatAxis::Space
+    );
+    assert_eq!(
+        cs.background.layers[0].repeat.y,
+        BackgroundRepeatAxis::Round
+    );
+    assert_eq!(
+        cs.background.layers[0].position.x,
+        BackgroundPositionAxis::Start(BackgroundOffset::Length(5.0))
+    );
+    assert_eq!(
+        cs.background.layers[0].position.y,
+        BackgroundPositionAxis::Start(BackgroundOffset::Length(7.0))
+    );
+    assert_eq!(
+        cs.background.layers[1].repeat.x,
+        BackgroundRepeatAxis::NoRepeat
+    );
+    assert_eq!(
+        cs.background.layers[1].repeat.y,
+        BackgroundRepeatAxis::Space
+    );
+}
+
+#[test]
+fn background_clip_origin_and_attachment_parse() {
+    let css = declaration_value(r#"background: url("a.png") padding-box content-box fixed;"#);
+    let cs = apply_container_property("background", css);
+    let layer = &cs.background.layers[0];
+    assert_eq!(layer.origin, BackgroundOrigin::PaddingBox);
+    assert_eq!(layer.clip, BackgroundClip::ContentBox);
+    assert_eq!(layer.attachment, BackgroundAttachment::Fixed);
+
+    let cs = apply_container_declarations(&[
+        (
+            "background-image",
+            declaration_value(r#"background-image: url("a.png"), url("b.png");"#),
+        ),
+        (
+            "background-origin",
+            declaration_value("background-origin: content-box;"),
+        ),
+        (
+            "background-clip",
+            declaration_value("background-clip: padding-box, content-box;"),
+        ),
+        (
+            "background-attachment",
+            declaration_value("background-attachment: local, fixed;"),
+        ),
+    ])
+    .expect("declarations apply");
+    assert_eq!(cs.background.layers.len(), 2);
+    assert_eq!(cs.background.layers[0].origin, BackgroundOrigin::ContentBox);
+    assert_eq!(cs.background.layers[1].origin, BackgroundOrigin::ContentBox);
+    assert_eq!(cs.background.layers[0].clip, BackgroundClip::PaddingBox);
+    assert_eq!(cs.background.layers[1].clip, BackgroundClip::ContentBox);
+    assert_eq!(
+        cs.background.layers[0].attachment,
+        BackgroundAttachment::Local
+    );
+    assert_eq!(
+        cs.background.layers[1].attachment,
+        BackgroundAttachment::Fixed
+    );
 }
 
 #[test]

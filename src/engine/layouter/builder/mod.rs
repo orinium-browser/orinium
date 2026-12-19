@@ -29,10 +29,10 @@ pub use layout_fix::{
     refresh_missing_text_layout_results,
 };
 
-#[allow(unused_imports)]
 pub use background::{
-    parse_background_image, parse_background_position, parse_background_repeat,
-    parse_background_shorthand, parse_background_size, parse_gradient,
+    parse_background_attachment, parse_background_clip, parse_background_image,
+    parse_background_origin, parse_background_position, parse_background_repeat,
+    parse_background_shorthand, parse_background_size,
 };
 pub use color::resolve_css_color;
 pub use css_resolve::{
@@ -2873,6 +2873,7 @@ fn build_pseudo_slot(
                         position: Default::default(),
                         size: Default::default(),
                         repeat: Default::default(),
+                        ..Default::default()
                     },
                 );
                 break;
