@@ -4,6 +4,7 @@ use super::*;
 use crate::engine::bridge::audio::NullAudioSinkFactory;
 use crate::engine::bridge::text::FallbackTextMeasurer;
 use crate::engine::css::parser::{CssNodeType, Parser as CssParser};
+use crate::engine::css::values::{SeparatedCssValue, ValueSeparator};
 use crate::engine::html::parser::Parser as HtmlParser;
 use crate::engine::layouter::css_resolver::CssResolver;
 use crate::engine::layouter::types::ClipPath;
@@ -19,7 +20,7 @@ fn apply_layout_property(name: &str, value: CssValue) -> Style {
     let mut overflow = Overflow::default();
     let parsed = apply_declaration(
         name,
-        &value,
+        &SeparatedCssValues::single(value),
         &mut style,
         &mut container_style,
         &mut text_style,
@@ -37,7 +38,7 @@ fn apply_layout_property(name: &str, value: CssValue) -> Style {
 
 /// Apply declarations in order to one style so that shorthand resets are
 /// observable. Returns `None` when a declaration is rejected.
-fn apply_layout_declarations(declarations: &[(&str, CssValue)]) -> Option<Style> {
+fn apply_layout_declarations(declarations: &[(&str, SeparatedCssValues)]) -> Option<Style> {
     let mut style = Style::default();
     let mut container_style = ContainerStyle::default();
     let mut text_style = TextStyle::default();
@@ -130,7 +131,7 @@ fn grid_shorthand_resets_areas() {
 
 /// Parse a single declaration through the stylesheet parser and return its
 /// value, so tests exercise the same token stream a real stylesheet produces.
-fn declaration_value(declaration: &str) -> CssValue {
+fn declaration_value(declaration: &str) -> SeparatedCssValues {
     let sheet = CssParser::new(&format!(".t {{ {declaration} }}"))
         .parse()
         .unwrap();
@@ -141,7 +142,7 @@ fn declaration_value(declaration: &str) -> CssValue {
     value.clone()
 }
 
-fn apply_container_property(name: &str, value: CssValue) -> ContainerStyle {
+fn apply_container_property(name: &str, value: SeparatedCssValues) -> ContainerStyle {
     let mut style = Style::default();
     let mut container_style = ContainerStyle::default();
     let mut text_style = TextStyle::default();
@@ -168,7 +169,9 @@ fn apply_container_property(name: &str, value: CssValue) -> ContainerStyle {
 /// Apply several declarations in order to one container style so shorthand and
 /// longhand interactions are observable. Returns `None` when a declaration is
 /// rejected.
-fn apply_container_declarations(declarations: &[(&str, CssValue)]) -> Option<ContainerStyle> {
+fn apply_container_declarations(
+    declarations: &[(&str, SeparatedCssValues)],
+) -> Option<ContainerStyle> {
     let mut style = Style::default();
     let mut container_style = ContainerStyle::default();
     let mut text_style = TextStyle::default();
@@ -193,6 +196,33 @@ fn apply_container_declarations(declarations: &[(&str, CssValue)]) -> Option<Con
     Some(container_style)
 }
 
+/// Apply one declaration to an existing container style and return `None`
+/// when the declaration is rejected. Existing fields stay observable.
+fn apply_container_declaration_in_place(
+    container_style: &mut ContainerStyle,
+    name: &str,
+    value: &SeparatedCssValues,
+) -> Option<()> {
+    let mut style = Style::default();
+    let mut text_style = TextStyle::default();
+    let mut text_flow_style = TextFlowStyle::default();
+    let mut overflow = Overflow::default();
+    apply_declaration(
+        name,
+        value,
+        &mut style,
+        container_style,
+        &mut text_style,
+        &mut text_flow_style,
+        &Style::default(),
+        &ContainerStyle::default(),
+        &TextStyle::default(),
+        &TextFlowStyle::default(),
+        &mut overflow,
+        ColorScheme::Light,
+    )
+}
+
 fn apply_overflow(value: CssValue) -> Overflow {
     let mut style = Style::default();
     let mut container_style = ContainerStyle::default();
@@ -201,7 +231,7 @@ fn apply_overflow(value: CssValue) -> Overflow {
     let mut overflow = Overflow::default();
     let parsed = apply_declaration(
         "overflow",
-        &value,
+        &SeparatedCssValues::single(value),
         &mut style,
         &mut container_style,
         &mut text_style,
@@ -385,11 +415,30 @@ fn resolve_color(value: CssValue) -> Color {
     resolve_css_color("test", &value, ColorScheme::Light).expect("color resolves")
 }
 
+fn test_function_args(groups: Vec<Vec<CssValue>>) -> SeparatedCssValues {
+    let group_count = groups.len();
+    let mut values = Vec::new();
+    for (group_index, group) in groups.into_iter().enumerate() {
+        let item_count = group.len();
+        for (item_index, value) in group.into_iter().enumerate() {
+            let separator = if item_index + 1 < item_count {
+                ValueSeparator::Space
+            } else if group_index + 1 < group_count {
+                ValueSeparator::Comma
+            } else {
+                ValueSeparator::None
+            };
+            values.push(SeparatedCssValue { value, separator });
+        }
+    }
+    SeparatedCssValues::new(values)
+}
+
 fn math_result(name: &str, args: Vec<Vec<CssValue>>) -> Option<CalcValue> {
     let text_flow_style = TextFlowStyle::default();
-    resolve_calc_value(
+    resolve_css_calc_value(
         "math",
-        &CssValue::Function(name.into(), args),
+        &CssValue::Function(name.into(), test_function_args(args)),
         &text_flow_style,
     )
 }
@@ -420,14 +469,7 @@ fn expect_angle(actual: Option<CalcValue>, expected_deg: f32) {
 }
 
 fn resolved_color(css: &str, prop: &str) -> Color {
-    let stylesheet = CssParser::new(css).parse().unwrap();
-    let resolved = CssResolver::resolve(&stylesheet);
-    let decl = resolved
-        .iter()
-        .find(|d| d.name == prop)
-        .unwrap_or_else(|| panic!("no `{prop}` declaration in `{css}`"));
-    resolve_css_color(&decl.name, &decl.value, ColorScheme::Light)
-        .unwrap_or_else(|| panic!("`{prop}` did not resolve to a color: {:?}", decl.value))
+    resolved_color_scheme(css, prop, ColorScheme::Light)
 }
 
 fn resolved_color_scheme(css: &str, prop: &str, scheme: ColorScheme) -> Color {
@@ -437,8 +479,15 @@ fn resolved_color_scheme(css: &str, prop: &str, scheme: ColorScheme) -> Color {
         .iter()
         .find(|d| d.name == prop)
         .unwrap_or_else(|| panic!("no `{prop}` declaration in `{css}`"));
-    resolve_css_color(&decl.name, &decl.value, scheme)
-        .unwrap_or_else(|| panic!("`{prop}` did not resolve to a color: {:?}", decl.value))
+    resolve_css_color(
+        &decl.name,
+        &decl
+            .value
+            .try_as_single()
+            .expect("Color value should be single."),
+        scheme,
+    )
+    .unwrap_or_else(|| panic!("`{prop}` did not resolve to a color: {:?}", decl.value))
 }
 
 fn rc(css: &str) -> Color {
@@ -449,15 +498,19 @@ fn rc_opt(css: &str) -> Option<Color> {
     let stylesheet = CssParser::new(css).parse().unwrap();
     let resolved = CssResolver::resolve(&stylesheet);
     let decl = resolved.iter().find(|d| d.name == "color")?;
-    resolve_css_color(&decl.name, &decl.value, ColorScheme::Light)
+    resolve_css_color(&decl.name, decl.value.try_as_single()?, ColorScheme::Light)
 }
 
-fn resolve_env_function(value: &CssValue) -> Option<CssValue> {
-    DeclarationResolver::resolve_var(value, &Properties::new(), &mut HashSet::new())
+fn resolve_env_function(value: &CssValue) -> Option<SeparatedCssValues> {
+    DeclarationResolver::resolve_var(
+        &SeparatedCssValues::single(value.clone()),
+        &Properties::new(),
+        &mut HashSet::new(),
+    )
 }
 
 fn env_function(args: Vec<Vec<CssValue>>) -> CssValue {
-    CssValue::Function("env".into(), args)
+    CssValue::Function("env".into(), test_function_args(args))
 }
 
 fn find_boxes_by_style<'a>(

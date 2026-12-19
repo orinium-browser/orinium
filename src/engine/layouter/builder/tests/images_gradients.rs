@@ -1,20 +1,21 @@
 use super::*;
 use crate::engine::renderer_model::{Brush, DrawCommand, Image, rect_path};
 
+use crate::engine::css::values::ValueSeparator;
 use crate::engine::layouter::types::{
-    Background, BackgroundDimension, BackgroundImage, BackgroundLayer, BackgroundPosition,
-    BackgroundPositionAxis, BackgroundRepeat, BackgroundSize, Color, CursorKeyword, CursorStyle,
-    CustomCursor, Gradient, GradientKind,
+    Background, BackgroundDimension, BackgroundImage, BackgroundLayer, BackgroundOffset,
+    BackgroundPosition, BackgroundPositionAxis, BackgroundRepeat, BackgroundSize, Color,
+    CursorKeyword, CursorStyle, CustomCursor, Gradient, GradientKind,
 };
 
 fn gradient_layer(color1: &str, color2: &str, angle_deg: f32) -> CssValue {
     CssValue::Function(
         "linear-gradient".into(),
-        vec![vec![
+        SeparatedCssValues::space(vec![
             CssValue::Length(angle_deg, Unit::Deg),
             CssValue::Color(color1.into()),
             CssValue::Color(color2.into()),
-        ]],
+        ]),
     )
 }
 
@@ -587,8 +588,8 @@ fn css_parser_preserves_comma_in_shorthand_value() {
     use crate::engine::css::parser::{CssNodeType, Parser as CssParser};
     use crate::engine::css::values::CssValue;
 
-    // `url("a.png") no-repeat, url("b.png") repeat` → Comma groups are preserved
-    // as separate argument sublists within the url() Function.
+    // `url("a.png") no-repeat, url("b.png") repeat` → the quoted url() ends at
+    // its own `)` and the top-level comma splits the two layers.
     let sheet =
         CssParser::new(".t { background: url(\"a.png\") no-repeat, url(\"b.png\") repeat; }")
             .parse()
@@ -597,23 +598,26 @@ fn css_parser_preserves_comma_in_shorthand_value() {
     let CssNodeType::Declaration { value, .. } = node else {
         panic!("expected a declaration");
     };
-    // The value starts with url(), so it's a Function with comma-separated arg groups.
-    let CssValue::Function(_, args) = value else {
-        panic!("expected a Function, got {value:?}");
-    };
-    // Two comma-separated groups: [String("a.png"), Keyword("no-repeat")] and
-    // [Function("url", ...), Keyword("repeat")]
-    assert_eq!(args.len(), 2);
-    assert!(
-        args[0]
-            .iter()
-            .any(|v| matches!(v, CssValue::Keyword(k) if k == "no-repeat"))
-    );
-    assert!(
-        args[1]
-            .iter()
-            .any(|v| matches!(v, CssValue::Keyword(k) if k == "repeat"))
-    );
+    let groups: Vec<_> = value.comma_groups().collect();
+    assert_eq!(groups.len(), 2);
+    fn url_source(value: &CssValue) -> Option<&str> {
+        match value {
+            CssValue::Function(name, args) if name.eq_ignore_ascii_case("url") => {
+                match args.as_separated_slice() {
+                    [item] => match &item.value {
+                        CssValue::String(s) => Some(s),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    assert_eq!(url_source(&groups[0][0].value), Some("a.png"));
+    assert!(matches!(&groups[0][1].value, CssValue::Keyword(k) if k == "no-repeat"));
+    assert_eq!(url_source(&groups[1][0].value), Some("b.png"));
+    assert!(matches!(&groups[1][1].value, CssValue::Keyword(k) if k == "repeat"));
 }
 
 #[test]
@@ -629,13 +633,15 @@ fn css_parser_preserves_comma_separated_groups() {
     let CssNodeType::Declaration { value, .. } = node else {
         panic!("expected a declaration");
     };
-    let CssValue::List(items) = value else {
-        panic!("expected a List, got {value:?}");
-    };
-    // Expect: [Length(10px), Separator, Length(20px), Separator, Length(30px)]
-    assert_eq!(items.len(), 5);
-    assert!(matches!(items[1], CssValue::Separator));
-    assert!(matches!(items[3], CssValue::Separator));
+    // Expect: Length(10px), Length(20px), Length(30px) with comma separators.
+    let items = value.as_separated_slice();
+    assert_eq!(items.len(), 3);
+    assert!(matches!(items[0].value, CssValue::Length(10.0, Unit::Px)));
+    assert_eq!(items[0].separator, ValueSeparator::Comma);
+    assert!(matches!(items[1].value, CssValue::Length(20.0, Unit::Px)));
+    assert_eq!(items[1].separator, ValueSeparator::Comma);
+    assert!(matches!(items[2].value, CssValue::Length(30.0, Unit::Px)));
+    assert_eq!(items[2].separator, ValueSeparator::None);
 }
 
 #[test]
@@ -841,11 +847,7 @@ fn cursor_custom_url_with_hotspot() {
 
 #[test]
 fn cursor_custom_url_with_fallback() {
-    // Note: CSS parser treats commas inside url() as function args, so
-    // `url("cursor.png"), pointer` is parsed as a single url() call with
-    // args ["cursor.png", "pointer"]. The keyword fallback requires CSS
-    // parser changes to split top-level commas.
-    let css = declaration_value(r#"cursor: url("cursor.png");"#);
+    let css = declaration_value(r#"cursor: url("cursor.png"), pointer;"#);
     let cs = apply_container_property("cursor", css);
     assert_eq!(
         cs.cursor,
@@ -854,17 +856,14 @@ fn cursor_custom_url_with_fallback() {
                 source: "cursor.png".to_string(),
                 hotspot: None,
             }],
-            fallback: CursorKeyword::Auto,
+            fallback: CursorKeyword::Pointer,
         }
     );
 }
 
 #[test]
 fn cursor_custom_url_with_hotspot_and_fallback() {
-    // CSS parser treats commas inside url() as function args, so only a
-    // single url() is reliably parsed. Multi-url fallback chains require
-    // CSS parser top-level comma handling (tracked in issue).
-    let css = declaration_value(r#"cursor: url("cursor.png") 8 8;"#);
+    let css = declaration_value(r#"cursor: url("cursor.png") 8 8, pointer;"#);
     let cs = apply_container_property("cursor", css);
     assert_eq!(
         cs.cursor,
@@ -873,7 +872,7 @@ fn cursor_custom_url_with_hotspot_and_fallback() {
                 source: "cursor.png".to_string(),
                 hotspot: Some((8, 8)),
             }],
-            fallback: CursorKeyword::Auto,
+            fallback: CursorKeyword::Pointer,
         }
     );
 }

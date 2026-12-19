@@ -4,7 +4,10 @@ use crate::engine::renderer_model::AffineTransform;
 
 #[test]
 fn transform_none_yields_no_transform() {
-    let cs = apply_container_property("transform", CssValue::Keyword("none".into()));
+    let cs = apply_container_property(
+        "transform",
+        SeparatedCssValues::single(CssValue::Keyword("none".into())),
+    );
     assert_eq!(cs.transform, None);
 }
 
