@@ -67,6 +67,10 @@ pub struct SeparatedCssValues(pub Vec<SeparatedCssValue>);
 /// The last value always receives `ValueSeparator::None`.
 /// Nested lists can be expressed using brackets.
 ///
+/// > [!NOTE]
+/// > You need to "use" these types.
+/// > CssValue, SeparatedCssValues, SeparatedCssValue, ValueSeparator
+///
 /// # Example
 /// ```ignore
 /// separated_css_values!(
@@ -170,50 +174,50 @@ macro_rules! separated_css_values {
 macro_rules! separated_css_values_pat {
     // Match a nested list.
     (@value List [$($values:tt)*]) => {
-        CssValue::List(
+        $crate::engine::css::values::CssValue::List(
             $crate::separated_css_values_pat!($($values)*)
         )
     };
 
     // Match a regular CSS value.
     (@value $variant:ident ($($args:tt)*)) => {
-        CssValue::$variant($($args)*)
+        $crate::engine::css::values::CssValue::$variant($($args)*)
     };
 
     // Match a value with comma separator.
-    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt),* $(,)?), $($rest:tt)+) => {
+    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt)*), $($rest:tt)+) => {
         $crate::separated_css_values_pat! {
             @parse [
                 $($values,)*
-                SeparatedCssValue {
-                    value: $crate::separated_css_values_pat!(@value $variant ($($args),*)),
-                    separator: ValueSeparator::Comma,
+                $crate::engine::css::values::SeparatedCssValue {
+                    value: $crate::separated_css_values_pat!(@value $variant ($($args)*)),
+                    separator: $crate::engine::css::values::ValueSeparator::Comma,
                 },
             ] ; $($rest)+
         }
     };
 
     // Match a value with any separator.
-    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt),* $(,)?) / $($rest:tt)+) => {
+    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt)*) / $($rest:tt)+) => {
         $crate::separated_css_values_pat! {
             @parse [
                 $($values,)*
-                SeparatedCssValue {
-                    value: $crate::separated_css_values_pat!(@value $variant ($($args),*)),
-                    separator: ValueSeparator::None,
+                $crate::engine::css::values::SeparatedCssValue {
+                    value: $crate::separated_css_values_pat!(@value $variant ($($args)*)),
+                    separator: $crate::engine::css::values::ValueSeparator::None,
                 },
             ] ; $($rest)+
         }
     };
 
     // Match a value with another separator.
-    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt),* $(,)?) $($rest:tt)+) => {
+    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt)*) $($rest:tt)+) => {
         $crate::separated_css_values_pat! {
             @parse [
                 $($values,)*
-                SeparatedCssValue {
-                    value: $crate::separated_css_values_pat!(@value $variant ($($args),*)),
-                    separator: ValueSeparator::Space,
+                $crate::engine::css::values::SeparatedCssValue {
+                    value: $crate::separated_css_values_pat!(@value $variant ($($args)*)),
+                    separator: $crate::engine::css::values::ValueSeparator::Space,
                 },
             ] ; $($rest)+
         }
@@ -226,9 +230,9 @@ macro_rules! separated_css_values_pat {
         $crate::separated_css_values_pat! {
             @parse [
                 $($values,)*
-                SeparatedCssValue {
+                $crate::engine::css::values::SeparatedCssValue {
                     value: $variant,
-                    separator: ValueSeparator::Comma,
+                    separator: $crate::engine::css::values::ValueSeparator::Comma,
                 },
             ] ; $($rest)+
         }
@@ -239,20 +243,20 @@ macro_rules! separated_css_values_pat {
         $crate::separated_css_values_pat! {
             @parse [
                 $($values,)*
-                SeparatedCssValue {
+                $crate::engine::css::values::SeparatedCssValue {
                     value: $variant,
-                    separator: ValueSeparator::None,
+                    separator: $crate::engine::css::values::ValueSeparator::None,
                 },
             ] ; $($rest)+
         }
     };
 
     // Match the last value.
-    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt),* $(,)?)) => {
+    (@parse [$($values:pat,)*] ; $variant:ident($($args:tt)*)) => {
         [
             $($values,)*
-            SeparatedCssValue {
-                value: $crate::separated_css_values_pat!(@value $variant ($($args),*)),
+            $crate::engine::css::values::SeparatedCssValue {
+                value: $crate::separated_css_values_pat!(@value $variant ($($args)*)),
                 separator: _,
             }
         ]
@@ -262,7 +266,7 @@ macro_rules! separated_css_values_pat {
     (@parse [$($values:pat,)*] ; $variant:ident) => {
         [
             $($values,)*
-            SeparatedCssValue {
+            $crate::engine::css::values::SeparatedCssValue {
                 value: $variant,
                 separator: _,
             }
@@ -274,9 +278,9 @@ macro_rules! separated_css_values_pat {
         $crate::separated_css_values_pat! {
             @parse [
                 $($values,)*
-                SeparatedCssValue {
+                $crate::engine::css::values::SeparatedCssValue {
                     value: $variant,
-                    separator: ValueSeparator::Space,
+                    separator: $crate::engine::css::values::ValueSeparator::Space,
                 },
             ] ; $($rest)+
         }
@@ -315,6 +319,14 @@ impl SeparatedCssValues {
             value,
             separator: ValueSeparator::None,
         }])
+    }
+
+    pub fn space(values: Vec<CssValue>) -> Self {
+        Self::new_with_separator(values, ValueSeparator::Space)
+    }
+
+    pub fn comma(values: Vec<CssValue>) -> Self {
+        Self::new_with_separator(values, ValueSeparator::Comma)
     }
 
     pub fn new_with_separator(value: Vec<CssValue>, separator: ValueSeparator) -> Self {
@@ -358,7 +370,11 @@ impl SeparatedCssValues {
     }
 
     pub fn prefix(&self, index: usize) -> Self {
-        Self(self.0[0..index].into())
+        let mut items = self.0[0..index].to_vec();
+        if let Some(last) = items.last_mut() {
+            last.separator = ValueSeparator::None;
+        }
+        Self(items)
     }
 
     pub fn suffix(&self, index: usize) -> Self {
@@ -371,10 +387,6 @@ impl SeparatedCssValues {
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut CssValue> + '_ {
         self.0.iter_mut().map(|item| &mut item.value)
-    }
-
-    pub fn to_values(&self) -> Vec<CssValue> {
-        self.iter().cloned().collect()
     }
 
     pub fn try_map<F>(&self, mut f: F) -> Option<Self>
@@ -394,28 +406,17 @@ impl SeparatedCssValues {
         ))
     }
 
-    pub fn into_values(self) -> Vec<CssValue> {
-        self.0.into_iter().map(|item| item.value).collect()
-    }
-
     /// Split into groups at `separator`. The separator stays at the end of
     /// the group it terminates.
-    pub fn split_by(&self, separator: ValueSeparator) -> Vec<Vec<&CssValue>> {
-        let mut groups = Vec::new();
-        let mut current = Vec::new();
-        for item in &self.0 {
-            current.push(&item.value);
-            if item.separator == separator {
-                groups.push(std::mem::take(&mut current));
-            }
-        }
-        if !current.is_empty() {
-            groups.push(current);
-        }
-        groups
+    pub fn split_by(
+        &self,
+        separator: ValueSeparator,
+    ) -> impl Iterator<Item = &[SeparatedCssValue]> {
+        self.0
+            .split_inclusive(move |item| item.separator == separator)
     }
 
-    pub fn comma_groups(&self) -> Vec<Vec<&CssValue>> {
+    pub fn comma_groups(&self) -> impl Iterator<Item = &[SeparatedCssValue]> {
         self.split_by(ValueSeparator::Comma)
     }
 }
@@ -678,6 +679,29 @@ mod tests {
             CssValue::Function("rgb".into(), SeparatedCssValues::default()).to_rgba_tuple(),
             None
         );
+    }
+
+    #[test]
+    fn prefix_clears_trailing_separator() {
+        let values = SeparatedCssValues::new_with_separator(
+            vec![
+                CssValue::Length(4.0, Unit::Px),
+                CssValue::Length(8.0, Unit::Px),
+                CssValue::Keyword("important".into()),
+            ],
+            ValueSeparator::Space,
+        );
+        let prefix = values.prefix(2);
+        assert_eq!(prefix.as_separated_slice().len(), 2);
+        assert_eq!(
+            prefix.as_separated_slice()[0].separator,
+            ValueSeparator::Space
+        );
+        assert_eq!(
+            prefix.as_separated_slice()[1].separator,
+            ValueSeparator::None
+        );
+        assert_eq!(prefix.to_string(), "4px 8px");
     }
 
     #[test]
