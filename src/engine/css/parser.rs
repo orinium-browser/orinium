@@ -1891,11 +1891,16 @@ impl Parser {
                     ValueSeparator::Comma
                 }
                 Some(Token::Whitespace) => {
-                    if matches!(iter.peek(), Some(Token::Delim(','))) {
+                    while matches!(iter.peek(), Some(Token::Whitespace)) {
                         iter.next();
-                        ValueSeparator::Comma
-                    } else {
-                        ValueSeparator::Space
+                    }
+                    match iter.peek() {
+                        Some(Token::Delim(',')) => {
+                            iter.next();
+                            ValueSeparator::Comma
+                        }
+                        None | Some(Token::Delim(')')) => ValueSeparator::None,
+                        _ => ValueSeparator::Space,
                     }
                 }
 
@@ -2138,7 +2143,8 @@ mod tests {
         assert_eq!(stops[1].selectors.len(), 1);
         assert_eq!(stops[1].declarations[0].0, "opacity");
 
-        assert_eq!(stops[2].selectors.len(), 0);
+        assert_eq!(stops[2].selectors.len(), 1);
+        assert_eq!(stops[2].declarations.len(), 0);
     }
 
     #[test]
