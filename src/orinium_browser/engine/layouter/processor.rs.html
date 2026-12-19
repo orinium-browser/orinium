@@ -71,7 +71,7 @@
 <a href=#71 id=71 data-nosnippet>71</a>    /// across relayouts to preserve component-local UI state.
 <a href=#72 id=72 data-nosnippet>72</a>    </span><span class="kw">pub </span>existing_custom_nodes: HashMap&lt;u32, Arc&lt;<span class="kw">dyn </span>CustomNode&gt;&gt;,
 <a href=#73 id=73 data-nosnippet>73</a>    <span class="doccomment">/// Per-element animated style overrides applied on top of cascaded/base styles.
-<a href=#74 id=74 data-nosnippet>74</a>    </span><span class="kw">pub </span>animated_overrides: HashMap&lt;NodeId, HashMap&lt;String, <span class="kw">crate</span>::engine::css::values::CssValue&gt;&gt;,
+<a href=#74 id=74 data-nosnippet>74</a>    </span><span class="kw">pub </span>animated_overrides: <span class="kw">crate</span>::engine::animation::AnimatedOverrides,
 <a href=#75 id=75 data-nosnippet>75</a>}
 <a href=#76 id=76 data-nosnippet>76</a>
 <a href=#77 id=77 data-nosnippet>77</a><span class="doccomment">/// Per-worker caches reused across layout tasks.

@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["CssValue","Unit"],"type":["CssIdent"]};
+window.SIDEBAR_ITEMS = {"constant":["CSS_COLOR_FUNCTIONS","CSS_LENGTH_FUNCTIONS","CSS_LENGTH_UNITS"],"enum":["CssValue","Unit","ValueSeparator"],"fn":["could_be_css_color","could_be_css_length","is_css_color_function","is_css_length_function","is_css_length_unit"],"struct":["SeparatedCssValue","SeparatedCssValues"],"type":["CssIdent"]};
