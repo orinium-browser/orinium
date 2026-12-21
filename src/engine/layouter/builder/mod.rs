@@ -37,8 +37,9 @@ pub use background::{
 pub use color::resolve_css_color;
 pub use css_resolve::{
     CalcValue, extract_font_families, one_or_two_values, parse_grid_line, parse_grid_line_end,
-    parse_grid_placement, parse_grid_template_areas, parse_grid_tracks, resolve_css_calc_value,
-    resolve_css_len, resolve_css_len_auto, resolve_css_len_auto_value, resolve_font_size_px,
+    parse_grid_placement, parse_grid_template_areas, parse_grid_tracks,
+    parse_grid_tracks_with_sizing, resolve_css_calc_value, resolve_css_len, resolve_css_len_auto,
+    resolve_css_len_auto_value, resolve_font_size_px,
 };
 
 use crate::{perf_scope, profile_log};
@@ -397,7 +398,7 @@ pub fn build_layout_and_info_with_images(
     let (snapshot, _dom_refs) = DomSnapshot::from_tree(dom);
     let media_environment = MediaEnvironment::new(viewport, system_color_scheme);
     let rule_set = RuleSet::from_declarations(resolved_styles, &media_environment);
-    let (layout, info, _) = build_layout_and_info_from_snapshot(
+    let (layout, info, _) = build_layout_and_info_from_snapshot_with_viewport(
         &snapshot,
         snapshot.roots()[0],
         &rule_set,
@@ -414,6 +415,7 @@ pub fn build_layout_and_info_with_images(
         &InteractionState::default(),
         &HashMap::new(),
         &HashMap::new(),
+        viewport,
     );
     (layout, info)
 }
@@ -438,6 +440,50 @@ pub fn build_layout_and_info_from_snapshot(
     measurer: Arc<dyn text::TextMeasurer>,
     audio_sinks: Arc<dyn AudioSinkFactory>,
     parent: InheritedCss,
+    chain: ElementChain,
+    system_color_scheme: ColorScheme,
+    scripting_mode: ScriptingMode,
+    images: &HashMap<String, Image>,
+    audio: &HashMap<String, Arc<[u8]>>,
+    write_back_sender: Option<DomWriteBack>,
+    match_cache: Option<&mut SelectorMatchCache>,
+    interaction: &InteractionState,
+    existing_custom_nodes: &HashMap<u32, Arc<dyn CustomNode>>,
+    animated_overrides: &HashMap<NodeId, HashMap<String, SeparatedCssValues>>,
+) -> (
+    LayoutNode,
+    InfoNode,
+    crate::engine::animation::AnimationInputs,
+) {
+    build_layout_and_info_from_snapshot_with_viewport(
+        snapshot,
+        root,
+        rule_set,
+        measurer,
+        audio_sinks,
+        parent,
+        chain,
+        system_color_scheme,
+        scripting_mode,
+        images,
+        audio,
+        write_back_sender,
+        match_cache,
+        interaction,
+        existing_custom_nodes,
+        animated_overrides,
+        (0.0, 0.0),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_layout_and_info_from_snapshot_with_viewport(
+    snapshot: &DomSnapshot,
+    root: NodeId,
+    rule_set: &RuleSet,
+    measurer: Arc<dyn text::TextMeasurer>,
+    audio_sinks: Arc<dyn AudioSinkFactory>,
+    parent: InheritedCss,
     mut chain: ElementChain,
     system_color_scheme: ColorScheme,
     scripting_mode: ScriptingMode,
@@ -448,6 +494,7 @@ pub fn build_layout_and_info_from_snapshot(
     interaction: &InteractionState,
     existing_custom_nodes: &HashMap<u32, Arc<dyn CustomNode>>,
     animated_overrides: &HashMap<NodeId, HashMap<String, SeparatedCssValues>>,
+    viewport: (f32, f32),
 ) -> (
     LayoutNode,
     InfoNode,
@@ -2012,6 +2059,7 @@ pub fn build_layout_and_info_from_snapshot(
     snapshot.with_layout_stack(|| {
         layout_fix::stretch_single_implicit_grid_column(&mut layout);
         flatten_display_contents(&mut layout, &mut info_node);
+        layout_fix::resolve_grid_content_tracks(&mut layout, &mut info_node, viewport);
     });
     (layout, info_node, animation_inputs)
 }
