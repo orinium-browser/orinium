@@ -24,13 +24,13 @@ use crate::platform::locale;
 /// Owns the JS worker, its mirror DOM mapping, and script wait queues.
 pub(super) struct ScriptRuntime {
     /// JS runtime on a background thread, sharing a mirror of the document.
-    processor: Option<JsProcessor>,
+    pub(super) processor: Option<JsProcessor>,
     /// JS-facing dom id per live node address of the committed tree.
     dom_ids: HashMap<usize, u64>,
     /// Number of ordered JS tasks sent but not yet applied. Mirror syncs wait
     /// until this reaches zero so the mirror and the real tree cannot diverge
     /// in the middle of a task.
-    pending_tasks: usize,
+    pub(super) pending_tasks: usize,
     /// Versions of the counted tasks above. Tracking by version keeps timer
     /// pokes (which are tracked separately) from decrementing the count.
     pending_counted: HashSet<u64>,

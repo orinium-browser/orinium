@@ -26,7 +26,7 @@ use crate::engine::{
     js::{
         JsDevToolsRequest, JsDynamicImageRequest, JsDynamicScriptRequest, JsDynamicScriptSource,
         JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse, JsIframeFetchRequest,
-        JsModuleFetchRequest, JsTask, JsTraceEvent,
+        JsModuleFetchRequest, JsProcessor, JsTask, JsTraceEvent,
     },
     layouter::{
         self, InheritedCss, LayoutResult, NodeId,
@@ -1543,6 +1543,26 @@ impl WebView {
 
     pub fn base_url(&self) -> Option<&Url> {
         self.loader.base_url()
+    }
+
+    /// Returns the classic scripts collected from the document, in order.
+    pub fn classic_scripts(&self) -> &[ClassicScript] {
+        &self.loader.classic_scripts
+    }
+
+    /// Returns the background JS processor, if one is running.
+    pub fn js_processor(&self) -> Option<&JsProcessor> {
+        self.script.processor.as_ref()
+    }
+
+    /// Returns the number of JS tasks sent but not yet applied.
+    pub fn pending_js_tasks(&self) -> usize {
+        self.script.pending_tasks()
+    }
+
+    /// Increments the pending JS task counter.
+    pub fn add_pending_js_task(&mut self) {
+        self.script.pending_tasks += 1;
     }
 
     pub fn set_animation_visible(&mut self, visible: bool) {

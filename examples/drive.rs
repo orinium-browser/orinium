@@ -586,7 +586,7 @@ impl Probe {
         let mut inline = 0;
         let mut external = 0;
         let mut modules = 0;
-        for script in &self.wv.classic_scripts {
+        for script in self.wv.classic_scripts() {
             match script {
                 ClassicScript::Inline(_) => inline += 1,
                 ClassicScript::External { .. } => external += 1,
@@ -643,7 +643,7 @@ impl Probe {
 /// Sends a probe-owned script to the JS thread, keeping the pending-task
 /// bookkeeping in sync.
 fn send_probe_script(wv: &mut WebView, source: &str) {
-    let sent = if let Some(processor) = wv.js_processor.as_ref() {
+    let sent = if let Some(processor) = wv.js_processor() {
         processor.send(JsTask::RunScript {
             source: source.to_string(),
             label: None,
@@ -653,7 +653,7 @@ fn send_probe_script(wv: &mut WebView, source: &str) {
         false
     };
     if sent {
-        wv.pending_js_tasks += 1;
+        wv.add_pending_js_task();
     }
 }
 
@@ -849,7 +849,7 @@ fn drive(target: Url) {
                 probe.dom_version(),
                 probe.dom_commits,
                 probe.scripts.len(),
-                probe.wv.pending_js_tasks,
+                probe.wv.pending_js_tasks(),
             );
         }
 
