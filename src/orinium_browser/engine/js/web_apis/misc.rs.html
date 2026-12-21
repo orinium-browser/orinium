@@ -315,465 +315,501 @@
 <a href=#315 id=315 data-nosnippet>315</a>    (<span class="string">"set"</span>, form_data_set),
 <a href=#316 id=316 data-nosnippet>316</a>    (<span class="string">"forEach"</span>, form_data_for_each),
 <a href=#317 id=317 data-nosnippet>317</a>    (<span class="string">"entries"</span>, form_data_entries),
-<a href=#318 id=318 data-nosnippet>318</a>    (<span class="string">"keys"</span>, form_data_keys),
-<a href=#319 id=319 data-nosnippet>319</a>    (<span class="string">"values"</span>, form_data_values),
-<a href=#320 id=320 data-nosnippet>320</a>    (<span class="string">"toString"</span>, form_data_to_string),
-<a href=#321 id=321 data-nosnippet>321</a>];
-<a href=#322 id=322 data-nosnippet>322</a>
-<a href=#323 id=323 data-nosnippet>323</a><span class="kw">fn </span>install_form_data(engine: <span class="kw-2">&amp;mut </span>pixi_byte::JSEngine) {
-<a href=#324 id=324 data-nosnippet>324</a>    <span class="kw">let </span><span class="kw-2">mut </span>constructor = JSObject::new();
-<a href=#325 id=325 data-nosnippet>325</a>    constructor.set(
-<a href=#326 id=326 data-nosnippet>326</a>        <span class="string">"__construct__"</span>.to_string(),
-<a href=#327 id=327 data-nosnippet>327</a>        JSValue::from_native_function(form_data_constructor),
-<a href=#328 id=328 data-nosnippet>328</a>    );
-<a href=#329 id=329 data-nosnippet>329</a>    <span class="kw">let </span>prototype = Rc::new(RefCell::new(JSObject::new()));
-<a href=#330 id=330 data-nosnippet>330</a>    <span class="kw">for </span>(name, function) <span class="kw">in </span>FORM_DATA_METHODS {
-<a href=#331 id=331 data-nosnippet>331</a>        prototype
-<a href=#332 id=332 data-nosnippet>332</a>            .borrow_mut()
-<a href=#333 id=333 data-nosnippet>333</a>            .set(name.to_string(), JSValue::from_native_function(<span class="kw-2">*</span>function));
-<a href=#334 id=334 data-nosnippet>334</a>    }
-<a href=#335 id=335 data-nosnippet>335</a>    constructor.set(<span class="string">"prototype"</span>.to_string(), JSValue::from_object(prototype));
-<a href=#336 id=336 data-nosnippet>336</a>    engine.global_mut().borrow_mut().set(
-<a href=#337 id=337 data-nosnippet>337</a>        <span class="string">"FormData"</span>.to_string(),
-<a href=#338 id=338 data-nosnippet>338</a>        JSValue::from_object(Rc::new(RefCell::new(constructor))),
-<a href=#339 id=339 data-nosnippet>339</a>    );
-<a href=#340 id=340 data-nosnippet>340</a>}
-<a href=#341 id=341 data-nosnippet>341</a>
-<a href=#342 id=342 data-nosnippet>342</a><span class="kw">fn </span>form_data_constructor(_vm: <span class="kw-2">&amp;mut </span>VM, _args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#343 id=343 data-nosnippet>343</a>    <span class="comment">// A `&lt;form&gt;` element argument would need name/value collection; plain
-<a href=#344 id=344 data-nosnippet>344</a>    // programmatic construction (the common Closure pattern) is supported.
-<a href=#345 id=345 data-nosnippet>345</a>    </span><span class="prelude-val">Ok</span>(JSValue::from_object(make_form_data(Vec::new())))
-<a href=#346 id=346 data-nosnippet>346</a>}
-<a href=#347 id=347 data-nosnippet>347</a>
-<a href=#348 id=348 data-nosnippet>348</a><span class="kw">fn </span>make_form_data(entries: Vec&lt;(String, String)&gt;) -&gt; Rc&lt;RefCell&lt;JSObject&gt;&gt; {
-<a href=#349 id=349 data-nosnippet>349</a>    <span class="kw">let </span><span class="kw-2">mut </span>form = JSObject::new();
-<a href=#350 id=350 data-nosnippet>350</a>    form.set(FORM_DATA_MARKER.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
-<a href=#351 id=351 data-nosnippet>351</a>    <span class="comment">// Methods are attached to the instance: the VM uses a constructor's
-<a href=#352 id=352 data-nosnippet>352</a>    // returned object verbatim, skipping the `prototype` link.
-<a href=#353 id=353 data-nosnippet>353</a>    </span><span class="kw">for </span>(name, function) <span class="kw">in </span>FORM_DATA_METHODS {
-<a href=#354 id=354 data-nosnippet>354</a>        form.set(name.to_string(), JSValue::from_native_function(<span class="kw-2">*</span>function));
-<a href=#355 id=355 data-nosnippet>355</a>    }
-<a href=#356 id=356 data-nosnippet>356</a>    <span class="kw">let </span><span class="kw-2">mut </span>form = form;
-<a href=#357 id=357 data-nosnippet>357</a>    <span class="kw">let </span><span class="kw-2">mut </span>serializer = url::form_urlencoded::Serializer::new(String::new());
-<a href=#358 id=358 data-nosnippet>358</a>    <span class="kw">for </span>(name, value) <span class="kw">in </span><span class="kw-2">&amp;</span>entries {
-<a href=#359 id=359 data-nosnippet>359</a>        serializer.append_pair(name, value);
-<a href=#360 id=360 data-nosnippet>360</a>    }
-<a href=#361 id=361 data-nosnippet>361</a>    form.set(
-<a href=#362 id=362 data-nosnippet>362</a>        <span class="string">"__orinium_form_entries"</span>.to_string(),
-<a href=#363 id=363 data-nosnippet>363</a>        JSValue::from_string(serializer.finish()),
-<a href=#364 id=364 data-nosnippet>364</a>    );
-<a href=#365 id=365 data-nosnippet>365</a>    Rc::new(RefCell::new(form))
-<a href=#366 id=366 data-nosnippet>366</a>}
-<a href=#367 id=367 data-nosnippet>367</a>
-<a href=#368 id=368 data-nosnippet>368</a><span class="kw">fn </span>form_data_receiver(args: <span class="kw-2">&amp;</span>[JSValue]) -&gt; JSResult&lt;Rc&lt;RefCell&lt;JSObject&gt;&gt;&gt; {
-<a href=#369 id=369 data-nosnippet>369</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(object) = args.first().and_then(JSValue::as_object) <span class="kw">else </span>{
-<a href=#370 id=370 data-nosnippet>370</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(JSError::TypeError(
-<a href=#371 id=371 data-nosnippet>371</a>            <span class="string">"FormData method called on incompatible receiver"</span>.to_string(),
-<a href=#372 id=372 data-nosnippet>372</a>        ));
-<a href=#373 id=373 data-nosnippet>373</a>    };
-<a href=#374 id=374 data-nosnippet>374</a>    <span class="kw">if </span>object.borrow().get(FORM_DATA_MARKER).as_boolean() != <span class="prelude-val">Some</span>(<span class="bool-val">true</span>) {
-<a href=#375 id=375 data-nosnippet>375</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(JSError::TypeError(
-<a href=#376 id=376 data-nosnippet>376</a>            <span class="string">"FormData method called on incompatible receiver"</span>.to_string(),
-<a href=#377 id=377 data-nosnippet>377</a>        ));
-<a href=#378 id=378 data-nosnippet>378</a>    }
-<a href=#379 id=379 data-nosnippet>379</a>    <span class="prelude-val">Ok</span>(object)
-<a href=#380 id=380 data-nosnippet>380</a>}
-<a href=#381 id=381 data-nosnippet>381</a>
-<a href=#382 id=382 data-nosnippet>382</a><span class="kw">fn </span>form_data_pairs(form: <span class="kw-2">&amp;</span>Rc&lt;RefCell&lt;JSObject&gt;&gt;) -&gt; Vec&lt;(String, String)&gt; {
-<a href=#383 id=383 data-nosnippet>383</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(source) = form
-<a href=#384 id=384 data-nosnippet>384</a>        .borrow()
-<a href=#385 id=385 data-nosnippet>385</a>        .get(<span class="string">"__orinium_form_entries"</span>)
-<a href=#386 id=386 data-nosnippet>386</a>        .as_string_owned()
-<a href=#387 id=387 data-nosnippet>387</a>    <span class="kw">else </span>{
-<a href=#388 id=388 data-nosnippet>388</a>        <span class="kw">return </span>Vec::new();
-<a href=#389 id=389 data-nosnippet>389</a>    };
-<a href=#390 id=390 data-nosnippet>390</a>    url::form_urlencoded::parse(source.as_bytes())
-<a href=#391 id=391 data-nosnippet>391</a>        .into_owned()
-<a href=#392 id=392 data-nosnippet>392</a>        .collect()
-<a href=#393 id=393 data-nosnippet>393</a>}
-<a href=#394 id=394 data-nosnippet>394</a>
-<a href=#395 id=395 data-nosnippet>395</a><span class="kw">fn </span>set_form_data_pairs(form: <span class="kw-2">&amp;</span>Rc&lt;RefCell&lt;JSObject&gt;&gt;, pairs: <span class="kw-2">&amp;</span>[(String, String)]) {
-<a href=#396 id=396 data-nosnippet>396</a>    <span class="kw">let </span><span class="kw-2">mut </span>serializer = url::form_urlencoded::Serializer::new(String::new());
-<a href=#397 id=397 data-nosnippet>397</a>    serializer.extend_pairs(pairs.iter().map(|(key, value)| (key, value)));
-<a href=#398 id=398 data-nosnippet>398</a>    form.borrow_mut().set(
-<a href=#399 id=399 data-nosnippet>399</a>        <span class="string">"__orinium_form_entries"</span>.to_string(),
-<a href=#400 id=400 data-nosnippet>400</a>        JSValue::from_string(serializer.finish()),
-<a href=#401 id=401 data-nosnippet>401</a>    );
-<a href=#402 id=402 data-nosnippet>402</a>}
-<a href=#403 id=403 data-nosnippet>403</a>
-<a href=#404 id=404 data-nosnippet>404</a><span class="kw">fn </span>form_data_append(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#405 id=405 data-nosnippet>405</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
-<a href=#406 id=406 data-nosnippet>406</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
-<a href=#407 id=407 data-nosnippet>407</a>    <span class="kw">let </span>value = args.get(<span class="number">2</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
-<a href=#408 id=408 data-nosnippet>408</a>    <span class="kw">let </span><span class="kw-2">mut </span>pairs = form_data_pairs(<span class="kw-2">&amp;</span>form);
-<a href=#409 id=409 data-nosnippet>409</a>    pairs.push((name, value));
-<a href=#410 id=410 data-nosnippet>410</a>    set_form_data_pairs(<span class="kw-2">&amp;</span>form, <span class="kw-2">&amp;</span>pairs);
-<a href=#411 id=411 data-nosnippet>411</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#412 id=412 data-nosnippet>412</a>}
-<a href=#413 id=413 data-nosnippet>413</a>
-<a href=#414 id=414 data-nosnippet>414</a><span class="kw">fn </span>form_data_set(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#415 id=415 data-nosnippet>415</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
-<a href=#416 id=416 data-nosnippet>416</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
-<a href=#417 id=417 data-nosnippet>417</a>    <span class="kw">let </span>value = args.get(<span class="number">2</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
-<a href=#418 id=418 data-nosnippet>418</a>    <span class="kw">let </span><span class="kw-2">mut </span>pairs = form_data_pairs(<span class="kw-2">&amp;</span>form);
-<a href=#419 id=419 data-nosnippet>419</a>    pairs.retain(|(key, <span class="kw">_</span>)| key != <span class="kw-2">&amp;</span>name);
-<a href=#420 id=420 data-nosnippet>420</a>    pairs.push((name, value));
-<a href=#421 id=421 data-nosnippet>421</a>    set_form_data_pairs(<span class="kw-2">&amp;</span>form, <span class="kw-2">&amp;</span>pairs);
-<a href=#422 id=422 data-nosnippet>422</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#423 id=423 data-nosnippet>423</a>}
-<a href=#424 id=424 data-nosnippet>424</a>
-<a href=#425 id=425 data-nosnippet>425</a><span class="kw">fn </span>form_data_get(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#426 id=426 data-nosnippet>426</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
-<a href=#427 id=427 data-nosnippet>427</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
-<a href=#428 id=428 data-nosnippet>428</a>    <span class="prelude-val">Ok</span>(form_data_pairs(<span class="kw-2">&amp;</span>form)
-<a href=#429 id=429 data-nosnippet>429</a>        .into_iter()
-<a href=#430 id=430 data-nosnippet>430</a>        .find_map(|(key, value)| (key == name).then_some(JSValue::from_string(value)))
-<a href=#431 id=431 data-nosnippet>431</a>        .unwrap_or(JSValue::null()))
-<a href=#432 id=432 data-nosnippet>432</a>}
-<a href=#433 id=433 data-nosnippet>433</a>
-<a href=#434 id=434 data-nosnippet>434</a><span class="kw">fn </span>form_data_get_all(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#435 id=435 data-nosnippet>435</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
-<a href=#436 id=436 data-nosnippet>436</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
-<a href=#437 id=437 data-nosnippet>437</a>    <span class="kw">let </span>values = form_data_pairs(<span class="kw-2">&amp;</span>form)
-<a href=#438 id=438 data-nosnippet>438</a>        .into_iter()
-<a href=#439 id=439 data-nosnippet>439</a>        .filter(|(key, <span class="kw">_</span>)| key == <span class="kw-2">&amp;</span>name)
-<a href=#440 id=440 data-nosnippet>440</a>        .map(|(<span class="kw">_</span>, value)| JSValue::from_string(value))
-<a href=#441 id=441 data-nosnippet>441</a>        .collect();
-<a href=#442 id=442 data-nosnippet>442</a>    <span class="prelude-val">Ok</span>(vm.array_from_values(values))
-<a href=#443 id=443 data-nosnippet>443</a>}
-<a href=#444 id=444 data-nosnippet>444</a>
-<a href=#445 id=445 data-nosnippet>445</a><span class="kw">fn </span>form_data_has(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#446 id=446 data-nosnippet>446</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
-<a href=#447 id=447 data-nosnippet>447</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
-<a href=#448 id=448 data-nosnippet>448</a>    <span class="prelude-val">Ok</span>(JSValue::from_bool(
-<a href=#449 id=449 data-nosnippet>449</a>        form_data_pairs(<span class="kw-2">&amp;</span>form).iter().any(|(key, <span class="kw">_</span>)| key == <span class="kw-2">&amp;</span>name),
-<a href=#450 id=450 data-nosnippet>450</a>    ))
-<a href=#451 id=451 data-nosnippet>451</a>}
-<a href=#452 id=452 data-nosnippet>452</a>
-<a href=#453 id=453 data-nosnippet>453</a><span class="kw">fn </span>form_data_delete(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#454 id=454 data-nosnippet>454</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
-<a href=#455 id=455 data-nosnippet>455</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
-<a href=#456 id=456 data-nosnippet>456</a>    <span class="kw">let </span><span class="kw-2">mut </span>pairs = form_data_pairs(<span class="kw-2">&amp;</span>form);
-<a href=#457 id=457 data-nosnippet>457</a>    pairs.retain(|(key, <span class="kw">_</span>)| key != <span class="kw-2">&amp;</span>name);
-<a href=#458 id=458 data-nosnippet>458</a>    set_form_data_pairs(<span class="kw-2">&amp;</span>form, <span class="kw-2">&amp;</span>pairs);
-<a href=#459 id=459 data-nosnippet>459</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#460 id=460 data-nosnippet>460</a>}
-<a href=#461 id=461 data-nosnippet>461</a>
-<a href=#462 id=462 data-nosnippet>462</a><span class="kw">fn </span>form_data_for_each(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#463 id=463 data-nosnippet>463</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
-<a href=#464 id=464 data-nosnippet>464</a>    <span class="kw">let </span>callback = args.get(<span class="number">1</span>).cloned().unwrap_or(JSValue::undefined());
-<a href=#465 id=465 data-nosnippet>465</a>    <span class="kw">if </span>!is_callable(<span class="kw-2">&amp;</span>callback) {
-<a href=#466 id=466 data-nosnippet>466</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(JSError::TypeError(
-<a href=#467 id=467 data-nosnippet>467</a>            <span class="string">"FormData.forEach: callback must be callable"</span>.to_string(),
-<a href=#468 id=468 data-nosnippet>468</a>        ));
-<a href=#469 id=469 data-nosnippet>469</a>    }
-<a href=#470 id=470 data-nosnippet>470</a>    <span class="kw">for </span>(name, value) <span class="kw">in </span>form_data_pairs(<span class="kw-2">&amp;</span>form) {
-<a href=#471 id=471 data-nosnippet>471</a>        vm.call(
-<a href=#472 id=472 data-nosnippet>472</a>            callback.clone(),
-<a href=#473 id=473 data-nosnippet>473</a>            args.first().cloned().unwrap_or(JSValue::undefined()),
-<a href=#474 id=474 data-nosnippet>474</a>            <span class="macro">vec!</span>[
-<a href=#475 id=475 data-nosnippet>475</a>                JSValue::from_string(value),
-<a href=#476 id=476 data-nosnippet>476</a>                JSValue::from_string(name),
-<a href=#477 id=477 data-nosnippet>477</a>                args.first().cloned().unwrap_or(JSValue::undefined()),
-<a href=#478 id=478 data-nosnippet>478</a>            ],
-<a href=#479 id=479 data-nosnippet>479</a>        )<span class="question-mark">?</span>;
-<a href=#480 id=480 data-nosnippet>480</a>    }
-<a href=#481 id=481 data-nosnippet>481</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#482 id=482 data-nosnippet>482</a>}
-<a href=#483 id=483 data-nosnippet>483</a>
-<a href=#484 id=484 data-nosnippet>484</a><span class="kw">fn </span>form_data_entries(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#485 id=485 data-nosnippet>485</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
-<a href=#486 id=486 data-nosnippet>486</a>    <span class="kw">let </span>values = form_data_pairs(<span class="kw-2">&amp;</span>form)
-<a href=#487 id=487 data-nosnippet>487</a>        .into_iter()
-<a href=#488 id=488 data-nosnippet>488</a>        .map(|(name, value)| {
-<a href=#489 id=489 data-nosnippet>489</a>            vm.array_from_values(<span class="macro">vec!</span>[
-<a href=#490 id=490 data-nosnippet>490</a>                JSValue::from_string(name),
-<a href=#491 id=491 data-nosnippet>491</a>                JSValue::from_string(value),
-<a href=#492 id=492 data-nosnippet>492</a>            ])
-<a href=#493 id=493 data-nosnippet>493</a>        })
-<a href=#494 id=494 data-nosnippet>494</a>        .collect();
-<a href=#495 id=495 data-nosnippet>495</a>    <span class="prelude-val">Ok</span>(vm.array_from_values(values))
-<a href=#496 id=496 data-nosnippet>496</a>}
-<a href=#497 id=497 data-nosnippet>497</a>
-<a href=#498 id=498 data-nosnippet>498</a><span class="kw">fn </span>form_data_keys(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#499 id=499 data-nosnippet>499</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
-<a href=#500 id=500 data-nosnippet>500</a>    <span class="kw">let _ </span>= form;
-<a href=#501 id=501 data-nosnippet>501</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#318 id=318 data-nosnippet>318</a>    (<span class="string">"@@iterator"</span>, form_data_entries),
+<a href=#319 id=319 data-nosnippet>319</a>    (<span class="string">"keys"</span>, form_data_keys),
+<a href=#320 id=320 data-nosnippet>320</a>    (<span class="string">"values"</span>, form_data_values),
+<a href=#321 id=321 data-nosnippet>321</a>    (<span class="string">"toString"</span>, form_data_to_string),
+<a href=#322 id=322 data-nosnippet>322</a>];
+<a href=#323 id=323 data-nosnippet>323</a>
+<a href=#324 id=324 data-nosnippet>324</a><span class="kw">fn </span>install_form_data(engine: <span class="kw-2">&amp;mut </span>pixi_byte::JSEngine) {
+<a href=#325 id=325 data-nosnippet>325</a>    <span class="kw">let </span><span class="kw-2">mut </span>constructor = JSObject::new();
+<a href=#326 id=326 data-nosnippet>326</a>    constructor.set(
+<a href=#327 id=327 data-nosnippet>327</a>        <span class="string">"__construct__"</span>.to_string(),
+<a href=#328 id=328 data-nosnippet>328</a>        JSValue::from_native_function(form_data_constructor),
+<a href=#329 id=329 data-nosnippet>329</a>    );
+<a href=#330 id=330 data-nosnippet>330</a>    <span class="kw">let </span>prototype = Rc::new(RefCell::new(JSObject::new()));
+<a href=#331 id=331 data-nosnippet>331</a>    <span class="kw">for </span>(name, function) <span class="kw">in </span>FORM_DATA_METHODS {
+<a href=#332 id=332 data-nosnippet>332</a>        prototype
+<a href=#333 id=333 data-nosnippet>333</a>            .borrow_mut()
+<a href=#334 id=334 data-nosnippet>334</a>            .set(name.to_string(), JSValue::from_native_function(<span class="kw-2">*</span>function));
+<a href=#335 id=335 data-nosnippet>335</a>    }
+<a href=#336 id=336 data-nosnippet>336</a>    constructor.set(<span class="string">"prototype"</span>.to_string(), JSValue::from_object(prototype));
+<a href=#337 id=337 data-nosnippet>337</a>    engine.global_mut().borrow_mut().set(
+<a href=#338 id=338 data-nosnippet>338</a>        <span class="string">"FormData"</span>.to_string(),
+<a href=#339 id=339 data-nosnippet>339</a>        JSValue::from_object(Rc::new(RefCell::new(constructor))),
+<a href=#340 id=340 data-nosnippet>340</a>    );
+<a href=#341 id=341 data-nosnippet>341</a>}
+<a href=#342 id=342 data-nosnippet>342</a>
+<a href=#343 id=343 data-nosnippet>343</a><span class="kw">fn </span>form_data_constructor(_vm: <span class="kw-2">&amp;mut </span>VM, _args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#344 id=344 data-nosnippet>344</a>    <span class="comment">// A `&lt;form&gt;` element argument would need name/value collection; plain
+<a href=#345 id=345 data-nosnippet>345</a>    // programmatic construction (the common Closure pattern) is supported.
+<a href=#346 id=346 data-nosnippet>346</a>    </span><span class="prelude-val">Ok</span>(JSValue::from_object(make_form_data(Vec::new())))
+<a href=#347 id=347 data-nosnippet>347</a>}
+<a href=#348 id=348 data-nosnippet>348</a>
+<a href=#349 id=349 data-nosnippet>349</a><span class="kw">fn </span>make_form_data(entries: Vec&lt;(String, String)&gt;) -&gt; Rc&lt;RefCell&lt;JSObject&gt;&gt; {
+<a href=#350 id=350 data-nosnippet>350</a>    <span class="kw">let </span><span class="kw-2">mut </span>form = JSObject::new();
+<a href=#351 id=351 data-nosnippet>351</a>    form.set(FORM_DATA_MARKER.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
+<a href=#352 id=352 data-nosnippet>352</a>    <span class="comment">// Methods are attached to the instance: the VM uses a constructor's
+<a href=#353 id=353 data-nosnippet>353</a>    // returned object verbatim, skipping the `prototype` link.
+<a href=#354 id=354 data-nosnippet>354</a>    </span><span class="kw">for </span>(name, function) <span class="kw">in </span>FORM_DATA_METHODS {
+<a href=#355 id=355 data-nosnippet>355</a>        form.set(name.to_string(), JSValue::from_native_function(<span class="kw-2">*</span>function));
+<a href=#356 id=356 data-nosnippet>356</a>    }
+<a href=#357 id=357 data-nosnippet>357</a>    <span class="kw">let </span><span class="kw-2">mut </span>form = form;
+<a href=#358 id=358 data-nosnippet>358</a>    <span class="kw">let </span><span class="kw-2">mut </span>serializer = url::form_urlencoded::Serializer::new(String::new());
+<a href=#359 id=359 data-nosnippet>359</a>    <span class="kw">for </span>(name, value) <span class="kw">in </span><span class="kw-2">&amp;</span>entries {
+<a href=#360 id=360 data-nosnippet>360</a>        serializer.append_pair(name, value);
+<a href=#361 id=361 data-nosnippet>361</a>    }
+<a href=#362 id=362 data-nosnippet>362</a>    form.set(
+<a href=#363 id=363 data-nosnippet>363</a>        <span class="string">"__orinium_form_entries"</span>.to_string(),
+<a href=#364 id=364 data-nosnippet>364</a>        JSValue::from_string(serializer.finish()),
+<a href=#365 id=365 data-nosnippet>365</a>    );
+<a href=#366 id=366 data-nosnippet>366</a>    Rc::new(RefCell::new(form))
+<a href=#367 id=367 data-nosnippet>367</a>}
+<a href=#368 id=368 data-nosnippet>368</a>
+<a href=#369 id=369 data-nosnippet>369</a><span class="kw">fn </span>form_data_receiver(args: <span class="kw-2">&amp;</span>[JSValue]) -&gt; JSResult&lt;Rc&lt;RefCell&lt;JSObject&gt;&gt;&gt; {
+<a href=#370 id=370 data-nosnippet>370</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(object) = args.first().and_then(JSValue::as_object) <span class="kw">else </span>{
+<a href=#371 id=371 data-nosnippet>371</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(JSError::TypeError(
+<a href=#372 id=372 data-nosnippet>372</a>            <span class="string">"FormData method called on incompatible receiver"</span>.to_string(),
+<a href=#373 id=373 data-nosnippet>373</a>        ));
+<a href=#374 id=374 data-nosnippet>374</a>    };
+<a href=#375 id=375 data-nosnippet>375</a>    <span class="kw">if </span>object.borrow().get(FORM_DATA_MARKER).as_boolean() != <span class="prelude-val">Some</span>(<span class="bool-val">true</span>) {
+<a href=#376 id=376 data-nosnippet>376</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(JSError::TypeError(
+<a href=#377 id=377 data-nosnippet>377</a>            <span class="string">"FormData method called on incompatible receiver"</span>.to_string(),
+<a href=#378 id=378 data-nosnippet>378</a>        ));
+<a href=#379 id=379 data-nosnippet>379</a>    }
+<a href=#380 id=380 data-nosnippet>380</a>    <span class="prelude-val">Ok</span>(object)
+<a href=#381 id=381 data-nosnippet>381</a>}
+<a href=#382 id=382 data-nosnippet>382</a>
+<a href=#383 id=383 data-nosnippet>383</a><span class="kw">fn </span>form_data_pairs(form: <span class="kw-2">&amp;</span>Rc&lt;RefCell&lt;JSObject&gt;&gt;) -&gt; Vec&lt;(String, String)&gt; {
+<a href=#384 id=384 data-nosnippet>384</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(source) = form
+<a href=#385 id=385 data-nosnippet>385</a>        .borrow()
+<a href=#386 id=386 data-nosnippet>386</a>        .get(<span class="string">"__orinium_form_entries"</span>)
+<a href=#387 id=387 data-nosnippet>387</a>        .as_string_owned()
+<a href=#388 id=388 data-nosnippet>388</a>    <span class="kw">else </span>{
+<a href=#389 id=389 data-nosnippet>389</a>        <span class="kw">return </span>Vec::new();
+<a href=#390 id=390 data-nosnippet>390</a>    };
+<a href=#391 id=391 data-nosnippet>391</a>    url::form_urlencoded::parse(source.as_bytes())
+<a href=#392 id=392 data-nosnippet>392</a>        .into_owned()
+<a href=#393 id=393 data-nosnippet>393</a>        .collect()
+<a href=#394 id=394 data-nosnippet>394</a>}
+<a href=#395 id=395 data-nosnippet>395</a>
+<a href=#396 id=396 data-nosnippet>396</a><span class="kw">fn </span>set_form_data_pairs(form: <span class="kw-2">&amp;</span>Rc&lt;RefCell&lt;JSObject&gt;&gt;, pairs: <span class="kw-2">&amp;</span>[(String, String)]) {
+<a href=#397 id=397 data-nosnippet>397</a>    <span class="kw">let </span><span class="kw-2">mut </span>serializer = url::form_urlencoded::Serializer::new(String::new());
+<a href=#398 id=398 data-nosnippet>398</a>    serializer.extend_pairs(pairs.iter().map(|(key, value)| (key, value)));
+<a href=#399 id=399 data-nosnippet>399</a>    form.borrow_mut().set(
+<a href=#400 id=400 data-nosnippet>400</a>        <span class="string">"__orinium_form_entries"</span>.to_string(),
+<a href=#401 id=401 data-nosnippet>401</a>        JSValue::from_string(serializer.finish()),
+<a href=#402 id=402 data-nosnippet>402</a>    );
+<a href=#403 id=403 data-nosnippet>403</a>}
+<a href=#404 id=404 data-nosnippet>404</a>
+<a href=#405 id=405 data-nosnippet>405</a><span class="kw">fn </span>form_data_append(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#406 id=406 data-nosnippet>406</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
+<a href=#407 id=407 data-nosnippet>407</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
+<a href=#408 id=408 data-nosnippet>408</a>    <span class="kw">let </span>value = args.get(<span class="number">2</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
+<a href=#409 id=409 data-nosnippet>409</a>    <span class="kw">let </span><span class="kw-2">mut </span>pairs = form_data_pairs(<span class="kw-2">&amp;</span>form);
+<a href=#410 id=410 data-nosnippet>410</a>    pairs.push((name, value));
+<a href=#411 id=411 data-nosnippet>411</a>    set_form_data_pairs(<span class="kw-2">&amp;</span>form, <span class="kw-2">&amp;</span>pairs);
+<a href=#412 id=412 data-nosnippet>412</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#413 id=413 data-nosnippet>413</a>}
+<a href=#414 id=414 data-nosnippet>414</a>
+<a href=#415 id=415 data-nosnippet>415</a><span class="kw">fn </span>form_data_set(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#416 id=416 data-nosnippet>416</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
+<a href=#417 id=417 data-nosnippet>417</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
+<a href=#418 id=418 data-nosnippet>418</a>    <span class="kw">let </span>value = args.get(<span class="number">2</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
+<a href=#419 id=419 data-nosnippet>419</a>    <span class="kw">let </span><span class="kw-2">mut </span>pairs = form_data_pairs(<span class="kw-2">&amp;</span>form);
+<a href=#420 id=420 data-nosnippet>420</a>    pairs.retain(|(key, <span class="kw">_</span>)| key != <span class="kw-2">&amp;</span>name);
+<a href=#421 id=421 data-nosnippet>421</a>    pairs.push((name, value));
+<a href=#422 id=422 data-nosnippet>422</a>    set_form_data_pairs(<span class="kw-2">&amp;</span>form, <span class="kw-2">&amp;</span>pairs);
+<a href=#423 id=423 data-nosnippet>423</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#424 id=424 data-nosnippet>424</a>}
+<a href=#425 id=425 data-nosnippet>425</a>
+<a href=#426 id=426 data-nosnippet>426</a><span class="kw">fn </span>form_data_get(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#427 id=427 data-nosnippet>427</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
+<a href=#428 id=428 data-nosnippet>428</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
+<a href=#429 id=429 data-nosnippet>429</a>    <span class="prelude-val">Ok</span>(form_data_pairs(<span class="kw-2">&amp;</span>form)
+<a href=#430 id=430 data-nosnippet>430</a>        .into_iter()
+<a href=#431 id=431 data-nosnippet>431</a>        .find_map(|(key, value)| (key == name).then_some(JSValue::from_string(value)))
+<a href=#432 id=432 data-nosnippet>432</a>        .unwrap_or(JSValue::null()))
+<a href=#433 id=433 data-nosnippet>433</a>}
+<a href=#434 id=434 data-nosnippet>434</a>
+<a href=#435 id=435 data-nosnippet>435</a><span class="kw">fn </span>form_data_get_all(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#436 id=436 data-nosnippet>436</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
+<a href=#437 id=437 data-nosnippet>437</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
+<a href=#438 id=438 data-nosnippet>438</a>    <span class="kw">let </span>values = form_data_pairs(<span class="kw-2">&amp;</span>form)
+<a href=#439 id=439 data-nosnippet>439</a>        .into_iter()
+<a href=#440 id=440 data-nosnippet>440</a>        .filter(|(key, <span class="kw">_</span>)| key == <span class="kw-2">&amp;</span>name)
+<a href=#441 id=441 data-nosnippet>441</a>        .map(|(<span class="kw">_</span>, value)| JSValue::from_string(value))
+<a href=#442 id=442 data-nosnippet>442</a>        .collect();
+<a href=#443 id=443 data-nosnippet>443</a>    <span class="prelude-val">Ok</span>(vm.array_from_values(values))
+<a href=#444 id=444 data-nosnippet>444</a>}
+<a href=#445 id=445 data-nosnippet>445</a>
+<a href=#446 id=446 data-nosnippet>446</a><span class="kw">fn </span>form_data_has(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#447 id=447 data-nosnippet>447</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
+<a href=#448 id=448 data-nosnippet>448</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
+<a href=#449 id=449 data-nosnippet>449</a>    <span class="prelude-val">Ok</span>(JSValue::from_bool(
+<a href=#450 id=450 data-nosnippet>450</a>        form_data_pairs(<span class="kw-2">&amp;</span>form).iter().any(|(key, <span class="kw">_</span>)| key == <span class="kw-2">&amp;</span>name),
+<a href=#451 id=451 data-nosnippet>451</a>    ))
+<a href=#452 id=452 data-nosnippet>452</a>}
+<a href=#453 id=453 data-nosnippet>453</a>
+<a href=#454 id=454 data-nosnippet>454</a><span class="kw">fn </span>form_data_delete(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#455 id=455 data-nosnippet>455</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
+<a href=#456 id=456 data-nosnippet>456</a>    <span class="kw">let </span>name = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
+<a href=#457 id=457 data-nosnippet>457</a>    <span class="kw">let </span><span class="kw-2">mut </span>pairs = form_data_pairs(<span class="kw-2">&amp;</span>form);
+<a href=#458 id=458 data-nosnippet>458</a>    pairs.retain(|(key, <span class="kw">_</span>)| key != <span class="kw-2">&amp;</span>name);
+<a href=#459 id=459 data-nosnippet>459</a>    set_form_data_pairs(<span class="kw-2">&amp;</span>form, <span class="kw-2">&amp;</span>pairs);
+<a href=#460 id=460 data-nosnippet>460</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#461 id=461 data-nosnippet>461</a>}
+<a href=#462 id=462 data-nosnippet>462</a>
+<a href=#463 id=463 data-nosnippet>463</a><span class="kw">fn </span>form_data_for_each(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#464 id=464 data-nosnippet>464</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
+<a href=#465 id=465 data-nosnippet>465</a>    <span class="kw">let </span>callback = args.get(<span class="number">1</span>).cloned().unwrap_or(JSValue::undefined());
+<a href=#466 id=466 data-nosnippet>466</a>    <span class="kw">if </span>!is_callable(<span class="kw-2">&amp;</span>callback) {
+<a href=#467 id=467 data-nosnippet>467</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(JSError::TypeError(
+<a href=#468 id=468 data-nosnippet>468</a>            <span class="string">"FormData.forEach: callback must be callable"</span>.to_string(),
+<a href=#469 id=469 data-nosnippet>469</a>        ));
+<a href=#470 id=470 data-nosnippet>470</a>    }
+<a href=#471 id=471 data-nosnippet>471</a>    <span class="kw">for </span>(name, value) <span class="kw">in </span>form_data_pairs(<span class="kw-2">&amp;</span>form) {
+<a href=#472 id=472 data-nosnippet>472</a>        vm.call(
+<a href=#473 id=473 data-nosnippet>473</a>            callback.clone(),
+<a href=#474 id=474 data-nosnippet>474</a>            args.first().cloned().unwrap_or(JSValue::undefined()),
+<a href=#475 id=475 data-nosnippet>475</a>            <span class="macro">vec!</span>[
+<a href=#476 id=476 data-nosnippet>476</a>                JSValue::from_string(value),
+<a href=#477 id=477 data-nosnippet>477</a>                JSValue::from_string(name),
+<a href=#478 id=478 data-nosnippet>478</a>                args.first().cloned().unwrap_or(JSValue::undefined()),
+<a href=#479 id=479 data-nosnippet>479</a>            ],
+<a href=#480 id=480 data-nosnippet>480</a>        )<span class="question-mark">?</span>;
+<a href=#481 id=481 data-nosnippet>481</a>    }
+<a href=#482 id=482 data-nosnippet>482</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#483 id=483 data-nosnippet>483</a>}
+<a href=#484 id=484 data-nosnippet>484</a>
+<a href=#485 id=485 data-nosnippet>485</a><span class="kw">fn </span>form_data_iterator(args: <span class="kw-2">&amp;</span>[JSValue], kind: <span class="kw-2">&amp;</span>str) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#486 id=486 data-nosnippet>486</a>    <span class="kw">let </span>form = form_data_receiver(args)<span class="question-mark">?</span>;
+<a href=#487 id=487 data-nosnippet>487</a>    <span class="kw">let </span><span class="kw-2">mut </span>iter = JSObject::new();
+<a href=#488 id=488 data-nosnippet>488</a>    iter.set(<span class="string">"form"</span>.into(), JSValue::from_object(form));
+<a href=#489 id=489 data-nosnippet>489</a>    iter.set(<span class="string">"kind"</span>.into(), JSValue::from_string(kind.into()));
+<a href=#490 id=490 data-nosnippet>490</a>    iter.set(<span class="string">"index"</span>.into(), JSValue::from_number(<span class="number">0.0</span>));
+<a href=#491 id=491 data-nosnippet>491</a>    iter.set(
+<a href=#492 id=492 data-nosnippet>492</a>        <span class="string">"next"</span>.into(),
+<a href=#493 id=493 data-nosnippet>493</a>        JSValue::from_native_function(form_data_iterator_next),
+<a href=#494 id=494 data-nosnippet>494</a>    );
+<a href=#495 id=495 data-nosnippet>495</a>    iter.set(
+<a href=#496 id=496 data-nosnippet>496</a>        <span class="string">"@@iterator"</span>.into(),
+<a href=#497 id=497 data-nosnippet>497</a>        JSValue::from_native_function(|<span class="kw">_</span>, args| {
+<a href=#498 id=498 data-nosnippet>498</a>            <span class="prelude-val">Ok</span>(args.first().cloned().unwrap_or(JSValue::undefined()))
+<a href=#499 id=499 data-nosnippet>499</a>        }),
+<a href=#500 id=500 data-nosnippet>500</a>    );
+<a href=#501 id=501 data-nosnippet>501</a>    <span class="prelude-val">Ok</span>(JSValue::from_object(Rc::new(RefCell::new(iter))))
 <a href=#502 id=502 data-nosnippet>502</a>}
 <a href=#503 id=503 data-nosnippet>503</a>
-<a href=#504 id=504 data-nosnippet>504</a><span class="kw">fn </span>form_data_values(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#505 id=505 data-nosnippet>505</a>    <span class="kw">let _ </span>= args;
-<a href=#506 id=506 data-nosnippet>506</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#507 id=507 data-nosnippet>507</a>}
-<a href=#508 id=508 data-nosnippet>508</a>
-<a href=#509 id=509 data-nosnippet>509</a><span class="kw">fn </span>form_data_to_string(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#510 id=510 data-nosnippet>510</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
-<a href=#511 id=511 data-nosnippet>511</a>    <span class="prelude-val">Ok</span>(form.borrow().get(<span class="string">"__orinium_form_entries"</span>))
-<a href=#512 id=512 data-nosnippet>512</a>}
-<a href=#513 id=513 data-nosnippet>513</a>
-<a href=#514 id=514 data-nosnippet>514</a><span class="comment">// ---------------------------------------------------------------------------
-<a href=#515 id=515 data-nosnippet>515</a>// DOMParser
-<a href=#516 id=516 data-nosnippet>516</a>// ---------------------------------------------------------------------------
-<a href=#517 id=517 data-nosnippet>517</a>
-<a href=#518 id=518 data-nosnippet>518</a></span><span class="kw">fn </span>install_dom_parser(engine: <span class="kw-2">&amp;mut </span>pixi_byte::JSEngine) {
-<a href=#519 id=519 data-nosnippet>519</a>    <span class="kw">let </span><span class="kw-2">mut </span>constructor = JSObject::new();
-<a href=#520 id=520 data-nosnippet>520</a>    constructor.set(
-<a href=#521 id=521 data-nosnippet>521</a>        <span class="string">"__construct__"</span>.to_string(),
-<a href=#522 id=522 data-nosnippet>522</a>        JSValue::from_native_function(dom_parser_constructor),
-<a href=#523 id=523 data-nosnippet>523</a>    );
-<a href=#524 id=524 data-nosnippet>524</a>    <span class="kw">let </span>prototype = Rc::new(RefCell::new(JSObject::new()));
-<a href=#525 id=525 data-nosnippet>525</a>    prototype.borrow_mut().set(
-<a href=#526 id=526 data-nosnippet>526</a>        <span class="string">"parseFromString"</span>.to_string(),
-<a href=#527 id=527 data-nosnippet>527</a>        JSValue::from_native_function(dom_parser_parse_from_string),
-<a href=#528 id=528 data-nosnippet>528</a>    );
-<a href=#529 id=529 data-nosnippet>529</a>    constructor.set(<span class="string">"prototype"</span>.to_string(), JSValue::from_object(prototype));
-<a href=#530 id=530 data-nosnippet>530</a>    engine.global_mut().borrow_mut().set(
-<a href=#531 id=531 data-nosnippet>531</a>        <span class="string">"DOMParser"</span>.to_string(),
-<a href=#532 id=532 data-nosnippet>532</a>        JSValue::from_object(Rc::new(RefCell::new(constructor))),
-<a href=#533 id=533 data-nosnippet>533</a>    );
-<a href=#534 id=534 data-nosnippet>534</a>}
-<a href=#535 id=535 data-nosnippet>535</a>
-<a href=#536 id=536 data-nosnippet>536</a><span class="kw">fn </span>dom_parser_constructor(_vm: <span class="kw-2">&amp;mut </span>VM, _args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#537 id=537 data-nosnippet>537</a>    <span class="kw">let </span><span class="kw-2">mut </span>parser = JSObject::new();
-<a href=#538 id=538 data-nosnippet>538</a>    parser.set(DOM_PARSER_MARKER.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
-<a href=#539 id=539 data-nosnippet>539</a>    <span class="comment">// Attached on the instance: the VM uses the constructor's returned object
-<a href=#540 id=540 data-nosnippet>540</a>    // verbatim, skipping the `prototype` link.
-<a href=#541 id=541 data-nosnippet>541</a>    </span>parser.set(
-<a href=#542 id=542 data-nosnippet>542</a>        <span class="string">"parseFromString"</span>.to_string(),
-<a href=#543 id=543 data-nosnippet>543</a>        JSValue::from_native_function(dom_parser_parse_from_string),
-<a href=#544 id=544 data-nosnippet>544</a>    );
-<a href=#545 id=545 data-nosnippet>545</a>    <span class="prelude-val">Ok</span>(JSValue::from_object(Rc::new(RefCell::new(parser))))
-<a href=#546 id=546 data-nosnippet>546</a>}
-<a href=#547 id=547 data-nosnippet>547</a>
-<a href=#548 id=548 data-nosnippet>548</a><span class="doccomment">/// `new DOMParser().parseFromString(markup, mimeType)` — parses the markup
-<a href=#549 id=549 data-nosnippet>549</a>/// with the HTML parser and returns a document object whose DOM accessors
-<a href=#550 id=550 data-nosnippet>550</a>/// (`documentElement`, `body`, `querySelector`, …) operate on the parsed tree.
-<a href=#551 id=551 data-nosnippet>551</a></span><span class="kw">fn </span>dom_parser_parse_from_string(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#552 id=552 data-nosnippet>552</a>    <span class="kw">let </span>receiver = args.first().cloned().unwrap_or(JSValue::undefined());
-<a href=#553 id=553 data-nosnippet>553</a>    <span class="kw">if </span>receiver
-<a href=#554 id=554 data-nosnippet>554</a>        .as_object()
-<a href=#555 id=555 data-nosnippet>555</a>        .map(|object| object.borrow().get(DOM_PARSER_MARKER).as_boolean())
-<a href=#556 id=556 data-nosnippet>556</a>        != <span class="prelude-val">Some</span>(<span class="prelude-val">Some</span>(<span class="bool-val">true</span>))
-<a href=#557 id=557 data-nosnippet>557</a>    {
-<a href=#558 id=558 data-nosnippet>558</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(JSError::TypeError(
-<a href=#559 id=559 data-nosnippet>559</a>            <span class="string">"DOMParser.parseFromString called on incompatible receiver"</span>.to_string(),
-<a href=#560 id=560 data-nosnippet>560</a>        ));
-<a href=#561 id=561 data-nosnippet>561</a>    }
-<a href=#562 id=562 data-nosnippet>562</a>    <span class="kw">let </span>markup = args
-<a href=#563 id=563 data-nosnippet>563</a>        .get(<span class="number">1</span>)
-<a href=#564 id=564 data-nosnippet>564</a>        .map(JSValue::to_console_string)
-<a href=#565 id=565 data-nosnippet>565</a>        .unwrap_or_default();
-<a href=#566 id=566 data-nosnippet>566</a>    <span class="kw">let </span>mime_type = args
-<a href=#567 id=567 data-nosnippet>567</a>        .get(<span class="number">2</span>)
-<a href=#568 id=568 data-nosnippet>568</a>        .map(JSValue::to_console_string)
-<a href=#569 id=569 data-nosnippet>569</a>        .unwrap_or_default();
-<a href=#570 id=570 data-nosnippet>570</a>    <span class="kw">match </span>mime_type.to_ascii_lowercase().as_str() {
-<a href=#571 id=571 data-nosnippet>571</a>        <span class="string">"text/html" </span>| <span class="string">"" </span>=&gt; {}
-<a href=#572 id=572 data-nosnippet>572</a>        <span class="comment">// XML flavours parse, but content-type errors are not detected.
-<a href=#573 id=573 data-nosnippet>573</a>        </span><span class="string">"application/xml" </span>| <span class="string">"text/xml" </span>| <span class="string">"application/xhtml+xml" </span>| <span class="string">"image/svg+xml" </span>=&gt; {}
-<a href=#574 id=574 data-nosnippet>574</a>        other =&gt; {
-<a href=#575 id=575 data-nosnippet>575</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(JSError::TypeError(<span class="macro">format!</span>(
-<a href=#576 id=576 data-nosnippet>576</a>                <span class="string">"DOMParser.parseFromString: unsupported mime type '{other}'"
-<a href=#577 id=577 data-nosnippet>577</a>            </span>)));
-<a href=#578 id=578 data-nosnippet>578</a>        }
-<a href=#579 id=579 data-nosnippet>579</a>    }
-<a href=#580 id=580 data-nosnippet>580</a>    <span class="kw">let </span>dom = Rc::new(HtmlParser::new(<span class="kw-2">&amp;</span>markup).parse());
-<a href=#581 id=581 data-nosnippet>581</a>    <span class="kw">let </span>body = dom.query_selector(<span class="string">"body"</span>);
-<a href=#582 id=582 data-nosnippet>582</a>    <span class="kw">let </span>document_element = dom
-<a href=#583 id=583 data-nosnippet>583</a>        .query_selector(<span class="string">"html"</span>)
-<a href=#584 id=584 data-nosnippet>584</a>        .unwrap_or_else(|| Rc::clone(<span class="kw-2">&amp;</span>dom.root));
-<a href=#585 id=585 data-nosnippet>585</a>    <span class="prelude-val">Ok</span>(make_parsed_document(vm, <span class="kw-2">&amp;</span>dom, document_element, body))
-<a href=#586 id=586 data-nosnippet>586</a>}
-<a href=#587 id=587 data-nosnippet>587</a>
-<a href=#588 id=588 data-nosnippet>588</a><span class="doccomment">/// Builds the JS-facing document object for a parsed tree, exposing the same
-<a href=#589 id=589 data-nosnippet>589</a>/// traversal surface the iframe `contentDocument` provides. The tree is kept
-<a href=#590 id=590 data-nosnippet>590</a>/// alive through the host's detached-node registry.
-<a href=#591 id=591 data-nosnippet>591</a></span><span class="kw">fn </span>make_parsed_document(
-<a href=#592 id=592 data-nosnippet>592</a>    vm: <span class="kw-2">&amp;mut </span>VM,
-<a href=#593 id=593 data-nosnippet>593</a>    dom: <span class="kw-2">&amp;</span>Rc&lt;DomTree&gt;,
-<a href=#594 id=594 data-nosnippet>594</a>    document_element: NodeRef&lt;HtmlNodeType&gt;,
-<a href=#595 id=595 data-nosnippet>595</a>    body: <span class="prelude-ty">Option</span>&lt;NodeRef&lt;HtmlNodeType&gt;&gt;,
-<a href=#596 id=596 data-nosnippet>596</a>) -&gt; JSValue {
-<a href=#597 id=597 data-nosnippet>597</a>    <span class="kw">let </span>document_element_value =
-<a href=#598 id=598 data-nosnippet>598</a>        expose_detached_node(vm, document_element).unwrap_or(JSValue::null());
-<a href=#599 id=599 data-nosnippet>599</a>    <span class="kw">let </span>body_value = body
-<a href=#600 id=600 data-nosnippet>600</a>        .and_then(|body| expose_detached_node(vm, body))
-<a href=#601 id=601 data-nosnippet>601</a>        .unwrap_or(JSValue::null());
-<a href=#602 id=602 data-nosnippet>602</a>    <span class="kw">let </span>head_value = dom
-<a href=#603 id=603 data-nosnippet>603</a>        .query_selector(<span class="string">"head"</span>)
-<a href=#604 id=604 data-nosnippet>604</a>        .and_then(|head| expose_detached_node(vm, head))
-<a href=#605 id=605 data-nosnippet>605</a>        .unwrap_or(JSValue::null());
-<a href=#606 id=606 data-nosnippet>606</a>
-<a href=#607 id=607 data-nosnippet>607</a>    <span class="kw">let </span><span class="kw-2">mut </span>document = JSObject::new();
-<a href=#608 id=608 data-nosnippet>608</a>    document.set(DOM_PARSER_MARKER.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
-<a href=#609 id=609 data-nosnippet>609</a>    document.define_property(
-<a href=#610 id=610 data-nosnippet>610</a>        <span class="string">"nodeType"</span>.to_string(),
-<a href=#611 id=611 data-nosnippet>611</a>        Property::read_only(JSValue::from_number(<span class="number">9.0</span>)),
-<a href=#612 id=612 data-nosnippet>612</a>    );
-<a href=#613 id=613 data-nosnippet>613</a>    document.define_property(
-<a href=#614 id=614 data-nosnippet>614</a>        <span class="string">"nodeName"</span>.to_string(),
-<a href=#615 id=615 data-nosnippet>615</a>        Property::read_only(JSValue::from_string(<span class="string">"#document"</span>.to_string())),
-<a href=#616 id=616 data-nosnippet>616</a>    );
-<a href=#617 id=617 data-nosnippet>617</a>    document.define_property(
-<a href=#618 id=618 data-nosnippet>618</a>        <span class="string">"documentElement"</span>.to_string(),
-<a href=#619 id=619 data-nosnippet>619</a>        Property::read_only(document_element_value),
-<a href=#620 id=620 data-nosnippet>620</a>    );
-<a href=#621 id=621 data-nosnippet>621</a>    document.define_property(<span class="string">"body"</span>.to_string(), Property::read_only(body_value));
-<a href=#622 id=622 data-nosnippet>622</a>    document.define_property(<span class="string">"head"</span>.to_string(), Property::read_only(head_value));
-<a href=#623 id=623 data-nosnippet>623</a>    document.set(
-<a href=#624 id=624 data-nosnippet>624</a>        <span class="string">"querySelector"</span>.to_string(),
-<a href=#625 id=625 data-nosnippet>625</a>        JSValue::from_native_function(parsed_document_query_selector),
-<a href=#626 id=626 data-nosnippet>626</a>    );
-<a href=#627 id=627 data-nosnippet>627</a>    document.set(
-<a href=#628 id=628 data-nosnippet>628</a>        <span class="string">"querySelectorAll"</span>.to_string(),
-<a href=#629 id=629 data-nosnippet>629</a>        JSValue::from_native_function(parsed_document_query_selector_all),
-<a href=#630 id=630 data-nosnippet>630</a>    );
-<a href=#631 id=631 data-nosnippet>631</a>    document.set(
-<a href=#632 id=632 data-nosnippet>632</a>        <span class="string">"getElementById"</span>.to_string(),
-<a href=#633 id=633 data-nosnippet>633</a>        JSValue::from_native_function(parsed_document_get_element_by_id),
-<a href=#634 id=634 data-nosnippet>634</a>    );
-<a href=#635 id=635 data-nosnippet>635</a>    document.set(
-<a href=#636 id=636 data-nosnippet>636</a>        <span class="string">"getElementsByTagName"</span>.to_string(),
-<a href=#637 id=637 data-nosnippet>637</a>        JSValue::from_native_function(parsed_document_get_elements_by_tag_name),
-<a href=#638 id=638 data-nosnippet>638</a>    );
-<a href=#639 id=639 data-nosnippet>639</a>    document.set(
-<a href=#640 id=640 data-nosnippet>640</a>        <span class="string">"createElement"</span>.to_string(),
-<a href=#641 id=641 data-nosnippet>641</a>        JSValue::from_native_function(create_element),
-<a href=#642 id=642 data-nosnippet>642</a>    );
-<a href=#643 id=643 data-nosnippet>643</a>    document.set(
-<a href=#644 id=644 data-nosnippet>644</a>        <span class="string">"createTextNode"</span>.to_string(),
-<a href=#645 id=645 data-nosnippet>645</a>        JSValue::from_native_function(create_text_node),
-<a href=#646 id=646 data-nosnippet>646</a>    );
-<a href=#647 id=647 data-nosnippet>647</a>    <span class="comment">// Keep the parsed tree alive for as long as the document object exists by
-<a href=#648 id=648 data-nosnippet>648</a>    // pinning its root under an internal property of the returned element.
-<a href=#649 id=649 data-nosnippet>649</a>    </span><span class="kw">let _ </span>= dom;
-<a href=#650 id=650 data-nosnippet>650</a>    JSValue::from_object(Rc::new(RefCell::new(document)))
-<a href=#651 id=651 data-nosnippet>651</a>}
-<a href=#652 id=652 data-nosnippet>652</a>
-<a href=#653 id=653 data-nosnippet>653</a><span class="doccomment">/// Walks up from an exposed node to its topmost ancestor so document-level
-<a href=#654 id=654 data-nosnippet>654</a>/// queries see the whole parsed tree (the exposed node is `&lt;html&gt;`).
-<a href=#655 id=655 data-nosnippet>655</a></span><span class="kw">fn </span>climb_to_document_root(<span class="kw-2">mut </span>node: NodeRef&lt;HtmlNodeType&gt;) -&gt; NodeRef&lt;HtmlNodeType&gt; {
-<a href=#656 id=656 data-nosnippet>656</a>    <span class="kw">loop </span>{
-<a href=#657 id=657 data-nosnippet>657</a>        <span class="kw">let </span>parent = node.borrow().parent();
-<a href=#658 id=658 data-nosnippet>658</a>        <span class="kw">match </span>parent {
-<a href=#659 id=659 data-nosnippet>659</a>            <span class="prelude-val">Some</span>(parent) =&gt; node = parent,
-<a href=#660 id=660 data-nosnippet>660</a>            <span class="prelude-val">None </span>=&gt; <span class="kw">return </span>node,
-<a href=#661 id=661 data-nosnippet>661</a>        }
-<a href=#662 id=662 data-nosnippet>662</a>    }
-<a href=#663 id=663 data-nosnippet>663</a>}
-<a href=#664 id=664 data-nosnippet>664</a>
-<a href=#665 id=665 data-nosnippet>665</a><span class="kw">fn </span>parsed_document_query_selector(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#666 id=666 data-nosnippet>666</a>    <span class="kw">let </span>receiver = args.first().cloned().unwrap_or(JSValue::undefined());
-<a href=#667 id=667 data-nosnippet>667</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(selector) = args.get(<span class="number">1</span>).and_then(JSValue::as_string) <span class="kw">else </span>{
-<a href=#668 id=668 data-nosnippet>668</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
-<a href=#669 id=669 data-nosnippet>669</a>    };
-<a href=#670 id=670 data-nosnippet>670</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element_value) = receiver
-<a href=#671 id=671 data-nosnippet>671</a>        .as_object()
-<a href=#672 id=672 data-nosnippet>672</a>        .map(|object| object.borrow().get(<span class="string">"documentElement"</span>))
-<a href=#673 id=673 data-nosnippet>673</a>    <span class="kw">else </span>{
-<a href=#674 id=674 data-nosnippet>674</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
-<a href=#675 id=675 data-nosnippet>675</a>    };
-<a href=#676 id=676 data-nosnippet>676</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element) = <span class="kw">crate</span>::engine::js::common::dom_node(vm, <span class="kw-2">&amp;</span>element_value) <span class="kw">else </span>{
-<a href=#677 id=677 data-nosnippet>677</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
-<a href=#678 id=678 data-nosnippet>678</a>    };
-<a href=#679 id=679 data-nosnippet>679</a>    <span class="kw">let </span>root = climb_to_document_root(element);
-<a href=#680 id=680 data-nosnippet>680</a>    <span class="kw">let </span>found = DomTree::query_selector_within(<span class="kw-2">&amp;</span>root, selector);
-<a href=#681 id=681 data-nosnippet>681</a>    <span class="prelude-val">Ok</span>(found
-<a href=#682 id=682 data-nosnippet>682</a>        .and_then(|node| expose_detached_node(vm, node))
-<a href=#683 id=683 data-nosnippet>683</a>        .unwrap_or(JSValue::null()))
-<a href=#684 id=684 data-nosnippet>684</a>}
-<a href=#685 id=685 data-nosnippet>685</a>
-<a href=#686 id=686 data-nosnippet>686</a><span class="kw">fn </span>parsed_document_query_selector_all(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#687 id=687 data-nosnippet>687</a>    <span class="kw">let </span>receiver = args.first().cloned().unwrap_or(JSValue::undefined());
-<a href=#688 id=688 data-nosnippet>688</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(selector) = args.get(<span class="number">1</span>).and_then(JSValue::as_string) <span class="kw">else </span>{
-<a href=#689 id=689 data-nosnippet>689</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
-<a href=#690 id=690 data-nosnippet>690</a>    };
-<a href=#691 id=691 data-nosnippet>691</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element_value) = receiver
-<a href=#692 id=692 data-nosnippet>692</a>        .as_object()
-<a href=#693 id=693 data-nosnippet>693</a>        .map(|object| object.borrow().get(<span class="string">"documentElement"</span>))
-<a href=#694 id=694 data-nosnippet>694</a>    <span class="kw">else </span>{
-<a href=#695 id=695 data-nosnippet>695</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
-<a href=#696 id=696 data-nosnippet>696</a>    };
-<a href=#697 id=697 data-nosnippet>697</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element) = <span class="kw">crate</span>::engine::js::common::dom_node(vm, <span class="kw-2">&amp;</span>element_value) <span class="kw">else </span>{
-<a href=#698 id=698 data-nosnippet>698</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
-<a href=#699 id=699 data-nosnippet>699</a>    };
-<a href=#700 id=700 data-nosnippet>700</a>    <span class="kw">let </span>root = climb_to_document_root(element);
-<a href=#701 id=701 data-nosnippet>701</a>    <span class="kw">let </span>nodes = DomTree::query_selector_all_within(<span class="kw-2">&amp;</span>root, selector);
-<a href=#702 id=702 data-nosnippet>702</a>    <span class="prelude-val">Ok</span>(expose_node_list(vm, nodes))
-<a href=#703 id=703 data-nosnippet>703</a>}
-<a href=#704 id=704 data-nosnippet>704</a>
-<a href=#705 id=705 data-nosnippet>705</a><span class="kw">fn </span>parsed_document_get_element_by_id(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#706 id=706 data-nosnippet>706</a>    <span class="kw">let </span>receiver = args.first().cloned().unwrap_or(JSValue::undefined());
-<a href=#707 id=707 data-nosnippet>707</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(id) = args.get(<span class="number">1</span>).and_then(JSValue::as_string) <span class="kw">else </span>{
-<a href=#708 id=708 data-nosnippet>708</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
-<a href=#709 id=709 data-nosnippet>709</a>    };
-<a href=#710 id=710 data-nosnippet>710</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element_value) = receiver
-<a href=#711 id=711 data-nosnippet>711</a>        .as_object()
-<a href=#712 id=712 data-nosnippet>712</a>        .map(|object| object.borrow().get(<span class="string">"documentElement"</span>))
-<a href=#713 id=713 data-nosnippet>713</a>    <span class="kw">else </span>{
-<a href=#714 id=714 data-nosnippet>714</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
-<a href=#715 id=715 data-nosnippet>715</a>    };
-<a href=#716 id=716 data-nosnippet>716</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element) = <span class="kw">crate</span>::engine::js::common::dom_node(vm, <span class="kw-2">&amp;</span>element_value) <span class="kw">else </span>{
-<a href=#717 id=717 data-nosnippet>717</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
-<a href=#718 id=718 data-nosnippet>718</a>    };
-<a href=#719 id=719 data-nosnippet>719</a>    <span class="kw">let </span>root = climb_to_document_root(element);
-<a href=#720 id=720 data-nosnippet>720</a>    <span class="kw">let </span>tree = Rc::new(DomTree::from_root(root));
-<a href=#721 id=721 data-nosnippet>721</a>    <span class="kw">let </span>found = tree.get_element_by_id(id);
-<a href=#722 id=722 data-nosnippet>722</a>    <span class="prelude-val">Ok</span>(found
-<a href=#723 id=723 data-nosnippet>723</a>        .and_then(|node| expose_detached_node(vm, node))
-<a href=#724 id=724 data-nosnippet>724</a>        .unwrap_or(JSValue::null()))
-<a href=#725 id=725 data-nosnippet>725</a>}
-<a href=#726 id=726 data-nosnippet>726</a>
-<a href=#727 id=727 data-nosnippet>727</a><span class="kw">fn </span>parsed_document_get_elements_by_tag_name(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#728 id=728 data-nosnippet>728</a>    <span class="kw">let </span>receiver = args.first().cloned().unwrap_or(JSValue::undefined());
-<a href=#729 id=729 data-nosnippet>729</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(tag_name) = args.get(<span class="number">1</span>).and_then(JSValue::as_string) <span class="kw">else </span>{
-<a href=#730 id=730 data-nosnippet>730</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
-<a href=#731 id=731 data-nosnippet>731</a>    };
-<a href=#732 id=732 data-nosnippet>732</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element_value) = receiver
-<a href=#733 id=733 data-nosnippet>733</a>        .as_object()
-<a href=#734 id=734 data-nosnippet>734</a>        .map(|object| object.borrow().get(<span class="string">"documentElement"</span>))
-<a href=#735 id=735 data-nosnippet>735</a>    <span class="kw">else </span>{
-<a href=#736 id=736 data-nosnippet>736</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
-<a href=#737 id=737 data-nosnippet>737</a>    };
-<a href=#738 id=738 data-nosnippet>738</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element) = <span class="kw">crate</span>::engine::js::common::dom_node(vm, <span class="kw-2">&amp;</span>element_value) <span class="kw">else </span>{
-<a href=#739 id=739 data-nosnippet>739</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
-<a href=#740 id=740 data-nosnippet>740</a>    };
-<a href=#741 id=741 data-nosnippet>741</a>    <span class="kw">let </span>root = climb_to_document_root(element);
-<a href=#742 id=742 data-nosnippet>742</a>    <span class="kw">let </span>tag_lower = tag_name.to_ascii_lowercase();
-<a href=#743 id=743 data-nosnippet>743</a>    <span class="kw">let </span>nodes = <span class="kw">if </span>tag_lower == <span class="string">"*" </span>{
-<a href=#744 id=744 data-nosnippet>744</a>        root.borrow().children();
-<a href=#745 id=745 data-nosnippet>745</a>        collect_all_elements(<span class="kw-2">&amp;</span>root)
-<a href=#746 id=746 data-nosnippet>746</a>    } <span class="kw">else </span>{
-<a href=#747 id=747 data-nosnippet>747</a>        collect_all_elements(<span class="kw-2">&amp;</span>root)
-<a href=#748 id=748 data-nosnippet>748</a>            .into_iter()
-<a href=#749 id=749 data-nosnippet>749</a>            .filter(|node| <span class="kw">match </span><span class="kw-2">&amp;</span>node.borrow().value {
-<a href=#750 id=750 data-nosnippet>750</a>                HtmlNodeType::Element { tag_name, .. } =&gt; tag_name.eq_ignore_ascii_case(<span class="kw-2">&amp;</span>tag_lower),
-<a href=#751 id=751 data-nosnippet>751</a>                <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
-<a href=#752 id=752 data-nosnippet>752</a>            })
-<a href=#753 id=753 data-nosnippet>753</a>            .collect()
+<a href=#504 id=504 data-nosnippet>504</a><span class="kw">fn </span>form_data_iterator_next(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#505 id=505 data-nosnippet>505</a>    <span class="kw">let </span>iter = args
+<a href=#506 id=506 data-nosnippet>506</a>        .first()
+<a href=#507 id=507 data-nosnippet>507</a>        .and_then(JSValue::as_object)
+<a href=#508 id=508 data-nosnippet>508</a>        .ok_or_else(|| JSError::TypeError(<span class="string">"Invalid FormData iterator"</span>.to_string()))<span class="question-mark">?</span>;
+<a href=#509 id=509 data-nosnippet>509</a>    <span class="kw">let </span>index = iter.borrow().get(<span class="string">"index"</span>).to_number() <span class="kw">as </span>usize;
+<a href=#510 id=510 data-nosnippet>510</a>    <span class="kw">let </span>form = iter.borrow().get(<span class="string">"form"</span>).as_object();
+<a href=#511 id=511 data-nosnippet>511</a>    <span class="kw">let </span>pair = form.and_then(|form| form_data_pairs(<span class="kw-2">&amp;</span>form).into_iter().nth(index));
+<a href=#512 id=512 data-nosnippet>512</a>    <span class="kw">let </span><span class="kw-2">mut </span>result = JSObject::new();
+<a href=#513 id=513 data-nosnippet>513</a>    result.set(<span class="string">"done"</span>.into(), JSValue::from_bool(pair.is_none()));
+<a href=#514 id=514 data-nosnippet>514</a>    <span class="kw">let </span>value = <span class="kw">if let </span><span class="prelude-val">Some</span>((name, value)) = pair {
+<a href=#515 id=515 data-nosnippet>515</a>        iter.borrow_mut()
+<a href=#516 id=516 data-nosnippet>516</a>            .set(<span class="string">"index"</span>.into(), JSValue::from_number(index <span class="kw">as </span>f64 + <span class="number">1.0</span>));
+<a href=#517 id=517 data-nosnippet>517</a>        <span class="kw">match </span>iter.borrow().get(<span class="string">"kind"</span>).as_string() {
+<a href=#518 id=518 data-nosnippet>518</a>            <span class="prelude-val">Some</span>(<span class="string">"keys"</span>) =&gt; JSValue::from_string(name),
+<a href=#519 id=519 data-nosnippet>519</a>            <span class="prelude-val">Some</span>(<span class="string">"values"</span>) =&gt; JSValue::from_string(value),
+<a href=#520 id=520 data-nosnippet>520</a>            <span class="kw">_ </span>=&gt; vm.array_from_values(<span class="macro">vec!</span>[
+<a href=#521 id=521 data-nosnippet>521</a>                JSValue::from_string(name),
+<a href=#522 id=522 data-nosnippet>522</a>                JSValue::from_string(value),
+<a href=#523 id=523 data-nosnippet>523</a>            ]),
+<a href=#524 id=524 data-nosnippet>524</a>        }
+<a href=#525 id=525 data-nosnippet>525</a>    } <span class="kw">else </span>{
+<a href=#526 id=526 data-nosnippet>526</a>        iter.borrow_mut().set(<span class="string">"form"</span>.into(), JSValue::undefined());
+<a href=#527 id=527 data-nosnippet>527</a>        JSValue::undefined()
+<a href=#528 id=528 data-nosnippet>528</a>    };
+<a href=#529 id=529 data-nosnippet>529</a>    result.set(<span class="string">"value"</span>.into(), value);
+<a href=#530 id=530 data-nosnippet>530</a>    <span class="prelude-val">Ok</span>(JSValue::from_object(Rc::new(RefCell::new(result))))
+<a href=#531 id=531 data-nosnippet>531</a>}
+<a href=#532 id=532 data-nosnippet>532</a>
+<a href=#533 id=533 data-nosnippet>533</a><span class="kw">fn </span>form_data_entries(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#534 id=534 data-nosnippet>534</a>    form_data_iterator(<span class="kw-2">&amp;</span>args, <span class="string">"entries"</span>)
+<a href=#535 id=535 data-nosnippet>535</a>}
+<a href=#536 id=536 data-nosnippet>536</a>
+<a href=#537 id=537 data-nosnippet>537</a><span class="kw">fn </span>form_data_keys(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#538 id=538 data-nosnippet>538</a>    form_data_iterator(<span class="kw-2">&amp;</span>args, <span class="string">"keys"</span>)
+<a href=#539 id=539 data-nosnippet>539</a>}
+<a href=#540 id=540 data-nosnippet>540</a>
+<a href=#541 id=541 data-nosnippet>541</a><span class="kw">fn </span>form_data_values(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#542 id=542 data-nosnippet>542</a>    form_data_iterator(<span class="kw-2">&amp;</span>args, <span class="string">"values"</span>)
+<a href=#543 id=543 data-nosnippet>543</a>}
+<a href=#544 id=544 data-nosnippet>544</a>
+<a href=#545 id=545 data-nosnippet>545</a><span class="kw">fn </span>form_data_to_string(_vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#546 id=546 data-nosnippet>546</a>    <span class="kw">let </span>form = form_data_receiver(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
+<a href=#547 id=547 data-nosnippet>547</a>    <span class="prelude-val">Ok</span>(form.borrow().get(<span class="string">"__orinium_form_entries"</span>))
+<a href=#548 id=548 data-nosnippet>548</a>}
+<a href=#549 id=549 data-nosnippet>549</a>
+<a href=#550 id=550 data-nosnippet>550</a><span class="comment">// ---------------------------------------------------------------------------
+<a href=#551 id=551 data-nosnippet>551</a>// DOMParser
+<a href=#552 id=552 data-nosnippet>552</a>// ---------------------------------------------------------------------------
+<a href=#553 id=553 data-nosnippet>553</a>
+<a href=#554 id=554 data-nosnippet>554</a></span><span class="kw">fn </span>install_dom_parser(engine: <span class="kw-2">&amp;mut </span>pixi_byte::JSEngine) {
+<a href=#555 id=555 data-nosnippet>555</a>    <span class="kw">let </span><span class="kw-2">mut </span>constructor = JSObject::new();
+<a href=#556 id=556 data-nosnippet>556</a>    constructor.set(
+<a href=#557 id=557 data-nosnippet>557</a>        <span class="string">"__construct__"</span>.to_string(),
+<a href=#558 id=558 data-nosnippet>558</a>        JSValue::from_native_function(dom_parser_constructor),
+<a href=#559 id=559 data-nosnippet>559</a>    );
+<a href=#560 id=560 data-nosnippet>560</a>    <span class="kw">let </span>prototype = Rc::new(RefCell::new(JSObject::new()));
+<a href=#561 id=561 data-nosnippet>561</a>    prototype.borrow_mut().set(
+<a href=#562 id=562 data-nosnippet>562</a>        <span class="string">"parseFromString"</span>.to_string(),
+<a href=#563 id=563 data-nosnippet>563</a>        JSValue::from_native_function(dom_parser_parse_from_string),
+<a href=#564 id=564 data-nosnippet>564</a>    );
+<a href=#565 id=565 data-nosnippet>565</a>    constructor.set(<span class="string">"prototype"</span>.to_string(), JSValue::from_object(prototype));
+<a href=#566 id=566 data-nosnippet>566</a>    engine.global_mut().borrow_mut().set(
+<a href=#567 id=567 data-nosnippet>567</a>        <span class="string">"DOMParser"</span>.to_string(),
+<a href=#568 id=568 data-nosnippet>568</a>        JSValue::from_object(Rc::new(RefCell::new(constructor))),
+<a href=#569 id=569 data-nosnippet>569</a>    );
+<a href=#570 id=570 data-nosnippet>570</a>}
+<a href=#571 id=571 data-nosnippet>571</a>
+<a href=#572 id=572 data-nosnippet>572</a><span class="kw">fn </span>dom_parser_constructor(_vm: <span class="kw-2">&amp;mut </span>VM, _args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#573 id=573 data-nosnippet>573</a>    <span class="kw">let </span><span class="kw-2">mut </span>parser = JSObject::new();
+<a href=#574 id=574 data-nosnippet>574</a>    parser.set(DOM_PARSER_MARKER.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
+<a href=#575 id=575 data-nosnippet>575</a>    <span class="comment">// Attached on the instance: the VM uses the constructor's returned object
+<a href=#576 id=576 data-nosnippet>576</a>    // verbatim, skipping the `prototype` link.
+<a href=#577 id=577 data-nosnippet>577</a>    </span>parser.set(
+<a href=#578 id=578 data-nosnippet>578</a>        <span class="string">"parseFromString"</span>.to_string(),
+<a href=#579 id=579 data-nosnippet>579</a>        JSValue::from_native_function(dom_parser_parse_from_string),
+<a href=#580 id=580 data-nosnippet>580</a>    );
+<a href=#581 id=581 data-nosnippet>581</a>    <span class="prelude-val">Ok</span>(JSValue::from_object(Rc::new(RefCell::new(parser))))
+<a href=#582 id=582 data-nosnippet>582</a>}
+<a href=#583 id=583 data-nosnippet>583</a>
+<a href=#584 id=584 data-nosnippet>584</a><span class="doccomment">/// `new DOMParser().parseFromString(markup, mimeType)` — parses the markup
+<a href=#585 id=585 data-nosnippet>585</a>/// with the HTML parser and returns a document object whose DOM accessors
+<a href=#586 id=586 data-nosnippet>586</a>/// (`documentElement`, `body`, `querySelector`, …) operate on the parsed tree.
+<a href=#587 id=587 data-nosnippet>587</a></span><span class="kw">fn </span>dom_parser_parse_from_string(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#588 id=588 data-nosnippet>588</a>    <span class="kw">let </span>receiver = args.first().cloned().unwrap_or(JSValue::undefined());
+<a href=#589 id=589 data-nosnippet>589</a>    <span class="kw">if </span>receiver
+<a href=#590 id=590 data-nosnippet>590</a>        .as_object()
+<a href=#591 id=591 data-nosnippet>591</a>        .map(|object| object.borrow().get(DOM_PARSER_MARKER).as_boolean())
+<a href=#592 id=592 data-nosnippet>592</a>        != <span class="prelude-val">Some</span>(<span class="prelude-val">Some</span>(<span class="bool-val">true</span>))
+<a href=#593 id=593 data-nosnippet>593</a>    {
+<a href=#594 id=594 data-nosnippet>594</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(JSError::TypeError(
+<a href=#595 id=595 data-nosnippet>595</a>            <span class="string">"DOMParser.parseFromString called on incompatible receiver"</span>.to_string(),
+<a href=#596 id=596 data-nosnippet>596</a>        ));
+<a href=#597 id=597 data-nosnippet>597</a>    }
+<a href=#598 id=598 data-nosnippet>598</a>    <span class="kw">let </span>markup = args
+<a href=#599 id=599 data-nosnippet>599</a>        .get(<span class="number">1</span>)
+<a href=#600 id=600 data-nosnippet>600</a>        .map(JSValue::to_console_string)
+<a href=#601 id=601 data-nosnippet>601</a>        .unwrap_or_default();
+<a href=#602 id=602 data-nosnippet>602</a>    <span class="kw">let </span>mime_type = args
+<a href=#603 id=603 data-nosnippet>603</a>        .get(<span class="number">2</span>)
+<a href=#604 id=604 data-nosnippet>604</a>        .map(JSValue::to_console_string)
+<a href=#605 id=605 data-nosnippet>605</a>        .unwrap_or_default();
+<a href=#606 id=606 data-nosnippet>606</a>    <span class="kw">match </span>mime_type.to_ascii_lowercase().as_str() {
+<a href=#607 id=607 data-nosnippet>607</a>        <span class="string">"text/html" </span>| <span class="string">"" </span>=&gt; {}
+<a href=#608 id=608 data-nosnippet>608</a>        <span class="comment">// XML flavours parse, but content-type errors are not detected.
+<a href=#609 id=609 data-nosnippet>609</a>        </span><span class="string">"application/xml" </span>| <span class="string">"text/xml" </span>| <span class="string">"application/xhtml+xml" </span>| <span class="string">"image/svg+xml" </span>=&gt; {}
+<a href=#610 id=610 data-nosnippet>610</a>        other =&gt; {
+<a href=#611 id=611 data-nosnippet>611</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(JSError::TypeError(<span class="macro">format!</span>(
+<a href=#612 id=612 data-nosnippet>612</a>                <span class="string">"DOMParser.parseFromString: unsupported mime type '{other}'"
+<a href=#613 id=613 data-nosnippet>613</a>            </span>)));
+<a href=#614 id=614 data-nosnippet>614</a>        }
+<a href=#615 id=615 data-nosnippet>615</a>    }
+<a href=#616 id=616 data-nosnippet>616</a>    <span class="kw">let </span>dom = Rc::new(HtmlParser::new(<span class="kw-2">&amp;</span>markup).parse());
+<a href=#617 id=617 data-nosnippet>617</a>    <span class="kw">let </span>body = dom.query_selector(<span class="string">"body"</span>);
+<a href=#618 id=618 data-nosnippet>618</a>    <span class="kw">let </span>document_element = dom
+<a href=#619 id=619 data-nosnippet>619</a>        .query_selector(<span class="string">"html"</span>)
+<a href=#620 id=620 data-nosnippet>620</a>        .unwrap_or_else(|| Rc::clone(<span class="kw-2">&amp;</span>dom.root));
+<a href=#621 id=621 data-nosnippet>621</a>    <span class="prelude-val">Ok</span>(make_parsed_document(vm, <span class="kw-2">&amp;</span>dom, document_element, body))
+<a href=#622 id=622 data-nosnippet>622</a>}
+<a href=#623 id=623 data-nosnippet>623</a>
+<a href=#624 id=624 data-nosnippet>624</a><span class="doccomment">/// Builds the JS-facing document object for a parsed tree, exposing the same
+<a href=#625 id=625 data-nosnippet>625</a>/// traversal surface the iframe `contentDocument` provides. The tree is kept
+<a href=#626 id=626 data-nosnippet>626</a>/// alive through the host's detached-node registry.
+<a href=#627 id=627 data-nosnippet>627</a></span><span class="kw">fn </span>make_parsed_document(
+<a href=#628 id=628 data-nosnippet>628</a>    vm: <span class="kw-2">&amp;mut </span>VM,
+<a href=#629 id=629 data-nosnippet>629</a>    dom: <span class="kw-2">&amp;</span>Rc&lt;DomTree&gt;,
+<a href=#630 id=630 data-nosnippet>630</a>    document_element: NodeRef&lt;HtmlNodeType&gt;,
+<a href=#631 id=631 data-nosnippet>631</a>    body: <span class="prelude-ty">Option</span>&lt;NodeRef&lt;HtmlNodeType&gt;&gt;,
+<a href=#632 id=632 data-nosnippet>632</a>) -&gt; JSValue {
+<a href=#633 id=633 data-nosnippet>633</a>    <span class="kw">let </span>document_element_value =
+<a href=#634 id=634 data-nosnippet>634</a>        expose_detached_node(vm, document_element).unwrap_or(JSValue::null());
+<a href=#635 id=635 data-nosnippet>635</a>    <span class="kw">let </span>body_value = body
+<a href=#636 id=636 data-nosnippet>636</a>        .and_then(|body| expose_detached_node(vm, body))
+<a href=#637 id=637 data-nosnippet>637</a>        .unwrap_or(JSValue::null());
+<a href=#638 id=638 data-nosnippet>638</a>    <span class="kw">let </span>head_value = dom
+<a href=#639 id=639 data-nosnippet>639</a>        .query_selector(<span class="string">"head"</span>)
+<a href=#640 id=640 data-nosnippet>640</a>        .and_then(|head| expose_detached_node(vm, head))
+<a href=#641 id=641 data-nosnippet>641</a>        .unwrap_or(JSValue::null());
+<a href=#642 id=642 data-nosnippet>642</a>
+<a href=#643 id=643 data-nosnippet>643</a>    <span class="kw">let </span><span class="kw-2">mut </span>document = JSObject::new();
+<a href=#644 id=644 data-nosnippet>644</a>    document.set(DOM_PARSER_MARKER.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
+<a href=#645 id=645 data-nosnippet>645</a>    document.define_property(
+<a href=#646 id=646 data-nosnippet>646</a>        <span class="string">"nodeType"</span>.to_string(),
+<a href=#647 id=647 data-nosnippet>647</a>        Property::read_only(JSValue::from_number(<span class="number">9.0</span>)),
+<a href=#648 id=648 data-nosnippet>648</a>    );
+<a href=#649 id=649 data-nosnippet>649</a>    document.define_property(
+<a href=#650 id=650 data-nosnippet>650</a>        <span class="string">"nodeName"</span>.to_string(),
+<a href=#651 id=651 data-nosnippet>651</a>        Property::read_only(JSValue::from_string(<span class="string">"#document"</span>.to_string())),
+<a href=#652 id=652 data-nosnippet>652</a>    );
+<a href=#653 id=653 data-nosnippet>653</a>    document.define_property(
+<a href=#654 id=654 data-nosnippet>654</a>        <span class="string">"documentElement"</span>.to_string(),
+<a href=#655 id=655 data-nosnippet>655</a>        Property::read_only(document_element_value),
+<a href=#656 id=656 data-nosnippet>656</a>    );
+<a href=#657 id=657 data-nosnippet>657</a>    document.define_property(<span class="string">"body"</span>.to_string(), Property::read_only(body_value));
+<a href=#658 id=658 data-nosnippet>658</a>    document.define_property(<span class="string">"head"</span>.to_string(), Property::read_only(head_value));
+<a href=#659 id=659 data-nosnippet>659</a>    document.set(
+<a href=#660 id=660 data-nosnippet>660</a>        <span class="string">"querySelector"</span>.to_string(),
+<a href=#661 id=661 data-nosnippet>661</a>        JSValue::from_native_function(parsed_document_query_selector),
+<a href=#662 id=662 data-nosnippet>662</a>    );
+<a href=#663 id=663 data-nosnippet>663</a>    document.set(
+<a href=#664 id=664 data-nosnippet>664</a>        <span class="string">"querySelectorAll"</span>.to_string(),
+<a href=#665 id=665 data-nosnippet>665</a>        JSValue::from_native_function(parsed_document_query_selector_all),
+<a href=#666 id=666 data-nosnippet>666</a>    );
+<a href=#667 id=667 data-nosnippet>667</a>    document.set(
+<a href=#668 id=668 data-nosnippet>668</a>        <span class="string">"getElementById"</span>.to_string(),
+<a href=#669 id=669 data-nosnippet>669</a>        JSValue::from_native_function(parsed_document_get_element_by_id),
+<a href=#670 id=670 data-nosnippet>670</a>    );
+<a href=#671 id=671 data-nosnippet>671</a>    document.set(
+<a href=#672 id=672 data-nosnippet>672</a>        <span class="string">"getElementsByTagName"</span>.to_string(),
+<a href=#673 id=673 data-nosnippet>673</a>        JSValue::from_native_function(parsed_document_get_elements_by_tag_name),
+<a href=#674 id=674 data-nosnippet>674</a>    );
+<a href=#675 id=675 data-nosnippet>675</a>    document.set(
+<a href=#676 id=676 data-nosnippet>676</a>        <span class="string">"createElement"</span>.to_string(),
+<a href=#677 id=677 data-nosnippet>677</a>        JSValue::from_native_function(create_element),
+<a href=#678 id=678 data-nosnippet>678</a>    );
+<a href=#679 id=679 data-nosnippet>679</a>    document.set(
+<a href=#680 id=680 data-nosnippet>680</a>        <span class="string">"createTextNode"</span>.to_string(),
+<a href=#681 id=681 data-nosnippet>681</a>        JSValue::from_native_function(create_text_node),
+<a href=#682 id=682 data-nosnippet>682</a>    );
+<a href=#683 id=683 data-nosnippet>683</a>    <span class="comment">// Keep the parsed tree alive for as long as the document object exists by
+<a href=#684 id=684 data-nosnippet>684</a>    // pinning its root under an internal property of the returned element.
+<a href=#685 id=685 data-nosnippet>685</a>    </span><span class="kw">let _ </span>= dom;
+<a href=#686 id=686 data-nosnippet>686</a>    JSValue::from_object(Rc::new(RefCell::new(document)))
+<a href=#687 id=687 data-nosnippet>687</a>}
+<a href=#688 id=688 data-nosnippet>688</a>
+<a href=#689 id=689 data-nosnippet>689</a><span class="doccomment">/// Walks up from an exposed node to its topmost ancestor so document-level
+<a href=#690 id=690 data-nosnippet>690</a>/// queries see the whole parsed tree (the exposed node is `&lt;html&gt;`).
+<a href=#691 id=691 data-nosnippet>691</a></span><span class="kw">fn </span>climb_to_document_root(<span class="kw-2">mut </span>node: NodeRef&lt;HtmlNodeType&gt;) -&gt; NodeRef&lt;HtmlNodeType&gt; {
+<a href=#692 id=692 data-nosnippet>692</a>    <span class="kw">loop </span>{
+<a href=#693 id=693 data-nosnippet>693</a>        <span class="kw">let </span>parent = node.borrow().parent();
+<a href=#694 id=694 data-nosnippet>694</a>        <span class="kw">match </span>parent {
+<a href=#695 id=695 data-nosnippet>695</a>            <span class="prelude-val">Some</span>(parent) =&gt; node = parent,
+<a href=#696 id=696 data-nosnippet>696</a>            <span class="prelude-val">None </span>=&gt; <span class="kw">return </span>node,
+<a href=#697 id=697 data-nosnippet>697</a>        }
+<a href=#698 id=698 data-nosnippet>698</a>    }
+<a href=#699 id=699 data-nosnippet>699</a>}
+<a href=#700 id=700 data-nosnippet>700</a>
+<a href=#701 id=701 data-nosnippet>701</a><span class="kw">fn </span>parsed_document_query_selector(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#702 id=702 data-nosnippet>702</a>    <span class="kw">let </span>receiver = args.first().cloned().unwrap_or(JSValue::undefined());
+<a href=#703 id=703 data-nosnippet>703</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(selector) = args.get(<span class="number">1</span>).and_then(JSValue::as_string) <span class="kw">else </span>{
+<a href=#704 id=704 data-nosnippet>704</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
+<a href=#705 id=705 data-nosnippet>705</a>    };
+<a href=#706 id=706 data-nosnippet>706</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element_value) = receiver
+<a href=#707 id=707 data-nosnippet>707</a>        .as_object()
+<a href=#708 id=708 data-nosnippet>708</a>        .map(|object| object.borrow().get(<span class="string">"documentElement"</span>))
+<a href=#709 id=709 data-nosnippet>709</a>    <span class="kw">else </span>{
+<a href=#710 id=710 data-nosnippet>710</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
+<a href=#711 id=711 data-nosnippet>711</a>    };
+<a href=#712 id=712 data-nosnippet>712</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element) = <span class="kw">crate</span>::engine::js::common::dom_node(vm, <span class="kw-2">&amp;</span>element_value) <span class="kw">else </span>{
+<a href=#713 id=713 data-nosnippet>713</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
+<a href=#714 id=714 data-nosnippet>714</a>    };
+<a href=#715 id=715 data-nosnippet>715</a>    <span class="kw">let </span>root = climb_to_document_root(element);
+<a href=#716 id=716 data-nosnippet>716</a>    <span class="kw">let </span>found = DomTree::query_selector_within(<span class="kw-2">&amp;</span>root, selector);
+<a href=#717 id=717 data-nosnippet>717</a>    <span class="prelude-val">Ok</span>(found
+<a href=#718 id=718 data-nosnippet>718</a>        .and_then(|node| expose_detached_node(vm, node))
+<a href=#719 id=719 data-nosnippet>719</a>        .unwrap_or(JSValue::null()))
+<a href=#720 id=720 data-nosnippet>720</a>}
+<a href=#721 id=721 data-nosnippet>721</a>
+<a href=#722 id=722 data-nosnippet>722</a><span class="kw">fn </span>parsed_document_query_selector_all(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#723 id=723 data-nosnippet>723</a>    <span class="kw">let </span>receiver = args.first().cloned().unwrap_or(JSValue::undefined());
+<a href=#724 id=724 data-nosnippet>724</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(selector) = args.get(<span class="number">1</span>).and_then(JSValue::as_string) <span class="kw">else </span>{
+<a href=#725 id=725 data-nosnippet>725</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
+<a href=#726 id=726 data-nosnippet>726</a>    };
+<a href=#727 id=727 data-nosnippet>727</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element_value) = receiver
+<a href=#728 id=728 data-nosnippet>728</a>        .as_object()
+<a href=#729 id=729 data-nosnippet>729</a>        .map(|object| object.borrow().get(<span class="string">"documentElement"</span>))
+<a href=#730 id=730 data-nosnippet>730</a>    <span class="kw">else </span>{
+<a href=#731 id=731 data-nosnippet>731</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
+<a href=#732 id=732 data-nosnippet>732</a>    };
+<a href=#733 id=733 data-nosnippet>733</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element) = <span class="kw">crate</span>::engine::js::common::dom_node(vm, <span class="kw-2">&amp;</span>element_value) <span class="kw">else </span>{
+<a href=#734 id=734 data-nosnippet>734</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
+<a href=#735 id=735 data-nosnippet>735</a>    };
+<a href=#736 id=736 data-nosnippet>736</a>    <span class="kw">let </span>root = climb_to_document_root(element);
+<a href=#737 id=737 data-nosnippet>737</a>    <span class="kw">let </span>nodes = DomTree::query_selector_all_within(<span class="kw-2">&amp;</span>root, selector);
+<a href=#738 id=738 data-nosnippet>738</a>    <span class="prelude-val">Ok</span>(expose_node_list(vm, nodes))
+<a href=#739 id=739 data-nosnippet>739</a>}
+<a href=#740 id=740 data-nosnippet>740</a>
+<a href=#741 id=741 data-nosnippet>741</a><span class="kw">fn </span>parsed_document_get_element_by_id(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#742 id=742 data-nosnippet>742</a>    <span class="kw">let </span>receiver = args.first().cloned().unwrap_or(JSValue::undefined());
+<a href=#743 id=743 data-nosnippet>743</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(id) = args.get(<span class="number">1</span>).and_then(JSValue::as_string) <span class="kw">else </span>{
+<a href=#744 id=744 data-nosnippet>744</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
+<a href=#745 id=745 data-nosnippet>745</a>    };
+<a href=#746 id=746 data-nosnippet>746</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element_value) = receiver
+<a href=#747 id=747 data-nosnippet>747</a>        .as_object()
+<a href=#748 id=748 data-nosnippet>748</a>        .map(|object| object.borrow().get(<span class="string">"documentElement"</span>))
+<a href=#749 id=749 data-nosnippet>749</a>    <span class="kw">else </span>{
+<a href=#750 id=750 data-nosnippet>750</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
+<a href=#751 id=751 data-nosnippet>751</a>    };
+<a href=#752 id=752 data-nosnippet>752</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element) = <span class="kw">crate</span>::engine::js::common::dom_node(vm, <span class="kw-2">&amp;</span>element_value) <span class="kw">else </span>{
+<a href=#753 id=753 data-nosnippet>753</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::null());
 <a href=#754 id=754 data-nosnippet>754</a>    };
-<a href=#755 id=755 data-nosnippet>755</a>    <span class="prelude-val">Ok</span>(expose_node_list(vm, nodes))
-<a href=#756 id=756 data-nosnippet>756</a>}
-<a href=#757 id=757 data-nosnippet>757</a>
-<a href=#758 id=758 data-nosnippet>758</a><span class="doccomment">/// Collects every element in the subtree rooted at `node`, in document order.
-<a href=#759 id=759 data-nosnippet>759</a></span><span class="kw">fn </span>collect_all_elements(root: <span class="kw-2">&amp;</span>NodeRef&lt;HtmlNodeType&gt;) -&gt; Vec&lt;NodeRef&lt;HtmlNodeType&gt;&gt; {
-<a href=#760 id=760 data-nosnippet>760</a>    <span class="kw">let </span><span class="kw-2">mut </span>result = Vec::new();
-<a href=#761 id=761 data-nosnippet>761</a>    <span class="kw">let </span><span class="kw-2">mut </span>stack = <span class="macro">vec!</span>[Rc::clone(root)];
-<a href=#762 id=762 data-nosnippet>762</a>    <span class="kw">while let </span><span class="prelude-val">Some</span>(node) = stack.pop() {
-<a href=#763 id=763 data-nosnippet>763</a>        <span class="kw">if </span>node.borrow().value.tag_name().is_some() {
-<a href=#764 id=764 data-nosnippet>764</a>            result.push(Rc::clone(<span class="kw-2">&amp;</span>node));
-<a href=#765 id=765 data-nosnippet>765</a>        }
-<a href=#766 id=766 data-nosnippet>766</a>        <span class="kw">let </span>children = node.borrow().children().to_vec();
-<a href=#767 id=767 data-nosnippet>767</a>        <span class="kw">for </span>child <span class="kw">in </span>children.into_iter().rev() {
-<a href=#768 id=768 data-nosnippet>768</a>            stack.push(child);
-<a href=#769 id=769 data-nosnippet>769</a>        }
-<a href=#770 id=770 data-nosnippet>770</a>    }
-<a href=#771 id=771 data-nosnippet>771</a>    result
-<a href=#772 id=772 data-nosnippet>772</a>}
-<a href=#773 id=773 data-nosnippet>773</a>
-<a href=#774 id=774 data-nosnippet>774</a><span class="comment">// Reuse the document module's detached-node creators so parsed-document
-<a href=#775 id=775 data-nosnippet>775</a>// `createElement` results participate in the same DOM registry.
-<a href=#776 id=776 data-nosnippet>776</a></span><span class="kw">fn </span>create_element(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#777 id=777 data-nosnippet>777</a>    document_create_element(vm, args)
-<a href=#778 id=778 data-nosnippet>778</a>}
+<a href=#755 id=755 data-nosnippet>755</a>    <span class="kw">let </span>root = climb_to_document_root(element);
+<a href=#756 id=756 data-nosnippet>756</a>    <span class="kw">let </span>tree = Rc::new(DomTree::from_root(root));
+<a href=#757 id=757 data-nosnippet>757</a>    <span class="kw">let </span>found = tree.get_element_by_id(id);
+<a href=#758 id=758 data-nosnippet>758</a>    <span class="prelude-val">Ok</span>(found
+<a href=#759 id=759 data-nosnippet>759</a>        .and_then(|node| expose_detached_node(vm, node))
+<a href=#760 id=760 data-nosnippet>760</a>        .unwrap_or(JSValue::null()))
+<a href=#761 id=761 data-nosnippet>761</a>}
+<a href=#762 id=762 data-nosnippet>762</a>
+<a href=#763 id=763 data-nosnippet>763</a><span class="kw">fn </span>parsed_document_get_elements_by_tag_name(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#764 id=764 data-nosnippet>764</a>    <span class="kw">let </span>receiver = args.first().cloned().unwrap_or(JSValue::undefined());
+<a href=#765 id=765 data-nosnippet>765</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(tag_name) = args.get(<span class="number">1</span>).and_then(JSValue::as_string) <span class="kw">else </span>{
+<a href=#766 id=766 data-nosnippet>766</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
+<a href=#767 id=767 data-nosnippet>767</a>    };
+<a href=#768 id=768 data-nosnippet>768</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element_value) = receiver
+<a href=#769 id=769 data-nosnippet>769</a>        .as_object()
+<a href=#770 id=770 data-nosnippet>770</a>        .map(|object| object.borrow().get(<span class="string">"documentElement"</span>))
+<a href=#771 id=771 data-nosnippet>771</a>    <span class="kw">else </span>{
+<a href=#772 id=772 data-nosnippet>772</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
+<a href=#773 id=773 data-nosnippet>773</a>    };
+<a href=#774 id=774 data-nosnippet>774</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(element) = <span class="kw">crate</span>::engine::js::common::dom_node(vm, <span class="kw-2">&amp;</span>element_value) <span class="kw">else </span>{
+<a href=#775 id=775 data-nosnippet>775</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(vm.array_from_values(Vec::new()));
+<a href=#776 id=776 data-nosnippet>776</a>    };
+<a href=#777 id=777 data-nosnippet>777</a>    <span class="kw">let </span>root = climb_to_document_root(element);
+<a href=#778 id=778 data-nosnippet>778</a>    <span class="kw">let </span>tag_lower = tag_name.to_ascii_lowercase();
+<a href=#779 id=779 data-nosnippet>779</a>    <span class="kw">let </span>nodes = <span class="kw">if </span>tag_lower == <span class="string">"*" </span>{
+<a href=#780 id=780 data-nosnippet>780</a>        root.borrow().children();
+<a href=#781 id=781 data-nosnippet>781</a>        collect_all_elements(<span class="kw-2">&amp;</span>root)
+<a href=#782 id=782 data-nosnippet>782</a>    } <span class="kw">else </span>{
+<a href=#783 id=783 data-nosnippet>783</a>        collect_all_elements(<span class="kw-2">&amp;</span>root)
+<a href=#784 id=784 data-nosnippet>784</a>            .into_iter()
+<a href=#785 id=785 data-nosnippet>785</a>            .filter(|node| <span class="kw">match </span><span class="kw-2">&amp;</span>node.borrow().value {
+<a href=#786 id=786 data-nosnippet>786</a>                HtmlNodeType::Element { tag_name, .. } =&gt; tag_name.eq_ignore_ascii_case(<span class="kw-2">&amp;</span>tag_lower),
+<a href=#787 id=787 data-nosnippet>787</a>                <span class="kw">_ </span>=&gt; <span class="bool-val">false</span>,
+<a href=#788 id=788 data-nosnippet>788</a>            })
+<a href=#789 id=789 data-nosnippet>789</a>            .collect()
+<a href=#790 id=790 data-nosnippet>790</a>    };
+<a href=#791 id=791 data-nosnippet>791</a>    <span class="prelude-val">Ok</span>(expose_node_list(vm, nodes))
+<a href=#792 id=792 data-nosnippet>792</a>}
+<a href=#793 id=793 data-nosnippet>793</a>
+<a href=#794 id=794 data-nosnippet>794</a><span class="doccomment">/// Collects every element in the subtree rooted at `node`, in document order.
+<a href=#795 id=795 data-nosnippet>795</a></span><span class="kw">fn </span>collect_all_elements(root: <span class="kw-2">&amp;</span>NodeRef&lt;HtmlNodeType&gt;) -&gt; Vec&lt;NodeRef&lt;HtmlNodeType&gt;&gt; {
+<a href=#796 id=796 data-nosnippet>796</a>    <span class="kw">let </span><span class="kw-2">mut </span>result = Vec::new();
+<a href=#797 id=797 data-nosnippet>797</a>    <span class="kw">let </span><span class="kw-2">mut </span>stack = <span class="macro">vec!</span>[Rc::clone(root)];
+<a href=#798 id=798 data-nosnippet>798</a>    <span class="kw">while let </span><span class="prelude-val">Some</span>(node) = stack.pop() {
+<a href=#799 id=799 data-nosnippet>799</a>        <span class="kw">if </span>node.borrow().value.tag_name().is_some() {
+<a href=#800 id=800 data-nosnippet>800</a>            result.push(Rc::clone(<span class="kw-2">&amp;</span>node));
+<a href=#801 id=801 data-nosnippet>801</a>        }
+<a href=#802 id=802 data-nosnippet>802</a>        <span class="kw">let </span>children = node.borrow().children().to_vec();
+<a href=#803 id=803 data-nosnippet>803</a>        <span class="kw">for </span>child <span class="kw">in </span>children.into_iter().rev() {
+<a href=#804 id=804 data-nosnippet>804</a>            stack.push(child);
+<a href=#805 id=805 data-nosnippet>805</a>        }
+<a href=#806 id=806 data-nosnippet>806</a>    }
+<a href=#807 id=807 data-nosnippet>807</a>    result
+<a href=#808 id=808 data-nosnippet>808</a>}
+<a href=#809 id=809 data-nosnippet>809</a>
+<a href=#810 id=810 data-nosnippet>810</a><span class="comment">// Reuse the document module's detached-node creators so parsed-document
+<a href=#811 id=811 data-nosnippet>811</a>// `createElement` results participate in the same DOM registry.
+<a href=#812 id=812 data-nosnippet>812</a></span><span class="kw">fn </span>create_element(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#813 id=813 data-nosnippet>813</a>    document_create_element(vm, args)
+<a href=#814 id=814 data-nosnippet>814</a>}
 </code></pre></div></section></main></body></html>

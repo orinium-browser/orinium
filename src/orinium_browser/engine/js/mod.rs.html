@@ -7672,32 +7672,150 @@
 <a href=#7672 id=7672 data-nosnippet>7672</a>    }
 <a href=#7673 id=7673 data-nosnippet>7673</a>
 <a href=#7674 id=7674 data-nosnippet>7674</a>    <span class="attr">#[test]
-<a href=#7675 id=7675 data-nosnippet>7675</a>    </span><span class="kw">fn </span>host_constructed_encoders_and_views_pass_instanceof() {
-<a href=#7676 id=7676 data-nosnippet>7676</a>        <span class="kw">let </span>(<span class="kw-2">mut </span>runtime, dom) = runtime_from_html(<span class="string">r#"&lt;div id="r"&gt;&lt;/div&gt;"#</span>);
-<a href=#7677 id=7677 data-nosnippet>7677</a>        runtime.run_script(
-<a href=#7678 id=7678 data-nosnippet>7678</a>            <span class="string">r#"
-<a href=#7679 id=7679 data-nosnippet>7679</a>            var results = [];
-<a href=#7680 id=7680 data-nosnippet>7680</a>            var enc = new TextEncoder();
-<a href=#7681 id=7681 data-nosnippet>7681</a>            var dec = new TextDecoder();
-<a href=#7682 id=7682 data-nosnippet>7682</a>            var buf = new ArrayBuffer(8);
-<a href=#7683 id=7683 data-nosnippet>7683</a>            var view = new Uint8Array(buf);
-<a href=#7684 id=7684 data-nosnippet>7684</a>            var dv = new DataView(buf);
-<a href=#7685 id=7685 data-nosnippet>7685</a>            results.push("enc:" + (enc instanceof TextEncoder));
-<a href=#7686 id=7686 data-nosnippet>7686</a>            results.push("dec:" + (dec instanceof TextDecoder));
-<a href=#7687 id=7687 data-nosnippet>7687</a>            results.push("decNotEnc:" + (dec instanceof TextEncoder));
-<a href=#7688 id=7688 data-nosnippet>7688</a>            results.push("buf:" + (buf instanceof ArrayBuffer));
-<a href=#7689 id=7689 data-nosnippet>7689</a>            results.push("view:" + (view instanceof Uint8Array));
-<a href=#7690 id=7690 data-nosnippet>7690</a>            results.push("dv:" + (dv instanceof DataView));
-<a href=#7691 id=7691 data-nosnippet>7691</a>            results.push("plain:" + ({} instanceof TextEncoder));
-<a href=#7692 id=7692 data-nosnippet>7692</a>            document.getElementById("r").setAttribute("data-out", results.join(";"));
-<a href=#7693 id=7693 data-nosnippet>7693</a>            "#</span>,
-<a href=#7694 id=7694 data-nosnippet>7694</a>            <span class="prelude-val">None</span>,
-<a href=#7695 id=7695 data-nosnippet>7695</a>        );
-<a href=#7696 id=7696 data-nosnippet>7696</a>        <span class="kw">let </span>r = dom.get_element_by_id(<span class="string">"r"</span>).unwrap();
-<a href=#7697 id=7697 data-nosnippet>7697</a>        <span class="macro">assert_eq!</span>(
-<a href=#7698 id=7698 data-nosnippet>7698</a>            r.borrow().value.get_attr(<span class="string">"data-out"</span>),
-<a href=#7699 id=7699 data-nosnippet>7699</a>            <span class="prelude-val">Some</span>(<span class="string">"enc:true;dec:true;decNotEnc:false;buf:true;view:true;dv:true;plain:false"</span>)
-<a href=#7700 id=7700 data-nosnippet>7700</a>        );
-<a href=#7701 id=7701 data-nosnippet>7701</a>    }
-<a href=#7702 id=7702 data-nosnippet>7702</a>}
+<a href=#7675 id=7675 data-nosnippet>7675</a>    </span><span class="kw">fn </span>element_adjacent_markup_and_sibling_apis_work() {
+<a href=#7676 id=7676 data-nosnippet>7676</a>        <span class="kw">let </span>(<span class="kw-2">mut </span>runtime, dom) = runtime_from_html(
+<a href=#7677 id=7677 data-nosnippet>7677</a>            <span class="string">r#"&lt;html&gt;&lt;body&gt;&lt;div id="result"&gt;&lt;/div&gt;&lt;div id="wrap"&gt;&lt;span id="a"&gt;A&lt;/span&gt;&lt;em id="b"&gt;B&lt;/em&gt;&lt;/div&gt;&lt;/body&gt;&lt;/html&gt;"#</span>,
+<a href=#7678 id=7678 data-nosnippet>7678</a>        );
+<a href=#7679 id=7679 data-nosnippet>7679</a>        runtime.run_script(
+<a href=#7680 id=7680 data-nosnippet>7680</a>            <span class="string">r#"
+<a href=#7681 id=7681 data-nosnippet>7681</a>            const wrap = document.getElementById("wrap");
+<a href=#7682 id=7682 data-nosnippet>7682</a>            const a = document.getElementById("a");
+<a href=#7683 id=7683 data-nosnippet>7683</a>            const b = document.getElementById("b");
+<a href=#7684 id=7684 data-nosnippet>7684</a>            const result = document.getElementById("result");
+<a href=#7685 id=7685 data-nosnippet>7685</a>            const out = [];
+<a href=#7686 id=7686 data-nosnippet>7686</a>            out.push("proto:" + typeof Element.prototype.insertAdjacentHTML + ":" + typeof Element.prototype.getAttributeNames);
+<a href=#7687 id=7687 data-nosnippet>7687</a>            out.push("prev:" + (b.previousElementSibling === a) + ":" + (a.previousElementSibling === null));
+<a href=#7688 id=7688 data-nosnippet>7688</a>            out.push("next:" + (a.nextElementSibling === b) + ":" + (b.nextElementSibling === null));
+<a href=#7689 id=7689 data-nosnippet>7689</a>            wrap.insertAdjacentHTML("afterbegin", "&lt;i id='first'&gt;F&lt;/i&gt;");
+<a href=#7690 id=7690 data-nosnippet>7690</a>            a.insertAdjacentHTML("afterend", "&lt;b id='mid'&gt;M&lt;/b&gt;");
+<a href=#7691 id=7691 data-nosnippet>7691</a>            b.insertAdjacentHTML("beforebegin", "&lt;small id='pre'&gt;P&lt;/small&gt;");
+<a href=#7692 id=7692 data-nosnippet>7692</a>            wrap.insertAdjacentHTML("beforeend", "&lt;u id='last'&gt;L&lt;/u&gt;");
+<a href=#7693 id=7693 data-nosnippet>7693</a>            wrap.insertAdjacentText("beforeend", "tail");
+<a href=#7694 id=7694 data-nosnippet>7694</a>            let ids = "";
+<a href=#7695 id=7695 data-nosnippet>7695</a>            for (const child of wrap.children) ids += (ids ? "," : "") + child.id;
+<a href=#7696 id=7696 data-nosnippet>7696</a>            out.push("order:" + ids);
+<a href=#7697 id=7697 data-nosnippet>7697</a>            out.push("text:" + wrap.lastChild.textContent);
+<a href=#7698 id=7698 data-nosnippet>7698</a>            a.setAttribute("data-x", "1");
+<a href=#7699 id=7699 data-nosnippet>7699</a>            out.push("names:" + a.getAttributeNames().join("+"));
+<a href=#7700 id=7700 data-nosnippet>7700</a>            out.push("has:" + a.hasAttributes() + ":" + result.hasAttributes());
+<a href=#7701 id=7701 data-nosnippet>7701</a>            out.push("detached:" + document.createElement("div").hasAttributes());
+<a href=#7702 id=7702 data-nosnippet>7702</a>            let invalid = "none";
+<a href=#7703 id=7703 data-nosnippet>7703</a>            try { a.insertAdjacentHTML("bogus", "&lt;span&gt;&lt;/span&gt;"); } catch (e) { invalid = e.name; }
+<a href=#7704 id=7704 data-nosnippet>7704</a>            out.push("invalid:" + invalid);
+<a href=#7705 id=7705 data-nosnippet>7705</a>            result.setAttribute("data-out", out.join(";"));
+<a href=#7706 id=7706 data-nosnippet>7706</a>            "#</span>,
+<a href=#7707 id=7707 data-nosnippet>7707</a>            <span class="prelude-val">None</span>,
+<a href=#7708 id=7708 data-nosnippet>7708</a>        );
+<a href=#7709 id=7709 data-nosnippet>7709</a>        <span class="kw">let </span>result = dom.get_element_by_id(<span class="string">"result"</span>).unwrap();
+<a href=#7710 id=7710 data-nosnippet>7710</a>        <span class="macro">assert_eq!</span>(
+<a href=#7711 id=7711 data-nosnippet>7711</a>            result.borrow().value.get_attr(<span class="string">"data-out"</span>),
+<a href=#7712 id=7712 data-nosnippet>7712</a>            <span class="prelude-val">Some</span>(
+<a href=#7713 id=7713 data-nosnippet>7713</a>                <span class="string">"proto:function:function;prev:true:true;next:true:true;order:first,a,mid,pre,b,last;text:tail;names:id+data-x;has:true:true;detached:false;invalid:SyntaxError"
+<a href=#7714 id=7714 data-nosnippet>7714</a>            </span>)
+<a href=#7715 id=7715 data-nosnippet>7715</a>        );
+<a href=#7716 id=7716 data-nosnippet>7716</a>    }
+<a href=#7717 id=7717 data-nosnippet>7717</a>
+<a href=#7718 id=7718 data-nosnippet>7718</a>    <span class="attr">#[test]
+<a href=#7719 id=7719 data-nosnippet>7719</a>    </span><span class="kw">fn </span>form_data_iterators_follow_the_iterator_protocol() {
+<a href=#7720 id=7720 data-nosnippet>7720</a>        <span class="kw">let </span>(<span class="kw-2">mut </span>runtime, dom) = runtime_from_html(<span class="string">r#"&lt;div id="result"&gt;&lt;/div&gt;"#</span>);
+<a href=#7721 id=7721 data-nosnippet>7721</a>        runtime.run_script(
+<a href=#7722 id=7722 data-nosnippet>7722</a>            <span class="string">r#"
+<a href=#7723 id=7723 data-nosnippet>7723</a>            const form = new FormData();
+<a href=#7724 id=7724 data-nosnippet>7724</a>            form.append("a", "1");
+<a href=#7725 id=7725 data-nosnippet>7725</a>            form.append("b", "2");
+<a href=#7726 id=7726 data-nosnippet>7726</a>            form.append("a", "3");
+<a href=#7727 id=7727 data-nosnippet>7727</a>            const entries = form.entries();
+<a href=#7728 id=7728 data-nosnippet>7728</a>            const first = entries.next();
+<a href=#7729 id=7729 data-nosnippet>7729</a>            const out = [];
+<a href=#7730 id=7730 data-nosnippet>7730</a>            out.push("entry:" + first.value[0] + "=" + first.value[1] + ":" + first.done);
+<a href=#7731 id=7731 data-nosnippet>7731</a>            let rest = "";
+<a href=#7732 id=7732 data-nosnippet>7732</a>            for (let r = entries.next(); !r.done; r = entries.next()) {
+<a href=#7733 id=7733 data-nosnippet>7733</a>                rest += (rest ? "," : "") + r.value[0] + r.value[1];
+<a href=#7734 id=7734 data-nosnippet>7734</a>            }
+<a href=#7735 id=7735 data-nosnippet>7735</a>            out.push("rest:" + rest + ":" + entries.next().done);
+<a href=#7736 id=7736 data-nosnippet>7736</a>            let keys = "";
+<a href=#7737 id=7737 data-nosnippet>7737</a>            for (const k of form.keys()) keys += (keys ? "," : "") + k;
+<a href=#7738 id=7738 data-nosnippet>7738</a>            let values = "";
+<a href=#7739 id=7739 data-nosnippet>7739</a>            for (const v of form.values()) values += (values ? "," : "") + v;
+<a href=#7740 id=7740 data-nosnippet>7740</a>            let pairs = "";
+<a href=#7741 id=7741 data-nosnippet>7741</a>            for (const [k, v] of form) pairs += (pairs ? "&amp;" : "") + k + "=" + v;
+<a href=#7742 id=7742 data-nosnippet>7742</a>            const obj = Object.fromEntries(form);
+<a href=#7743 id=7743 data-nosnippet>7743</a>            out.push("keys:" + keys);
+<a href=#7744 id=7744 data-nosnippet>7744</a>            out.push("values:" + values);
+<a href=#7745 id=7745 data-nosnippet>7745</a>            out.push("pairs:" + pairs);
+<a href=#7746 id=7746 data-nosnippet>7746</a>            out.push("obj:" + obj.a + "," + obj.b);
+<a href=#7747 id=7747 data-nosnippet>7747</a>            document.getElementById("result").setAttribute("data-out", out.join(";"));
+<a href=#7748 id=7748 data-nosnippet>7748</a>            "#</span>,
+<a href=#7749 id=7749 data-nosnippet>7749</a>            <span class="prelude-val">None</span>,
+<a href=#7750 id=7750 data-nosnippet>7750</a>        );
+<a href=#7751 id=7751 data-nosnippet>7751</a>        <span class="kw">let </span>result = dom.get_element_by_id(<span class="string">"result"</span>).unwrap();
+<a href=#7752 id=7752 data-nosnippet>7752</a>        <span class="macro">assert_eq!</span>(
+<a href=#7753 id=7753 data-nosnippet>7753</a>            result.borrow().value.get_attr(<span class="string">"data-out"</span>),
+<a href=#7754 id=7754 data-nosnippet>7754</a>            <span class="prelude-val">Some</span>(
+<a href=#7755 id=7755 data-nosnippet>7755</a>                <span class="string">"entry:a=1:false;rest:b2,a3:true;keys:a,b,a;values:1,2,3;pairs:a=1&amp;b=2&amp;a=3;obj:3,2"
+<a href=#7756 id=7756 data-nosnippet>7756</a>            </span>)
+<a href=#7757 id=7757 data-nosnippet>7757</a>        );
+<a href=#7758 id=7758 data-nosnippet>7758</a>    }
+<a href=#7759 id=7759 data-nosnippet>7759</a>
+<a href=#7760 id=7760 data-nosnippet>7760</a>    <span class="attr">#[test]
+<a href=#7761 id=7761 data-nosnippet>7761</a>    </span><span class="kw">fn </span>relative_time_format_implements_format_and_parts() {
+<a href=#7762 id=7762 data-nosnippet>7762</a>        <span class="kw">let </span>(<span class="kw-2">mut </span>runtime, dom) = runtime_from_html(<span class="string">r#"&lt;div id="result"&gt;&lt;/div&gt;"#</span>);
+<a href=#7763 id=7763 data-nosnippet>7763</a>        runtime.run_script(
+<a href=#7764 id=7764 data-nosnippet>7764</a>            <span class="string">r#"
+<a href=#7765 id=7765 data-nosnippet>7765</a>            const auto = new Intl.RelativeTimeFormat("en-US", {numeric: "auto"});
+<a href=#7766 id=7766 data-nosnippet>7766</a>            const always = new Intl.RelativeTimeFormat("en");
+<a href=#7767 id=7767 data-nosnippet>7767</a>            const ja = new Intl.RelativeTimeFormat("ja");
+<a href=#7768 id=7768 data-nosnippet>7768</a>            const out = [];
+<a href=#7769 id=7769 data-nosnippet>7769</a>            out.push("proto:" + typeof Intl.RelativeTimeFormat.prototype.format + ":" + typeof Intl.RelativeTimeFormat.prototype.formatToParts);
+<a href=#7770 id=7770 data-nosnippet>7770</a>            out.push("auto:" + auto.format(-1, "day") + "|" + auto.format(0, "day") + "|" + auto.format(1, "day") + "|" + auto.format(-2, "hour"));
+<a href=#7771 id=7771 data-nosnippet>7771</a>            out.push("always:" + always.format(-1, "day") + "|" + always.format(3, "day") + "|" + always.format(1, "week"));
+<a href=#7772 id=7772 data-nosnippet>7772</a>            out.push("ja:" + ja.format(-1, "day") + "|" + ja.format(2, "hour"));
+<a href=#7773 id=7773 data-nosnippet>7773</a>            out.push("parts:" + always.formatToParts(3, "day").map(function (p) { return p.type + ":" + p.value; }).join("|"));
+<a href=#7774 id=7774 data-nosnippet>7774</a>            const resolved = new Intl.RelativeTimeFormat("fr", {style: "short", numeric: "auto"}).resolvedOptions();
+<a href=#7775 id=7775 data-nosnippet>7775</a>            out.push("resolved:" + resolved.locale + ":" + resolved.style + ":" + resolved.numeric);
+<a href=#7776 id=7776 data-nosnippet>7776</a>            let invalid = "none";
+<a href=#7777 id=7777 data-nosnippet>7777</a>            try { always.format(1, "fortnight"); } catch (e) { invalid = e.name; }
+<a href=#7778 id=7778 data-nosnippet>7778</a>            out.push("invalid:" + invalid);
+<a href=#7779 id=7779 data-nosnippet>7779</a>            document.getElementById("result").setAttribute("data-out", out.join(";"));
+<a href=#7780 id=7780 data-nosnippet>7780</a>            "#</span>,
+<a href=#7781 id=7781 data-nosnippet>7781</a>            <span class="prelude-val">None</span>,
+<a href=#7782 id=7782 data-nosnippet>7782</a>        );
+<a href=#7783 id=7783 data-nosnippet>7783</a>        <span class="kw">let </span>result = dom.get_element_by_id(<span class="string">"result"</span>).unwrap();
+<a href=#7784 id=7784 data-nosnippet>7784</a>        <span class="macro">assert_eq!</span>(
+<a href=#7785 id=7785 data-nosnippet>7785</a>            result.borrow().value.get_attr(<span class="string">"data-out"</span>),
+<a href=#7786 id=7786 data-nosnippet>7786</a>            <span class="prelude-val">Some</span>(
+<a href=#7787 id=7787 data-nosnippet>7787</a>                <span class="string">"proto:function:function;auto:yesterday|today|tomorrow|2 hours ago;always:1 day ago|in 3 days|in 1 week;ja:1 日前|2 時間後;parts:literal:in |integer:3|literal: |unit:days;resolved:fr:short:auto;invalid:RangeError"
+<a href=#7788 id=7788 data-nosnippet>7788</a>            </span>)
+<a href=#7789 id=7789 data-nosnippet>7789</a>        );
+<a href=#7790 id=7790 data-nosnippet>7790</a>    }
+<a href=#7791 id=7791 data-nosnippet>7791</a>
+<a href=#7792 id=7792 data-nosnippet>7792</a>    <span class="attr">#[test]
+<a href=#7793 id=7793 data-nosnippet>7793</a>    </span><span class="kw">fn </span>host_constructed_encoders_and_views_pass_instanceof() {
+<a href=#7794 id=7794 data-nosnippet>7794</a>        <span class="kw">let </span>(<span class="kw-2">mut </span>runtime, dom) = runtime_from_html(<span class="string">r#"&lt;div id="r"&gt;&lt;/div&gt;"#</span>);
+<a href=#7795 id=7795 data-nosnippet>7795</a>        runtime.run_script(
+<a href=#7796 id=7796 data-nosnippet>7796</a>            <span class="string">r#"
+<a href=#7797 id=7797 data-nosnippet>7797</a>            var results = [];
+<a href=#7798 id=7798 data-nosnippet>7798</a>            var enc = new TextEncoder();
+<a href=#7799 id=7799 data-nosnippet>7799</a>            var dec = new TextDecoder();
+<a href=#7800 id=7800 data-nosnippet>7800</a>            var buf = new ArrayBuffer(8);
+<a href=#7801 id=7801 data-nosnippet>7801</a>            var view = new Uint8Array(buf);
+<a href=#7802 id=7802 data-nosnippet>7802</a>            var dv = new DataView(buf);
+<a href=#7803 id=7803 data-nosnippet>7803</a>            results.push("enc:" + (enc instanceof TextEncoder));
+<a href=#7804 id=7804 data-nosnippet>7804</a>            results.push("dec:" + (dec instanceof TextDecoder));
+<a href=#7805 id=7805 data-nosnippet>7805</a>            results.push("decNotEnc:" + (dec instanceof TextEncoder));
+<a href=#7806 id=7806 data-nosnippet>7806</a>            results.push("buf:" + (buf instanceof ArrayBuffer));
+<a href=#7807 id=7807 data-nosnippet>7807</a>            results.push("view:" + (view instanceof Uint8Array));
+<a href=#7808 id=7808 data-nosnippet>7808</a>            results.push("dv:" + (dv instanceof DataView));
+<a href=#7809 id=7809 data-nosnippet>7809</a>            results.push("plain:" + ({} instanceof TextEncoder));
+<a href=#7810 id=7810 data-nosnippet>7810</a>            document.getElementById("r").setAttribute("data-out", results.join(";"));
+<a href=#7811 id=7811 data-nosnippet>7811</a>            "#</span>,
+<a href=#7812 id=7812 data-nosnippet>7812</a>            <span class="prelude-val">None</span>,
+<a href=#7813 id=7813 data-nosnippet>7813</a>        );
+<a href=#7814 id=7814 data-nosnippet>7814</a>        <span class="kw">let </span>r = dom.get_element_by_id(<span class="string">"r"</span>).unwrap();
+<a href=#7815 id=7815 data-nosnippet>7815</a>        <span class="macro">assert_eq!</span>(
+<a href=#7816 id=7816 data-nosnippet>7816</a>            r.borrow().value.get_attr(<span class="string">"data-out"</span>),
+<a href=#7817 id=7817 data-nosnippet>7817</a>            <span class="prelude-val">Some</span>(<span class="string">"enc:true;dec:true;decNotEnc:false;buf:true;view:true;dv:true;plain:false"</span>)
+<a href=#7818 id=7818 data-nosnippet>7818</a>        );
+<a href=#7819 id=7819 data-nosnippet>7819</a>    }
+<a href=#7820 id=7820 data-nosnippet>7820</a>}
 </code></pre></div></section></main></body></html>
