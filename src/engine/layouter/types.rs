@@ -864,6 +864,52 @@ impl AnchorStyle {
     }
 }
 
+/// CSS `transform-origin` position within the element's border box.
+///
+/// Percentages resolve against the border-box width/height.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformOrigin {
+    pub x: ui_layout::Length,
+    pub y: ui_layout::Length,
+}
+
+impl Default for TransformOrigin {
+    fn default() -> Self {
+        Self {
+            x: ui_layout::Length::Percent(50.0),
+            y: ui_layout::Length::Percent(50.0),
+        }
+    }
+}
+
+/// One CSS `box-shadow` layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxShadow {
+    pub offset_x: ui_layout::Length,
+    pub offset_y: ui_layout::Length,
+    pub blur: ui_layout::Length,
+    pub spread: ui_layout::Length,
+    pub color: Color,
+    pub inset: bool,
+}
+
+/// Content-based sizing for one grid column track.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GridColumnSizing {
+    Normal,
+    MinContent,
+    MaxContent,
+    FitContent(ui_layout::LengthOrAuto),
+    MinMax(Box<GridColumnSizing>, Box<GridColumnSizing>),
+    Repeat(ui_layout::GridRepeat, Vec<GridColumnSizing>),
+}
+
+impl Default for GridColumnSizing {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContainerStyle {
     pub cursor: CursorStyle,
@@ -897,11 +943,25 @@ pub struct ContainerStyle {
     pub anchor: AnchorStyle,
     /// CSS `transform` applied to the element's border box.
     pub transform: Option<AffineTransform>,
+    /// CSS `transform-origin` (default `50% 50%`).
+    pub transform_origin: TransformOrigin,
+    /// CSS `outline-style` (default `none`).
+    pub outline_style: BorderStyle,
+    /// CSS `outline-width` (default `medium`, 3px).
+    pub outline_width: ui_layout::Length,
+    /// CSS `outline-color` (default black; `currentColor` resolves at parse time).
+    pub outline_color: Color,
+    /// CSS `outline-offset` (default 0).
+    pub outline_offset: ui_layout::Length,
+    /// CSS `box-shadow` layers, first listed = topmost.
+    pub box_shadows: Vec<BoxShadow>,
     /// HTML tag name (e.g. "html", "body", "div"), used for canvas background
     /// inheritance (root element → body) and other tag-specific behaviors.
     pub tag: Option<String>,
     /// Named CSS grid column lines and the explicit line indices they denote.
     pub grid_column_lines: Vec<(String, Vec<usize>)>,
+    /// Content-based sizing resolved after the layout tree is built.
+    pub grid_column_sizing: Vec<GridColumnSizing>,
     /// Named grid-column placement retained until the parent grid is known.
     pub grid_column_start_name: Option<String>,
     pub grid_column_end_name: Option<String>,
@@ -929,8 +989,15 @@ impl Default for ContainerStyle {
             writing_mode: Default::default(),
             anchor: Default::default(),
             transform: None,
+            transform_origin: Default::default(),
+            outline_style: BorderStyle::None,
+            outline_width: ui_layout::Length::Px(3.0),
+            outline_color: Color(0, 0, 0, 255),
+            outline_offset: ui_layout::Length::Px(0.0),
+            box_shadows: Vec::new(),
             tag: None,
             grid_column_lines: Vec::new(),
+            grid_column_sizing: Vec::new(),
             grid_column_start_name: None,
             grid_column_end_name: None,
         }
