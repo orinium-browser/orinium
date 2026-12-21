@@ -916,10 +916,14 @@ impl Tab {
         }) else {
             return;
         };
-        if scrolled_id != crate::engine::input::NO_SCROLL_DOM_ID
-            && let Some(wv) = self.webview.as_mut()
-        {
-            wv.on_js_scroll(scrolled_id);
+        if let Some(wv) = self.webview.as_mut() {
+            // Scroll offsets are part of the geometry snapshot exposed to
+            // scripts, so refresh JS metrics (and IntersectionObserver state)
+            // before the scroll event reaches page handlers.
+            wv.relayout(viewport);
+            if scrolled_id != crate::engine::input::NO_SCROLL_DOM_ID {
+                wv.on_js_scroll(scrolled_id);
+            }
         }
     }
 

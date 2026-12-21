@@ -338,6 +338,10 @@ pub struct JsHost {
     pub(crate) layout_metrics: HashMap<usize, JsLayoutMetrics>,
     /// Committed layout measurements keyed by stable JS-facing DOM id.
     pub(crate) layout_metrics_by_dom_id: HashMap<u64, JsLayoutMetrics>,
+    /// Active `IntersectionObserver` registrations, re-evaluated whenever
+    /// layout metrics or the viewport change.
+    pub(crate) intersection_observations:
+        Vec<web_apis::observers::IntersectionObservation>,
     /// Serialized computed CSS values (`name: value`) keyed by stable
     /// JS-facing DOM id, rebuilt after each committed layout so
     /// `getComputedStyle` reflects the resolved cascade instead of only the
@@ -488,6 +492,7 @@ impl JsRuntime {
             viewport: (800.0, 600.0),
             layout_metrics: HashMap::new(),
             layout_metrics_by_dom_id: HashMap::new(),
+            intersection_observations: Vec::new(),
             computed_styles: HashMap::new(),
             computed_style_declarations: HashMap::new(),
             computed_style_resolver: computed_style::Resolver::new(),
@@ -589,6 +594,7 @@ impl JsRuntime {
         global.set("outerHeight".to_string(), JSValue::from_number(height));
         drop(global);
         with_host_mut(self.engine.vm(), |host| host.viewport = (width, height));
+        web_apis::observers::evaluate_intersection_observers(self.engine.vm_mut());
         // Notify MediaQueryList objects whose `matches` changed.
         let lists: Vec<Rc<RefCell<JSObject>>> =
             with_host(self.engine.vm(), |host| host.media_query_lists.clone()).unwrap_or_default();
@@ -644,6 +650,7 @@ impl JsRuntime {
     #[cfg(test)]
     pub(crate) fn set_layout_metrics(&mut self, metrics: HashMap<usize, JsLayoutMetrics>) {
         with_host_mut(self.engine.vm(), |host| host.layout_metrics = metrics);
+        web_apis::observers::evaluate_intersection_observers(self.engine.vm_mut());
     }
 
     /// Replaces geometry using stable DOM ids supplied by the browser UI
@@ -652,6 +659,7 @@ impl JsRuntime {
         with_host_mut(self.engine.vm(), |host| {
             host.layout_metrics_by_dom_id = metrics
         });
+        web_apis::observers::evaluate_intersection_observers(self.engine.vm_mut());
     }
 
     /// Replaces the serialized computed CSS values using stable DOM ids.
