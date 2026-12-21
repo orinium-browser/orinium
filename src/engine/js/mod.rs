@@ -7672,6 +7672,124 @@ mod tests {
     }
 
     #[test]
+    fn element_adjacent_markup_and_sibling_apis_work() {
+        let (mut runtime, dom) = runtime_from_html(
+            r#"<html><body><div id="result"></div><div id="wrap"><span id="a">A</span><em id="b">B</em></div></body></html>"#,
+        );
+        runtime.run_script(
+            r#"
+            const wrap = document.getElementById("wrap");
+            const a = document.getElementById("a");
+            const b = document.getElementById("b");
+            const result = document.getElementById("result");
+            const out = [];
+            out.push("proto:" + typeof Element.prototype.insertAdjacentHTML + ":" + typeof Element.prototype.getAttributeNames);
+            out.push("prev:" + (b.previousElementSibling === a) + ":" + (a.previousElementSibling === null));
+            out.push("next:" + (a.nextElementSibling === b) + ":" + (b.nextElementSibling === null));
+            wrap.insertAdjacentHTML("afterbegin", "<i id='first'>F</i>");
+            a.insertAdjacentHTML("afterend", "<b id='mid'>M</b>");
+            b.insertAdjacentHTML("beforebegin", "<small id='pre'>P</small>");
+            wrap.insertAdjacentHTML("beforeend", "<u id='last'>L</u>");
+            wrap.insertAdjacentText("beforeend", "tail");
+            let ids = "";
+            for (const child of wrap.children) ids += (ids ? "," : "") + child.id;
+            out.push("order:" + ids);
+            out.push("text:" + wrap.lastChild.textContent);
+            a.setAttribute("data-x", "1");
+            out.push("names:" + a.getAttributeNames().join("+"));
+            out.push("has:" + a.hasAttributes() + ":" + result.hasAttributes());
+            out.push("detached:" + document.createElement("div").hasAttributes());
+            let invalid = "none";
+            try { a.insertAdjacentHTML("bogus", "<span></span>"); } catch (e) { invalid = e.name; }
+            out.push("invalid:" + invalid);
+            result.setAttribute("data-out", out.join(";"));
+            "#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        assert_eq!(
+            result.borrow().value.get_attr("data-out"),
+            Some(
+                "proto:function:function;prev:true:true;next:true:true;order:first,a,mid,pre,b,last;text:tail;names:id+data-x;has:true:true;detached:false;invalid:SyntaxError"
+            )
+        );
+    }
+
+    #[test]
+    fn form_data_iterators_follow_the_iterator_protocol() {
+        let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+        runtime.run_script(
+            r#"
+            const form = new FormData();
+            form.append("a", "1");
+            form.append("b", "2");
+            form.append("a", "3");
+            const entries = form.entries();
+            const first = entries.next();
+            const out = [];
+            out.push("entry:" + first.value[0] + "=" + first.value[1] + ":" + first.done);
+            let rest = "";
+            for (let r = entries.next(); !r.done; r = entries.next()) {
+                rest += (rest ? "," : "") + r.value[0] + r.value[1];
+            }
+            out.push("rest:" + rest + ":" + entries.next().done);
+            let keys = "";
+            for (const k of form.keys()) keys += (keys ? "," : "") + k;
+            let values = "";
+            for (const v of form.values()) values += (values ? "," : "") + v;
+            let pairs = "";
+            for (const [k, v] of form) pairs += (pairs ? "&" : "") + k + "=" + v;
+            const obj = Object.fromEntries(form);
+            out.push("keys:" + keys);
+            out.push("values:" + values);
+            out.push("pairs:" + pairs);
+            out.push("obj:" + obj.a + "," + obj.b);
+            document.getElementById("result").setAttribute("data-out", out.join(";"));
+            "#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        assert_eq!(
+            result.borrow().value.get_attr("data-out"),
+            Some(
+                "entry:a=1:false;rest:b2,a3:true;keys:a,b,a;values:1,2,3;pairs:a=1&b=2&a=3;obj:3,2"
+            )
+        );
+    }
+
+    #[test]
+    fn relative_time_format_implements_format_and_parts() {
+        let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+        runtime.run_script(
+            r#"
+            const auto = new Intl.RelativeTimeFormat("en-US", {numeric: "auto"});
+            const always = new Intl.RelativeTimeFormat("en");
+            const ja = new Intl.RelativeTimeFormat("ja");
+            const out = [];
+            out.push("proto:" + typeof Intl.RelativeTimeFormat.prototype.format + ":" + typeof Intl.RelativeTimeFormat.prototype.formatToParts);
+            out.push("auto:" + auto.format(-1, "day") + "|" + auto.format(0, "day") + "|" + auto.format(1, "day") + "|" + auto.format(-2, "hour"));
+            out.push("always:" + always.format(-1, "day") + "|" + always.format(3, "day") + "|" + always.format(1, "week"));
+            out.push("ja:" + ja.format(-1, "day") + "|" + ja.format(2, "hour"));
+            out.push("parts:" + always.formatToParts(3, "day").map(function (p) { return p.type + ":" + p.value; }).join("|"));
+            const resolved = new Intl.RelativeTimeFormat("fr", {style: "short", numeric: "auto"}).resolvedOptions();
+            out.push("resolved:" + resolved.locale + ":" + resolved.style + ":" + resolved.numeric);
+            let invalid = "none";
+            try { always.format(1, "fortnight"); } catch (e) { invalid = e.name; }
+            out.push("invalid:" + invalid);
+            document.getElementById("result").setAttribute("data-out", out.join(";"));
+            "#,
+            None,
+        );
+        let result = dom.get_element_by_id("result").unwrap();
+        assert_eq!(
+            result.borrow().value.get_attr("data-out"),
+            Some(
+                "proto:function:function;auto:yesterday|today|tomorrow|2 hours ago;always:1 day ago|in 3 days|in 1 week;ja:1 日前|2 時間後;parts:literal:in |integer:3|literal: |unit:days;resolved:fr:short:auto;invalid:RangeError"
+            )
+        );
+    }
+
+    #[test]
     fn host_constructed_encoders_and_views_pass_instanceof() {
         let (mut runtime, dom) = runtime_from_html(r#"<div id="r"></div>"#);
         runtime.run_script(
