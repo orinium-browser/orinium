@@ -167,6 +167,30 @@ pub(crate) fn make_element_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSO
         JSValue::from_native_function(element_insert_adjacent_element),
     );
     prototype.set(
+        "insertAdjacentHTML".to_string(),
+        JSValue::from_native_function(element_insert_adjacent_html),
+    );
+    prototype.set(
+        "insertAdjacentText".to_string(),
+        JSValue::from_native_function(element_insert_adjacent_text),
+    );
+    prototype.set(
+        "getAttributeNames".to_string(),
+        JSValue::from_native_function(get_attribute_names),
+    );
+    prototype.set(
+        "hasAttributes".to_string(),
+        JSValue::from_native_function(has_attributes),
+    );
+    prototype.define_property(
+        "previousElementSibling".to_string(),
+        read_only_accessor_property(get_previous_element_sibling),
+    );
+    prototype.define_property(
+        "nextElementSibling".to_string(),
+        read_only_accessor_property(get_next_element_sibling),
+    );
+    prototype.set(
         "getAnimations".to_string(),
         JSValue::from_native_function(element_get_animations),
     );
@@ -2235,6 +2259,161 @@ fn element_insert_adjacent_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<
         _ => return Ok(JSValue::null()),
     }
     Ok(child_value)
+}
+
+fn get_previous_element_sibling(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::null());
+    };
+    let Some(parent) = node.borrow().parent() else {
+        return Ok(JSValue::null());
+    };
+    let siblings = parent.borrow().children().to_vec();
+    let Some(index) = siblings.iter().position(|child| Rc::ptr_eq(child, &node)) else {
+        return Ok(JSValue::null());
+    };
+    let previous = siblings[..index]
+        .iter()
+        .rev()
+        .find(|child| matches!(child.borrow().value, HtmlNodeType::Element { .. }))
+        .cloned();
+    Ok(previous
+        .and_then(|child| expose_node(vm, child))
+        .unwrap_or(JSValue::null()))
+}
+
+fn get_next_element_sibling(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::null());
+    };
+    let Some(parent) = node.borrow().parent() else {
+        return Ok(JSValue::null());
+    };
+    let siblings = parent.borrow().children().to_vec();
+    let Some(index) = siblings.iter().position(|child| Rc::ptr_eq(child, &node)) else {
+        return Ok(JSValue::null());
+    };
+    let next = siblings[index + 1..]
+        .iter()
+        .find(|child| matches!(child.borrow().value, HtmlNodeType::Element { .. }))
+        .cloned();
+    Ok(next
+        .and_then(|child| expose_node(vm, child))
+        .unwrap_or(JSValue::null()))
+}
+
+fn get_attribute_names(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(vm.array_from_values(Vec::new()));
+    };
+    let names = match &node.borrow().value {
+        HtmlNodeType::Element { attributes, .. } => attributes
+            .iter()
+            .map(|attribute| JSValue::from_string(attribute.name.clone()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    Ok(vm.array_from_values(names))
+}
+
+fn has_attributes(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::from_bool(false));
+    };
+    let has = match &node.borrow().value {
+        HtmlNodeType::Element { attributes, .. } => !attributes.is_empty(),
+        _ => false,
+    };
+    Ok(JSValue::from_bool(has))
+}
+
+fn element_insert_adjacent_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    insert_adjacent(vm, args, true)
+}
+
+fn element_insert_adjacent_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    insert_adjacent(vm, args, false)
+}
+
+/// Shared implementation of `insertAdjacentHTML` and `insertAdjacentText`.
+fn insert_adjacent(vm: &mut VM, args: Vec<JSValue>, parse_html: bool) -> JSResult<JSValue> {
+    let Some(this_value) = args.first().cloned() else {
+        return Err(JSError::TypeError(
+            "insertAdjacent called on an invalid receiver".to_string(),
+        ));
+    };
+    let Some(this) = dom_node(vm, &this_value) else {
+        return Err(JSError::TypeError(
+            "insertAdjacent called on an invalid receiver".to_string(),
+        ));
+    };
+    let position = args
+        .get(1)
+        .and_then(JSValue::as_string)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(
+        position.as_str(),
+        "beforebegin" | "afterbegin" | "beforeend" | "afterend"
+    ) {
+        return Err(throw_dom_exception(
+            vm,
+            "Invalid position for insertAdjacent",
+            "SyntaxError",
+        ));
+    }
+    let text = args.get(2).map(JSValue::to_string).unwrap_or_default();
+
+    let (parent_value, reference) = match position.as_str() {
+        "beforebegin" | "afterend" => {
+            let Some(parent) = this.borrow().parent() else {
+                return Ok(JSValue::undefined());
+            };
+            let parent_value = expose_node(vm, Rc::clone(&parent)).unwrap_or(JSValue::null());
+            let reference = if position == "beforebegin" {
+                Some(this_value.clone())
+            } else {
+                let siblings = parent.borrow().children().to_vec();
+                siblings
+                    .iter()
+                    .position(|child| Rc::ptr_eq(child, &this))
+                    .and_then(|index| siblings.get(index + 1).cloned())
+                    .and_then(|next| expose_node(vm, next))
+            };
+            (parent_value, reference)
+        }
+        "afterbegin" => {
+            let first = this.borrow().children().first().cloned();
+            let reference = first.and_then(|child| expose_node(vm, child));
+            (this_value.clone(), reference)
+        }
+        _ => (this_value.clone(), None),
+    };
+
+    let values: Vec<JSValue> = if parse_html {
+        let mut parser = HtmlParser::new(&text);
+        let fragment = parser.parse_fragment();
+        let children = fragment.root.borrow().children().to_vec();
+        children
+            .into_iter()
+            .filter_map(|child| expose_detached_node(vm, child))
+            .collect()
+    } else {
+        let text_node =
+            create_text_node(vm, vec![JSValue::undefined(), JSValue::from_string(text)])?;
+        vec![text_node]
+    };
+    for value in values {
+        insert_before(
+            vm,
+            vec![
+                parent_value.clone(),
+                value,
+                reference.clone().unwrap_or(JSValue::null()),
+            ],
+        )?;
+    }
+    Ok(JSValue::undefined())
 }
 
 fn element_matches(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
