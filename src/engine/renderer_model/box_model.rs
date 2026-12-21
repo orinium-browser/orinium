@@ -9,15 +9,15 @@ use crate::engine::layouter::text_layouter::TextFlowLayouter;
 use crate::engine::layouter::types::{
     Background, BackgroundAttachment, BackgroundClip, BackgroundDimension, BackgroundImage,
     BackgroundOrigin, BackgroundPositionAxis, BackgroundRepeatAxis, BackgroundSize, BorderRadius,
-    ClipPath, Color, ContainerStyle, CornerRadius, InfoNode, NodeKind, ObjectFit, TextDecoration,
-    TextFlowStyle, TextStyle, Visibility,
+    BorderStyle, ClipPath, Color, ContainerStyle, CornerRadius, InfoNode, NodeKind, ObjectFit,
+    TextDecoration, TextFlowStyle, TextStyle, Visibility,
 };
 use crate::engine::renderer_model::draw_command::{Brush, DrawCommand, FillRule, Paint};
 use crate::engine::renderer_model::geom::AffineTransform;
 use crate::engine::renderer_model::paint_trace::{self as trace, PaintEvent, PaintInk};
 use crate::engine::renderer_model::path::{
-    Path, append_quarter_ellipse, clamp_radii, ellipse_path, offset_path, polygon_path, rect_path,
-    rounded_rect_path,
+    Path, Stroke, StrokeCap, StrokeJoin, append_quarter_ellipse, clamp_radii, ellipse_path,
+    offset_path, polygon_path, rect_path, rounded_rect_path, stroke_path,
 };
 use crate::engine::svg::emit_commands;
 use crate::engine::ui::ContentSize;
@@ -519,6 +519,198 @@ fn draw_border(
     }
 }
 
+fn resolve_box_length(len: &ui_layout::Length, base: f32) -> f32 {
+    len.resolve_with(Some(base), 0.0, 0.0).unwrap_or(0.0)
+}
+
+/// Draw `box-shadow` layers behind the border box. Blur is approximated by
+/// stacking concentric rounded rectangles with fractional alpha.
+fn draw_box_shadows(
+    cmd_buf: &mut Vec<DrawCommand>,
+    border_box: &ui_layout::Rect,
+    style: &ContainerStyle,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+) {
+    if style.box_shadows.is_empty() {
+        return;
+    }
+    let w = border_box.width;
+    let h = border_box.height;
+    if w <= 0.0 && h <= 0.0 {
+        return;
+    }
+    let outer = resolve_outer_radii(&style.border_radius, w, h);
+    for shadow in style.box_shadows.iter().rev() {
+        if shadow.color.3 == 0 {
+            continue;
+        }
+        let dx = resolve_box_length(&shadow.offset_x, w);
+        let dy = resolve_box_length(&shadow.offset_y, h);
+        let blur = resolve_box_length(&shadow.blur, w).max(0.0);
+        let spread = resolve_box_length(&shadow.spread, w);
+        if shadow.inset {
+            draw_inset_shadow(
+                cmd_buf, border_box, &outer, shadow, dx, dy, blur, spread, ox, oy, opacity,
+            );
+            continue;
+        }
+        let layers: usize = if blur > 0.0 { 6 } else { 1 };
+        for i in 0..layers {
+            // Paint the largest/faintest layer first, the spread core last.
+            let t = if layers == 1 {
+                0.0
+            } else {
+                (layers - 1 - i) as f32 / (layers - 1) as f32
+            };
+            let expand = spread + blur * t;
+            let sw = w + 2.0 * expand;
+            let sh = h + 2.0 * expand;
+            if sw <= 0.0 || sh <= 0.0 {
+                continue;
+            }
+            let radii = outer.map(|(rx, ry)| ((rx + expand).max(0.0), (ry + expand).max(0.0)));
+            let path = rounded_rect_path(
+                ox + dx - expand,
+                oy + dy - expand,
+                sw,
+                sh,
+                radii[0],
+                radii[1],
+                radii[2],
+                radii[3],
+            );
+            let alpha = (shadow.color.3 as f32 / layers as f32).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let color = Color(shadow.color.0, shadow.color.1, shadow.color.2, alpha);
+            cmd_buf.push(DrawCommand::Fill {
+                path,
+                rule: FillRule::NonZero,
+                paint: Paint {
+                    brush: Brush::Solid(color),
+                    opacity,
+                },
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inset_shadow(
+    cmd_buf: &mut Vec<DrawCommand>,
+    border_box: &ui_layout::Rect,
+    outer: &[(f32, f32); 4],
+    shadow: &crate::engine::layouter::types::BoxShadow,
+    dx: f32,
+    dy: f32,
+    blur: f32,
+    spread: f32,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+) {
+    let w = border_box.width;
+    let h = border_box.height;
+    let ring = spread.max(0.0) + blur;
+    if ring <= 0.0 {
+        return;
+    }
+    let inset = ring * 0.5;
+    let sw = w - ring;
+    let sh = h - ring;
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+    let clip = rounded_rect_path(ox, oy, w, h, outer[0], outer[1], outer[2], outer[3]);
+    let radii = outer.map(|(rx, ry)| ((rx - inset).max(0.0), (ry - inset).max(0.0)));
+    let rect = rounded_rect_path(
+        ox + dx + inset,
+        oy + dy + inset,
+        sw,
+        sh,
+        radii[0],
+        radii[1],
+        radii[2],
+        radii[3],
+    );
+    let path = stroke_path(&rect, &Stroke::new(ring));
+    cmd_buf.push(DrawCommand::PushClip {
+        path: clip,
+        rule: FillRule::NonZero,
+    });
+    cmd_buf.push(DrawCommand::Fill {
+        path,
+        rule: FillRule::NonZero,
+        paint: Paint {
+            brush: Brush::Solid(shadow.color),
+            opacity,
+        },
+    });
+    cmd_buf.push(DrawCommand::PopClip);
+}
+
+/// Draw the element's CSS `outline` around the border box, offset outward by
+/// `outline-offset` and following the border radius.
+fn draw_outline(
+    cmd_buf: &mut Vec<DrawCommand>,
+    border_box: &ui_layout::Rect,
+    style: &ContainerStyle,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+) {
+    if style.outline_style == BorderStyle::None {
+        return;
+    }
+    let width = resolve_box_length(&style.outline_width, border_box.width);
+    if width <= 0.0 || style.outline_color.3 == 0 {
+        return;
+    }
+    let offset = resolve_box_length(&style.outline_offset, border_box.width);
+    let w = border_box.width;
+    let h = border_box.height;
+    let outer = resolve_outer_radii(&style.border_radius, w, h);
+    let grow = offset + width * 0.5;
+    let pw = w + 2.0 * grow;
+    let ph = h + 2.0 * grow;
+    if pw <= 0.0 || ph <= 0.0 {
+        return;
+    }
+    let radii = outer.map(|(rx, ry)| ((rx + grow).max(0.0), (ry + grow).max(0.0)));
+    let rect = rounded_rect_path(
+        ox - grow,
+        oy - grow,
+        pw,
+        ph,
+        radii[0],
+        radii[1],
+        radii[2],
+        radii[3],
+    );
+    let mut stroke = Stroke::new(width);
+    stroke.join = StrokeJoin::Round;
+    match style.outline_style {
+        BorderStyle::Dashed => stroke.dash = Some(vec![width * 3.0, width]),
+        BorderStyle::Dotted => {
+            stroke.dash = Some(vec![width, width]);
+            stroke.cap = StrokeCap::Round;
+        }
+        _ => {}
+    }
+    let path = stroke_path(&rect, &stroke);
+    cmd_buf.push(DrawCommand::Fill {
+        path,
+        rule: FillRule::NonZero,
+        paint: Paint {
+            brush: Brush::Solid(style.outline_color),
+            opacity,
+        },
+    });
+}
+
 fn background_box_rect(
     rect: &ui_layout::Rect,
     border_box: &ui_layout::Rect,
@@ -965,12 +1157,20 @@ fn push_box_model(
             .transform
             .is_some_and(|t| t != AffineTransform::identity())
         && {
-            let center_x = border_box.width / 2.0;
-            let center_y = border_box.height / 2.0;
+            let origin_x = style
+                .transform_origin
+                .x
+                .resolve_with(Some(border_box.width), 0.0, 0.0)
+                .unwrap_or(border_box.width / 2.0);
+            let origin_y = style
+                .transform_origin
+                .y
+                .resolve_with(Some(border_box.height), 0.0, 0.0)
+                .unwrap_or(border_box.height / 2.0);
             let t = style.transform.expect("checked above");
-            let centered = AffineTransform::translate(center_x, center_y)
+            let centered = AffineTransform::translate(origin_x, origin_y)
                 .then(&t)
-                .then(&AffineTransform::translate(-center_x, -center_y));
+                .then(&AffineTransform::translate(-origin_x, -origin_y));
             cmd_buf.push(DrawCommand::PushTransform {
                 transform: centered,
             });
@@ -1013,6 +1213,7 @@ fn push_box_model(
     // but still establishes its transforms/clips so explicitly visible
     // descendants are positioned and clipped correctly.
     if paint && !clip_culls {
+        draw_box_shadows(cmd_buf, &border_box, style, ox, oy, opacity);
         draw_border(cmd_buf, &border_box, &padding_box, style, ox, oy, opacity);
 
         if draw_bg {
@@ -1030,6 +1231,7 @@ fn push_box_model(
                 opacity,
             );
         }
+        draw_outline(cmd_buf, &border_box, style, ox, oy, opacity);
     }
 
     // Everything below is invisible when culling; drop the clip-path and
