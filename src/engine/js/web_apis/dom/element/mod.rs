@@ -33,6 +33,17 @@ pub(crate) const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 pub(crate) const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 pub(crate) const MATHML_NAMESPACE: &str = "http://www.w3.org/1998/Math/MathML";
 
+mod canvas;
+mod iframe;
+mod nodes;
+mod table;
+
+use self::canvas::*;
+pub(crate) use self::iframe::queue_iframe_fetch_if_needed;
+use self::iframe::*;
+pub(crate) use self::nodes::*;
+use self::table::*;
+
 pub(crate) fn make_element_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSObject>>) {
     let mut prototype = JSObject::new();
     prototype.set(
@@ -360,818 +371,6 @@ pub(crate) fn make_node_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSObje
     (prototype, Rc::new(RefCell::new(constructor)))
 }
 
-pub(crate) fn make_element(
-    tag_name: String,
-    _attr_id: String,
-    dom_id: u64,
-    prototype: Rc<RefCell<JSObject>>,
-    constructor: Rc<RefCell<JSObject>>,
-) -> Rc<RefCell<JSObject>> {
-    let mut obj = JSObject::with_prototype(Some(prototype));
-    define_node_id(&mut obj, dom_id);
-    define_node_constants(&mut obj);
-    obj.define_property(
-        "constructor".to_string(),
-        Property {
-            configurable: true,
-            enumerable: false,
-            ..Property::read_only(JSValue::from_object(constructor))
-        },
-    );
-    // Namespaced elements (created via createElementNS) keep their qualified
-    // name exactly (e.g. "prefix:localname"); HTML elements are uppercased per
-    // the legacy DOM convention (e.g. "div" -> "DIV").
-    let display_name = if tag_name.contains(':') {
-        tag_name.clone()
-    } else {
-        tag_name.to_ascii_uppercase()
-    };
-    let (prefix, local_name) = match tag_name.split_once(':') {
-        Some((prefix, local)) => (Some(prefix.to_string()), local.to_string()),
-        None => (None, tag_name.clone()),
-    };
-    obj.define_property(
-        "nodeType".to_string(),
-        Property::read_only(JSValue::from_number(1.0)),
-    );
-    obj.define_property(
-        "nodeName".to_string(),
-        Property::read_only(JSValue::from_string(display_name.clone())),
-    );
-    obj.define_property(
-        "tagName".to_string(),
-        Property::read_only(JSValue::from_string(display_name)),
-    );
-    obj.define_property(
-        "localName".to_string(),
-        Property::read_only(JSValue::from_string(local_name)),
-    );
-    obj.define_property(
-        "prefix".to_string(),
-        Property::read_only(match prefix {
-            Some(prefix) => JSValue::from_string(prefix),
-            None => JSValue::null(),
-        }),
-    );
-    if tag_name.eq_ignore_ascii_case("iframe") {
-        obj.define_property(
-            "contentDocument".to_string(),
-            read_only_accessor_property(get_iframe_content_document),
-        );
-        obj.define_property(
-            "contentWindow".to_string(),
-            read_only_accessor_property(get_iframe_content_window),
-        );
-    }
-    match tag_name.to_ascii_lowercase().as_str() {
-        "img" => {
-            obj.define_property(
-                "complete".to_string(),
-                read_only_accessor_property(get_image_complete),
-            );
-        }
-        "style" => {
-            obj.define_property(
-                "sheet".into(),
-                read_only_accessor_property(super::stylesheet::get_sheet),
-            );
-        }
-        "meta" => {
-            obj.define_property(
-                "name".into(),
-                accessor_property(get_element_name, set_element_name),
-            );
-            obj.define_property(
-                "content".into(),
-                accessor_property(get_meta_content, set_meta_content),
-            );
-        }
-        "template" => {
-            obj.define_property(
-                "content".to_string(),
-                read_only_accessor_property(get_template_content),
-            );
-        }
-        "table" => {
-            obj.define_property(
-                "tBodies".to_string(),
-                read_only_accessor_property(get_table_bodies),
-            );
-            obj.define_property(
-                "rows".to_string(),
-                read_only_accessor_property(get_table_rows),
-            );
-            obj.define_property(
-                "caption".to_string(),
-                accessor_property(get_table_caption, set_table_caption),
-            );
-            obj.define_property(
-                "tHead".to_string(),
-                accessor_property(get_table_section_head, set_table_section_head),
-            );
-            obj.define_property(
-                "tFoot".to_string(),
-                accessor_property(get_table_section_foot, set_table_section_foot),
-            );
-            obj.set(
-                "insertRow".to_string(),
-                JSValue::from_native_function(insert_row),
-            );
-            obj.set(
-                "createCaption".to_string(),
-                JSValue::from_native_function(create_table_caption),
-            );
-            obj.set(
-                "deleteCaption".to_string(),
-                JSValue::from_native_function(delete_table_caption),
-            );
-            obj.set(
-                "createTHead".to_string(),
-                JSValue::from_native_function(create_table_section_head),
-            );
-            obj.set(
-                "deleteTHead".to_string(),
-                JSValue::from_native_function(delete_table_section_head),
-            );
-            obj.set(
-                "createTFoot".to_string(),
-                JSValue::from_native_function(create_table_section_foot),
-            );
-            obj.set(
-                "deleteTFoot".to_string(),
-                JSValue::from_native_function(delete_table_section_foot),
-            );
-            obj.set(
-                "deleteRow".to_string(),
-                JSValue::from_native_function(delete_row),
-            );
-        }
-        "tbody" | "thead" | "tfoot" => {
-            obj.define_property(
-                "rows".to_string(),
-                read_only_accessor_property(get_section_rows),
-            );
-            obj.set(
-                "insertRow".to_string(),
-                JSValue::from_native_function(section_insert_row),
-            );
-            obj.set(
-                "deleteRow".to_string(),
-                JSValue::from_native_function(delete_section_row),
-            );
-        }
-        "td" | "th" => {
-            obj.define_property(
-                "colSpan".into(),
-                accessor_property(get_cell_span::<false>, set_cell_span::<false>),
-            );
-            obj.define_property(
-                "rowSpan".into(),
-                accessor_property(get_cell_span::<true>, set_cell_span::<true>),
-            );
-        }
-        "tr" => {
-            obj.define_property(
-                "cells".to_string(),
-                read_only_accessor_property(get_row_cells),
-            );
-            obj.define_property(
-                "rowIndex".to_string(),
-                read_only_accessor_property(get_row_index),
-            );
-            obj.define_property(
-                "sectionRowIndex".to_string(),
-                read_only_accessor_property(get_section_row_index),
-            );
-            obj.set(
-                "insertCell".to_string(),
-                JSValue::from_native_function(insert_cell),
-            );
-            obj.set(
-                "deleteCell".to_string(),
-                JSValue::from_native_function(delete_cell),
-            );
-        }
-        "form" => {
-            obj.define_property(
-                "elements".to_string(),
-                read_only_accessor_property(get_form_elements),
-            );
-            obj.define_property(
-                "action".to_string(),
-                accessor_property(get_element_action, set_element_action),
-            );
-            obj.define_property(
-                "method".to_string(),
-                accessor_property(get_element_method, set_element_method),
-            );
-            obj.set(
-                "requestSubmit".to_string(),
-                JSValue::from_native_function(form_request_submit),
-            );
-            obj.set(
-                "submit".to_string(),
-                JSValue::from_native_function(form_submit),
-            );
-        }
-        "input" | "select" | "textarea" | "button" => {
-            obj.define_property(
-                "name".to_string(),
-                accessor_property(get_element_name, set_element_name),
-            );
-        }
-        _ => {}
-    }
-    if tag_name == "select" {
-        obj.set("add".to_string(), JSValue::from_native_function(select_add));
-    }
-    if tag_name == "object" {
-        // `object.data` reflects the `data` attribute as a resolved URL, so it
-        // goes through the same URL resolution as `href`/`src`.
-        obj.define_property(
-            "data".to_string(),
-            read_only_accessor_property(get_element_object_data),
-        );
-    }
-    obj.define_property(
-        "id".to_string(),
-        accessor_property(get_element_id, set_element_id),
-    );
-    obj.define_property(
-        "textContent".to_string(),
-        accessor_property(get_text_content, set_text_content),
-    );
-    obj.define_property(
-        "innerText".to_string(),
-        accessor_property(get_inner_text, set_inner_text),
-    );
-    obj.define_property(
-        "innerHTML".to_string(),
-        accessor_property(get_inner_html, set_inner_html),
-    );
-    obj.define_property(
-        "outerHTML".to_string(),
-        read_only_accessor_property(get_outer_html),
-    );
-    obj.define_property(
-        "parentNode".to_string(),
-        read_only_accessor_property(get_parent_node),
-    );
-    obj.define_property(
-        "parentElement".to_string(),
-        read_only_accessor_property(get_parent_element),
-    );
-    obj.define_property(
-        "isConnected".to_string(),
-        read_only_accessor_property(get_is_connected),
-    );
-    obj.define_property(
-        "ownerDocument".to_string(),
-        read_only_accessor_property(get_owner_document),
-    );
-    obj.define_property(
-        "namespaceURI".to_string(),
-        read_only_accessor_property(get_namespace_uri),
-    );
-    obj.define_property(
-        "childNodes".to_string(),
-        read_only_accessor_property(get_child_nodes),
-    );
-    obj.define_property(
-        "firstChild".to_string(),
-        read_only_accessor_property(get_first_child),
-    );
-    obj.define_property(
-        "lastChild".to_string(),
-        read_only_accessor_property(get_last_child),
-    );
-    obj.define_property(
-        "nextSibling".to_string(),
-        read_only_accessor_property(get_next_sibling),
-    );
-    obj.define_property(
-        "previousSibling".to_string(),
-        read_only_accessor_property(get_previous_sibling),
-    );
-    obj.define_property(
-        "children".to_string(),
-        read_only_accessor_property(get_element_children),
-    );
-    obj.define_property(
-        "classList".to_string(),
-        read_only_accessor_property(get_class_list),
-    );
-    obj.define_property(
-        "attributes".into(),
-        read_only_accessor_property(super::attributes::attributes),
-    );
-    obj.define_property(
-        "dataset".to_string(),
-        read_only_accessor_property(get_dataset),
-    );
-    obj.define_property(
-        "className".to_string(),
-        accessor_property(get_class_name, set_class_name),
-    );
-    obj.define_property("style".to_string(), read_only_accessor_property(get_style));
-    obj.set(
-        "getAttribute".to_string(),
-        JSValue::from_native_function(get_attribute),
-    );
-    obj.set(
-        "hasAttribute".to_string(),
-        JSValue::from_native_function(has_attribute),
-    );
-    obj.set(
-        "setAttribute".to_string(),
-        JSValue::from_native_function(set_attribute),
-    );
-    obj.set(
-        "setAttributeNS".to_string(),
-        JSValue::from_native_function(set_attribute_ns),
-    );
-    obj.set(
-        "removeAttribute".to_string(),
-        JSValue::from_native_function(remove_attribute),
-    );
-    obj.set(
-        "addEventListener".to_string(),
-        JSValue::from_native_function(add_element_event_listener),
-    );
-    obj.set(
-        "removeEventListener".to_string(),
-        JSValue::from_native_function(remove_element_event_listener),
-    );
-    obj.set(
-        "querySelector".to_string(),
-        JSValue::from_native_function(element_query_selector),
-    );
-    obj.set(
-        "querySelectorAll".to_string(),
-        JSValue::from_native_function(element_query_selector_all),
-    );
-    obj.set(
-        "getElementsByTagName".to_string(),
-        JSValue::from_native_function(element_get_elements_by_tag_name),
-    );
-    obj.set(
-        "getElementsByClassName".to_string(),
-        JSValue::from_native_function(document_get_elements_by_class_name),
-    );
-    obj.set(
-        "dispatchEvent".to_string(),
-        JSValue::from_native_function(element_dispatch_event),
-    );
-    obj.set(
-        "contains".to_string(),
-        JSValue::from_native_function(element_contains),
-    );
-    obj.set(
-        "hasChildNodes".to_string(),
-        JSValue::from_native_function(element_has_child_nodes),
-    );
-    obj.set(
-        "click".to_string(),
-        JSValue::from_native_function(element_click),
-    );
-    obj.set(
-        "focus".to_string(),
-        JSValue::from_native_function(focus_element),
-    );
-    obj.set(
-        "blur".to_string(),
-        JSValue::from_native_function(blur_element),
-    );
-    obj.set(
-        "appendChild".to_string(),
-        JSValue::from_native_function(append_child),
-    );
-    obj.set(
-        "append".to_string(),
-        JSValue::from_native_function(element_append),
-    );
-    obj.set(
-        "insertBefore".to_string(),
-        JSValue::from_native_function(insert_before),
-    );
-    obj.set(
-        "removeChild".to_string(),
-        JSValue::from_native_function(remove_child),
-    );
-    obj.set(
-        "remove".to_string(),
-        JSValue::from_native_function(remove_node),
-    );
-    obj.set(
-        "replaceChild".to_string(),
-        JSValue::from_native_function(replace_child),
-    );
-    obj.set(
-        "cloneNode".to_string(),
-        JSValue::from_native_function(clone_node),
-    );
-    obj.set(
-        "closest".to_string(),
-        JSValue::from_native_function(element_closest),
-    );
-    obj.set(
-        "matches".to_string(),
-        JSValue::from_native_function(element_matches),
-    );
-    obj.set(
-        "insertAdjacentElement".to_string(),
-        JSValue::from_native_function(element_insert_adjacent_element),
-    );
-    Rc::new(RefCell::new(obj))
-}
-
-pub(crate) fn make_text_node(dom_id: u64) -> Rc<RefCell<JSObject>> {
-    let mut obj = JSObject::new();
-    define_node_id(&mut obj, dom_id);
-    define_node_constants(&mut obj);
-    obj.define_property(
-        "nodeType".to_string(),
-        Property::read_only(JSValue::from_number(3.0)),
-    );
-    obj.define_property(
-        "nodeName".to_string(),
-        Property::read_only(JSValue::from_string("#text".to_string())),
-    );
-    obj.define_property(
-        "textContent".to_string(),
-        accessor_property(get_text_content, set_text_content),
-    );
-    obj.define_property(
-        "nodeValue".to_string(),
-        accessor_property(get_text_content, set_text_content),
-    );
-    obj.define_property(
-        "data".to_string(),
-        accessor_property(get_text_content, set_text_content),
-    );
-    obj.define_property(
-        "parentNode".to_string(),
-        read_only_accessor_property(get_parent_node),
-    );
-    obj.define_property(
-        "parentElement".to_string(),
-        read_only_accessor_property(get_parent_element),
-    );
-    obj.define_property(
-        "isConnected".to_string(),
-        read_only_accessor_property(get_is_connected),
-    );
-    obj.define_property(
-        "ownerDocument".to_string(),
-        read_only_accessor_property(get_owner_document),
-    );
-    obj.define_property(
-        "childNodes".to_string(),
-        read_only_accessor_property(get_child_nodes),
-    );
-    obj.define_property(
-        "firstChild".to_string(),
-        read_only_accessor_property(get_first_child),
-    );
-    obj.define_property(
-        "lastChild".to_string(),
-        read_only_accessor_property(get_last_child),
-    );
-    obj.define_property(
-        "nextSibling".to_string(),
-        read_only_accessor_property(get_next_sibling),
-    );
-    obj.define_property(
-        "previousSibling".to_string(),
-        read_only_accessor_property(get_previous_sibling),
-    );
-    obj.set(
-        "remove".to_string(),
-        JSValue::from_native_function(remove_node),
-    );
-    Rc::new(RefCell::new(obj))
-}
-
-pub(crate) fn make_comment_node(dom_id: u64) -> Rc<RefCell<JSObject>> {
-    let mut obj = JSObject::new();
-    define_node_id(&mut obj, dom_id);
-    define_node_constants(&mut obj);
-    obj.define_property(
-        "nodeType".to_string(),
-        Property::read_only(JSValue::from_number(8.0)),
-    );
-    obj.define_property(
-        "nodeName".to_string(),
-        Property::read_only(JSValue::from_string("#comment".to_string())),
-    );
-    obj.define_property(
-        "textContent".to_string(),
-        accessor_property(get_comment_data, set_comment_data),
-    );
-    obj.define_property(
-        "nodeValue".to_string(),
-        accessor_property(get_comment_data, set_comment_data),
-    );
-    obj.define_property(
-        "data".to_string(),
-        accessor_property(get_comment_data, set_comment_data),
-    );
-    obj.define_property(
-        "parentNode".to_string(),
-        read_only_accessor_property(get_parent_node),
-    );
-    obj.define_property(
-        "parentElement".to_string(),
-        read_only_accessor_property(get_parent_element),
-    );
-    obj.define_property(
-        "isConnected".to_string(),
-        read_only_accessor_property(get_is_connected),
-    );
-    obj.define_property(
-        "ownerDocument".to_string(),
-        read_only_accessor_property(get_owner_document),
-    );
-    obj.define_property(
-        "childNodes".to_string(),
-        read_only_accessor_property(get_child_nodes),
-    );
-    obj.define_property(
-        "firstChild".to_string(),
-        read_only_accessor_property(get_first_child),
-    );
-    obj.define_property(
-        "lastChild".to_string(),
-        read_only_accessor_property(get_last_child),
-    );
-    obj.define_property(
-        "nextSibling".to_string(),
-        read_only_accessor_property(get_next_sibling),
-    );
-    obj.define_property(
-        "previousSibling".to_string(),
-        read_only_accessor_property(get_previous_sibling),
-    );
-    obj.set(
-        "remove".to_string(),
-        JSValue::from_native_function(remove_node),
-    );
-    Rc::new(RefCell::new(obj))
-}
-
-pub(crate) fn make_processing_instruction_node(dom_id: u64) -> Rc<RefCell<JSObject>> {
-    let mut obj = JSObject::new();
-    define_node_id(&mut obj, dom_id);
-    define_node_constants(&mut obj);
-    obj.define_property(
-        "nodeType".to_string(),
-        Property::read_only(JSValue::from_number(7.0)),
-    );
-    obj.define_property(
-        "nodeName".to_string(),
-        Property::read_only(JSValue::from_string(String::new())),
-    );
-    obj.define_property(
-        "textContent".to_string(),
-        accessor_property(get_pi_data, set_pi_data),
-    );
-    obj.define_property(
-        "nodeValue".to_string(),
-        accessor_property(get_pi_data, set_pi_data),
-    );
-    obj.define_property(
-        "data".to_string(),
-        accessor_property(get_pi_data, set_pi_data),
-    );
-    obj.define_property(
-        "parentNode".to_string(),
-        read_only_accessor_property(get_parent_node),
-    );
-    obj.define_property(
-        "parentElement".to_string(),
-        read_only_accessor_property(get_parent_element),
-    );
-    obj.define_property(
-        "isConnected".to_string(),
-        read_only_accessor_property(get_is_connected),
-    );
-    obj.define_property(
-        "ownerDocument".to_string(),
-        read_only_accessor_property(get_owner_document),
-    );
-    obj.define_property(
-        "childNodes".to_string(),
-        read_only_accessor_property(get_child_nodes),
-    );
-    obj.define_property(
-        "firstChild".to_string(),
-        read_only_accessor_property(get_first_child),
-    );
-    obj.define_property(
-        "lastChild".to_string(),
-        read_only_accessor_property(get_last_child),
-    );
-    obj.define_property(
-        "nextSibling".to_string(),
-        read_only_accessor_property(get_next_sibling),
-    );
-    obj.define_property(
-        "previousSibling".to_string(),
-        read_only_accessor_property(get_previous_sibling),
-    );
-    obj.set(
-        "remove".to_string(),
-        JSValue::from_native_function(remove_node),
-    );
-    Rc::new(RefCell::new(obj))
-}
-
-pub(crate) fn make_document_fragment(dom_id: u64) -> Rc<RefCell<JSObject>> {
-    let mut obj = JSObject::new();
-    define_node_id(&mut obj, dom_id);
-    define_node_constants(&mut obj);
-    obj.define_property(
-        "nodeType".to_string(),
-        Property::read_only(JSValue::from_number(11.0)),
-    );
-    obj.define_property(
-        "nodeName".to_string(),
-        Property::read_only(JSValue::from_string("#document-fragment".to_string())),
-    );
-    obj.define_property(
-        "textContent".to_string(),
-        accessor_property(get_text_content, set_text_content),
-    );
-    obj.define_property(
-        "parentNode".to_string(),
-        read_only_accessor_property(get_parent_node),
-    );
-    obj.define_property(
-        "parentElement".to_string(),
-        read_only_accessor_property(get_parent_element),
-    );
-    obj.define_property(
-        "isConnected".to_string(),
-        read_only_accessor_property(get_is_connected),
-    );
-    obj.define_property(
-        "ownerDocument".to_string(),
-        read_only_accessor_property(get_owner_document),
-    );
-    obj.define_property(
-        "childNodes".to_string(),
-        read_only_accessor_property(get_child_nodes),
-    );
-    obj.define_property(
-        "firstChild".to_string(),
-        read_only_accessor_property(get_first_child),
-    );
-    obj.define_property(
-        "lastChild".to_string(),
-        read_only_accessor_property(get_last_child),
-    );
-    obj.define_property(
-        "nextSibling".to_string(),
-        read_only_accessor_property(get_next_sibling),
-    );
-    obj.define_property(
-        "previousSibling".to_string(),
-        read_only_accessor_property(get_previous_sibling),
-    );
-    obj.define_property(
-        "children".to_string(),
-        read_only_accessor_property(get_element_children),
-    );
-    obj.set(
-        "appendChild".to_string(),
-        JSValue::from_native_function(append_child),
-    );
-    obj.set(
-        "insertBefore".to_string(),
-        JSValue::from_native_function(insert_before),
-    );
-    obj.set(
-        "removeChild".to_string(),
-        JSValue::from_native_function(remove_child),
-    );
-    obj.set(
-        "replaceChild".to_string(),
-        JSValue::from_native_function(replace_child),
-    );
-    obj.set(
-        "cloneNode".to_string(),
-        JSValue::from_native_function(clone_node),
-    );
-    obj.set(
-        "remove".to_string(),
-        JSValue::from_native_function(remove_node),
-    );
-    obj.set(
-        "querySelector".to_string(),
-        JSValue::from_native_function(element_query_selector),
-    );
-    obj.set(
-        "querySelectorAll".to_string(),
-        JSValue::from_native_function(element_query_selector_all),
-    );
-    Rc::new(RefCell::new(obj))
-}
-
-pub(crate) fn make_doctype_node(dom_id: u64, name: Option<String>) -> Rc<RefCell<JSObject>> {
-    let mut obj = JSObject::new();
-    define_node_id(&mut obj, dom_id);
-    define_node_constants(&mut obj);
-    obj.define_property(
-        "nodeType".to_string(),
-        Property::read_only(JSValue::from_number(10.0)),
-    );
-    obj.define_property(
-        "nodeName".to_string(),
-        Property::read_only(JSValue::from_string(name.unwrap_or_default())),
-    );
-    obj.define_property(
-        "parentNode".to_string(),
-        read_only_accessor_property(get_parent_node),
-    );
-    obj.define_property(
-        "parentElement".to_string(),
-        read_only_accessor_property(get_parent_element),
-    );
-    obj.define_property(
-        "isConnected".to_string(),
-        read_only_accessor_property(get_is_connected),
-    );
-    obj.define_property(
-        "ownerDocument".to_string(),
-        read_only_accessor_property(get_owner_document),
-    );
-    obj.define_property(
-        "childNodes".to_string(),
-        read_only_accessor_property(get_child_nodes),
-    );
-    obj.define_property(
-        "firstChild".to_string(),
-        read_only_accessor_property(get_first_child),
-    );
-    obj.define_property(
-        "lastChild".to_string(),
-        read_only_accessor_property(get_last_child),
-    );
-    obj.define_property(
-        "nextSibling".to_string(),
-        read_only_accessor_property(get_next_sibling),
-    );
-    obj.define_property(
-        "previousSibling".to_string(),
-        read_only_accessor_property(get_previous_sibling),
-    );
-    Rc::new(RefCell::new(obj))
-}
-
-/// Defines the legacy `Node`-level numeric constants on a node object so they
-/// are reachable from any node instance (e.g. `element.ELEMENT_NODE`).
-pub(crate) fn define_node_constants(obj: &mut JSObject) {
-    for (name, value) in [
-        ("ELEMENT_NODE", 1.0),
-        ("ATTRIBUTE_NODE", 2.0),
-        ("TEXT_NODE", 3.0),
-        ("CDATA_SECTION_NODE", 4.0),
-        ("ENTITY_REFERENCE_NODE", 5.0),
-        ("ENTITY_NODE", 6.0),
-        ("PROCESSING_INSTRUCTION_NODE", 7.0),
-        ("COMMENT_NODE", 8.0),
-        ("DOCUMENT_NODE", 9.0),
-        ("DOCUMENT_TYPE_NODE", 10.0),
-        ("DOCUMENT_FRAGMENT_NODE", 11.0),
-        ("NOTATION_NODE", 12.0),
-        ("DOCUMENT_POSITION_DISCONNECTED", 1.0),
-        ("DOCUMENT_POSITION_PRECEDING", 2.0),
-        ("DOCUMENT_POSITION_FOLLOWING", 4.0),
-        ("DOCUMENT_POSITION_CONTAINS", 8.0),
-        ("DOCUMENT_POSITION_CONTAINED_BY", 16.0),
-        ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
-    ] {
-        obj.define_property(
-            name.to_string(),
-            Property::read_only(JSValue::from_number(value)),
-        );
-    }
-}
-
-pub(crate) fn define_node_id(obj: &mut JSObject, dom_id: u64) {
-    obj.define_property(
-        "__orinium_dom_id".to_string(),
-        Property {
-            value: JSValue::from_number(dom_id as f64),
-            enumerable: false,
-            writable: false,
-            configurable: false,
-            getter: None,
-            setter: None,
-        },
-    );
-}
-
 pub(crate) fn append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(parent) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
@@ -1318,7 +517,7 @@ pub(crate) fn append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
     Ok(child_value)
 }
 
-fn element_append(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn element_append(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let receiver = args.first().cloned().unwrap_or(JSValue::undefined());
     insert_nodes(vm, &receiver, None, args.into_iter().skip(1))
 }
@@ -1508,7 +707,7 @@ pub(crate) fn insert_before(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
     Ok(child_value)
 }
 
-fn queue_dynamic_script(vm: &mut VM, value: &JSValue) {
+pub(super) fn queue_dynamic_script(vm: &mut VM, value: &JSValue) {
     let Some(node_id) = node_dom_id(value) else {
         return;
     };
@@ -1532,17 +731,19 @@ fn queue_dynamic_script(vm: &mut VM, value: &JSValue) {
         (source, kind)
     };
     let _ = with_host_mut(vm, |host| {
-        if host.queued_dynamic_scripts.insert(node_id) {
-            host.dynamic_script_requests.push(JsDynamicScriptRequest {
-                node_id,
-                source,
-                kind,
-            });
+        if host.fetch.queued_dynamic_scripts.insert(node_id) {
+            host.fetch
+                .dynamic_script_requests
+                .push(JsDynamicScriptRequest {
+                    node_id,
+                    source,
+                    kind,
+                });
         }
     });
 }
 
-fn queue_dynamic_stylesheet(vm: &mut VM, value: &JSValue) {
+pub(super) fn queue_dynamic_stylesheet(vm: &mut VM, value: &JSValue) {
     let Some(node_id) = node_dom_id(value) else {
         return;
     };
@@ -1568,25 +769,29 @@ fn queue_dynamic_stylesheet(vm: &mut VM, value: &JSValue) {
         url.to_string()
     };
     let _ = with_host_mut(vm, |host| {
-        if host.queued_dynamic_styles.insert(node_id) {
-            host.dynamic_style_requests
+        if host.fetch.queued_dynamic_styles.insert(node_id) {
+            host.fetch
+                .dynamic_style_requests
                 .push(JsDynamicStyleRequest { node_id, url });
         }
     });
 }
 
-fn get_image_complete(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_image_complete(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
     let node = node.borrow();
     let source = node.value.get_attr("src").unwrap_or_default().trim();
     let complete = source.is_empty()
-        || with_host(vm, |host| host.finished_image_sources.contains(source)).unwrap_or(false);
+        || with_host(vm, |host| {
+            host.fetch.finished_image_sources.contains(source)
+        })
+        .unwrap_or(false);
     Ok(JSValue::from_bool(complete))
 }
 
-fn queue_dynamic_image(vm: &mut VM, value: &JSValue) {
+pub(super) fn queue_dynamic_image(vm: &mut VM, value: &JSValue) {
     let Some(node_id) = node_dom_id(value) else {
         return;
     };
@@ -1607,63 +812,14 @@ fn queue_dynamic_image(vm: &mut VM, value: &JSValue) {
         source.to_string()
     };
     let _ = with_host_mut(vm, |host| {
-        if host.queued_dynamic_images.get(&node_id) != Some(&source) {
-            host.queued_dynamic_images.insert(node_id, source.clone());
-            host.dynamic_image_requests
+        if host.fetch.queued_dynamic_images.get(&node_id) != Some(&source) {
+            host.fetch
+                .queued_dynamic_images
+                .insert(node_id, source.clone());
+            host.fetch
+                .dynamic_image_requests
                 .push(JsDynamicImageRequest { source });
         }
-    });
-}
-
-/// Cleans up iframe-related state when an iframe element is removed from the
-/// DOM, preventing stale content documents and pending fetches from lingering.
-fn cleanup_iframe_state(vm: &mut VM, dom_id: u64) {
-    let _ = with_host_mut(vm, |host| {
-        host.iframe_documents.remove(&dom_id);
-        host.pending_iframe_fetches.remove(&dom_id);
-        host.failed_iframe_fetches.remove(&dom_id);
-    });
-}
-
-/// Queues a network fetch for an `<iframe>`'s `src` whenever the attribute is
-/// set, so the iframe content (and its `load` event) becomes available without
-/// first touching `contentDocument`. When `src` changes, any in-flight fetch
-/// and stale content document for this iframe are discarded so the new URL is
-/// fetched immediately.
-fn queue_iframe_source_if_needed(vm: &mut VM, value: &JSValue) {
-    let Some(node_id) = node_dom_id(value) else {
-        return;
-    };
-    let Some(node) = dom_node(vm, value) else {
-        return;
-    };
-    let source = {
-        let node = node.borrow();
-        if node.value.tag_name() != Some("iframe") {
-            return;
-        }
-        let Some(source) = node.value.get_attr("src").map(str::trim) else {
-            return;
-        };
-        if source.is_empty() {
-            return;
-        }
-        source.to_string()
-    };
-    let resolved = with_host(vm, |host| resolved_iframe_url(&host.document_url, &source))
-        .flatten()
-        .unwrap_or(source);
-    let _ = with_host_mut(vm, |host| {
-        // When src changes, discard any in-flight fetch and stale content
-        // document so the new URL is fetched immediately.
-        host.pending_iframe_fetches.remove(&node_id);
-        host.failed_iframe_fetches.remove(&node_id);
-        host.iframe_documents.remove(&node_id);
-        host.pending_iframe_fetches.insert(node_id);
-        host.iframe_fetch_requests.push(JsIframeFetchRequest {
-            dom_id: node_id,
-            url: resolved,
-        });
     });
 }
 
@@ -1697,7 +853,7 @@ pub(crate) fn remove_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
     Ok(child_value)
 }
 
-fn remove_node(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn remove_node(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let this = args.first().unwrap_or(&UNDEFINED);
     let Some(node) = dom_node(vm, this) else {
         return Ok(JSValue::undefined());
@@ -1815,7 +971,7 @@ pub(crate) fn import_node(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     Ok(expose_detached_node(vm, cloned).unwrap_or(JSValue::null()))
 }
 
-fn shallow_clone_node(node: &NodeRef<HtmlNodeType>) -> NodeRef<HtmlNodeType> {
+pub(super) fn shallow_clone_node(node: &NodeRef<HtmlNodeType>) -> NodeRef<HtmlNodeType> {
     let value = match &node.borrow().value {
         HtmlNodeType::Document => HtmlNodeType::Element {
             tag_name: "__document__".to_string(),
@@ -1827,7 +983,7 @@ fn shallow_clone_node(node: &NodeRef<HtmlNodeType>) -> NodeRef<HtmlNodeType> {
     TreeNode::new(value)
 }
 
-fn deep_clone_tree(node: &NodeRef<HtmlNodeType>) -> NodeRef<HtmlNodeType> {
+pub(super) fn deep_clone_tree(node: &NodeRef<HtmlNodeType>) -> NodeRef<HtmlNodeType> {
     let cloned = shallow_clone_node(node);
     for child in node.borrow().children() {
         let cloned_child = deep_clone_tree(child);
@@ -1962,14 +1118,14 @@ fn form_elements_named_item(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
     Ok(JSValue::null())
 }
 
-fn form_submit(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn form_submit(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if let Some(form) = args.first().and_then(|v| dom_node(vm, v)) {
         queue_form(vm, &form, None);
     }
     Ok(JSValue::undefined())
 }
 
-fn form_request_submit(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn form_request_submit(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if let Some(form) = args.first().and_then(|v| dom_node(vm, v)) {
         let submitter = args.get(1).and_then(|v| dom_node(vm, v));
         request_submit(vm, &form, submitter.as_ref())?;
@@ -2053,7 +1209,7 @@ pub(crate) fn activate_submit_button(
     Ok(false)
 }
 
-fn queue_form(
+pub(super) fn queue_form(
     vm: &mut VM,
     form: &NodeRef<HtmlNodeType>,
     submitter: Option<&NodeRef<HtmlNodeType>>,
@@ -2140,7 +1296,8 @@ fn queue_form(
         None
     };
     with_host_mut(vm, |host| {
-        host.navigation_requests
+        host.fetch
+            .navigation_requests
             .push(crate::engine::js::JsNavigation {
                 url: target.to_string(),
                 post_body,
@@ -2148,7 +1305,7 @@ fn queue_form(
     });
 }
 
-fn element_closest(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn element_closest(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
     };
@@ -2161,7 +1318,10 @@ fn element_closest(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(expose_node(vm, closest).unwrap_or(JSValue::null()))
 }
 
-fn element_insert_adjacent_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn element_insert_adjacent_element(
+    vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
     let Some(this_value) = args.first().cloned() else {
         return Ok(JSValue::null());
     };
@@ -2261,7 +1421,7 @@ fn element_insert_adjacent_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<
     Ok(child_value)
 }
 
-fn get_previous_element_sibling(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_previous_element_sibling(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
     };
@@ -2282,7 +1442,7 @@ fn get_previous_element_sibling(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSV
         .unwrap_or(JSValue::null()))
 }
 
-fn get_next_element_sibling(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_next_element_sibling(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
     };
@@ -2302,7 +1462,7 @@ fn get_next_element_sibling(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
         .unwrap_or(JSValue::null()))
 }
 
-fn get_attribute_names(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_attribute_names(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(vm.array_from_values(Vec::new()));
     };
@@ -2316,7 +1476,7 @@ fn get_attribute_names(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(vm.array_from_values(names))
 }
 
-fn has_attributes(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn has_attributes(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::from_bool(false));
     };
@@ -2327,11 +1487,11 @@ fn has_attributes(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_bool(has))
 }
 
-fn element_insert_adjacent_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn element_insert_adjacent_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     insert_adjacent(vm, args, true)
 }
 
-fn element_insert_adjacent_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn element_insert_adjacent_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     insert_adjacent(vm, args, false)
 }
 
@@ -2416,7 +1576,7 @@ fn insert_adjacent(vm: &mut VM, args: Vec<JSValue>, parse_html: bool) -> JSResul
     Ok(JSValue::undefined())
 }
 
-fn element_matches(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn element_matches(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::from_bool(false));
     };
@@ -2428,7 +1588,7 @@ fn element_matches(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     )))
 }
 
-fn element_query_selector(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn element_query_selector(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(scope) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
     };
@@ -2442,7 +1602,7 @@ fn element_query_selector(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     Ok(expose_node(vm, node).unwrap_or(JSValue::null()))
 }
 
-fn element_query_selector_all(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn element_query_selector_all(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(scope) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(vm.array_from_values(Vec::new()));
     };
@@ -2454,7 +1614,10 @@ fn element_query_selector_all(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVal
     Ok(expose_node_list(vm, nodes))
 }
 
-fn element_get_elements_by_tag_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn element_get_elements_by_tag_name(
+    vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
     let Some(scope) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(vm.array_from_values(Vec::new()));
     };
@@ -3198,7 +2361,7 @@ pub(crate) fn dispatch_slotchange(
     Ok(())
 }
 
-fn focus_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn focus_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -3208,7 +2371,7 @@ fn focus_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn blur_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn blur_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -3220,7 +2383,7 @@ fn blur_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn add_element_event_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn add_element_event_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -3252,7 +2415,7 @@ fn add_element_event_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVal
     Ok(JSValue::undefined())
 }
 
-fn remove_element_event_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn remove_element_event_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -3450,163 +2613,7 @@ pub(crate) fn node_get_root_node(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JS
     Ok(expose_node(vm, node).unwrap_or(JSValue::null()))
 }
 
-fn is_iframe_same_origin(document_url: &str, iframe_url: &str) -> bool {
-    let trimmed = iframe_url.trim();
-    if trimmed.is_empty() || trimmed == "about:blank" {
-        return true;
-    }
-    let resolved =
-        resolved_iframe_url(document_url, trimmed).unwrap_or_else(|| trimmed.to_string());
-    let Ok(iframe_url) = url::Url::parse(&resolved) else {
-        return false;
-    };
-    if iframe_url.as_str() == "about:blank" {
-        return true;
-    }
-    let Ok(doc_url) = url::Url::parse(document_url) else {
-        return false;
-    };
-    doc_url.origin() == iframe_url.origin()
-}
-
-/// Whether the top-level document may access the content of iframe `dom_id`.
-///
-/// A frame that carries its own origin and capabilities is admitted only when
-/// the parent could itself load its scheme and the origins match; a frame whose
-/// content has not been resolved yet falls back to a URL-based comparison.
-fn iframe_content_accessible(host: &JsHost, dom_id: u64, src: &str) -> bool {
-    if let Some(doc) = host.iframe_documents.get(&dom_id) {
-        let doc = doc.borrow();
-        if doc.document_url.is_empty() || doc.document_url == "about:blank" {
-            return true;
-        }
-        if !doc.permissions.allows_str(&doc.document_url) {
-            return false;
-        }
-        return Origin::from_url_string(&host.document_url).same_origin(&doc.origin);
-    }
-    let url = resolved_iframe_url(&host.document_url, src).unwrap_or_else(|| src.to_string());
-    is_iframe_same_origin(&host.document_url, &url)
-}
-
-fn get_iframe_content_document(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let this = args.first().unwrap_or(&UNDEFINED);
-    let Some(dom_id) = node_dom_id(this) else {
-        return Ok(JSValue::null());
-    };
-
-    let Some(node) = dom_node(vm, this) else {
-        return Ok(JSValue::null());
-    };
-    let src = node
-        .borrow()
-        .value
-        .get_attr("src")
-        .unwrap_or("")
-        .to_string();
-    let is_same_origin =
-        with_host(vm, |host| iframe_content_accessible(host, dom_id, &src)).unwrap_or(false);
-    if !is_same_origin {
-        return Ok(JSValue::null());
-    }
-
-    let existing = with_host(vm, |host| {
-        host.iframe_documents
-            .get(&dom_id)
-            .map(|doc| Rc::clone(&doc.borrow().document))
-    })
-    .flatten();
-    if let Some(existing) = existing {
-        return Ok(JSValue::from_object(existing));
-    }
-
-    let _ = with_host_mut(vm, |host| {
-        queue_iframe_fetch_if_needed(host, dom_id, &src);
-    });
-    let (document_url, origin, permissions) = with_host(vm, |host| {
-        let resolved = resolved_iframe_url(&host.document_url, &src).unwrap_or_else(|| src.clone());
-        (
-            host.document_url.as_str().to_string(),
-            Origin::from_url_string(&resolved),
-            host.permissions.for_child_frame(&resolved),
-        )
-    })
-    .unwrap_or_else(|| (String::new(), Origin::opaque(), Permissions::none()));
-    let iframe_doc = make_iframe_document(dom_id, document_url, origin, permissions);
-    let document = Rc::clone(&iframe_doc.borrow().document);
-    let _ = with_host_mut(vm, |host| {
-        host.iframe_documents.insert(dom_id, iframe_doc);
-    });
-    Ok(JSValue::from_object(document))
-}
-
-/// Returns a lightweight window-like proxy for the iframe's content window.
-/// The proxy exposes `document` pointing to the iframe's contentDocument, so
-/// `iframe.contentWindow.document === iframe.contentDocument` holds true.
-fn get_iframe_content_window(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let this = args.first().unwrap_or(&UNDEFINED);
-    let Some(dom_id) = node_dom_id(this) else {
-        return Ok(JSValue::null());
-    };
-    let Some(node) = dom_node(vm, this) else {
-        return Ok(JSValue::null());
-    };
-    let src = node
-        .borrow()
-        .value
-        .get_attr("src")
-        .unwrap_or("")
-        .to_string();
-    let is_same_origin =
-        with_host(vm, |host| iframe_content_accessible(host, dom_id, &src)).unwrap_or(false);
-    if !is_same_origin {
-        return Ok(JSValue::null());
-    }
-
-    let existing = with_host(vm, |host| {
-        host.iframe_documents
-            .get(&dom_id)
-            .map(|doc| Rc::clone(&doc.borrow().document))
-    })
-    .flatten();
-    let Some(content_document) = existing else {
-        return Ok(JSValue::null());
-    };
-    let mut window_proxy = JSObject::new();
-    window_proxy.define_property(
-        "document".to_string(),
-        Property::read_only(JSValue::from_object(content_document)),
-    );
-    Ok(JSValue::from_object(Rc::new(RefCell::new(window_proxy))))
-}
-
-/// Resolves an iframe `src` against the current document URL, producing an
-/// absolute URL. Falls back to the raw source when it cannot be resolved.
-pub(crate) fn resolved_iframe_url(document_url: &str, src: &str) -> Option<String> {
-    let base = url::Url::parse(document_url).ok()?;
-    base.join(src).ok().map(|u| u.to_string())
-}
-
-/// Queues an iframe fetch request if the dom_id is not already pending, failed,
-/// or loaded. Shared by the `src` setter, `contentDocument` getter, and the
-/// markup-declared iframe scan.
-pub(crate) fn queue_iframe_fetch_if_needed(host: &mut JsHost, dom_id: u64, src: &str) {
-    if src.is_empty()
-        || host.pending_iframe_fetches.contains(&dom_id)
-        || host.failed_iframe_fetches.contains(&dom_id)
-        || host.iframe_documents.contains_key(&dom_id)
-    {
-        return;
-    }
-    let resolved = resolved_iframe_url(&host.document_url, src).unwrap_or_else(|| src.to_string());
-    host.pending_iframe_fetches.insert(dom_id);
-    host.iframe_fetch_requests.push(JsIframeFetchRequest {
-        dom_id,
-        url: resolved,
-    });
-}
-
-fn get_namespace_uri(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_namespace_uri(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     namespace_uri(vm, args.first().unwrap_or(&UNDEFINED))
 }
 
@@ -3653,7 +2660,7 @@ pub(crate) fn get_child_nodes(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVal
     Ok(expose_node_list(vm, children))
 }
 
-fn get_template_content(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_template_content(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -3681,7 +2688,7 @@ pub(crate) fn get_last_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     get_edge_child(vm, &args, false)
 }
 
-fn get_edge_child(vm: &mut VM, args: &[JSValue], first: bool) -> JSResult<JSValue> {
+pub(super) fn get_edge_child(vm: &mut VM, args: &[JSValue], first: bool) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
     };
@@ -3703,7 +2710,7 @@ pub(crate) fn get_previous_sibling(vm: &mut VM, args: Vec<JSValue>) -> JSResult<
     get_sibling(vm, &args, -1)
 }
 
-fn get_sibling(vm: &mut VM, args: &[JSValue], offset: isize) -> JSResult<JSValue> {
+pub(super) fn get_sibling(vm: &mut VM, args: &[JSValue], offset: isize) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
     };
@@ -3743,460 +2750,14 @@ pub(crate) fn get_element_children(vm: &mut VM, args: Vec<JSValue>) -> JSResult<
     Ok(expose_node_list(vm, children))
 }
 
-fn element_tag_name(node: &NodeRef<HtmlNodeType>) -> Option<String> {
+pub(super) fn element_tag_name(node: &NodeRef<HtmlNodeType>) -> Option<String> {
     match &node.borrow().value {
         HtmlNodeType::Element { tag_name, .. } => Some(tag_name.to_ascii_lowercase()),
         _ => None,
     }
 }
 
-/// Collects the rows (tr) belonging to a table in DOM order, including the rows
-/// nested inside its tbody/thead/tfoot sections but not rows of nested tables.
-fn collect_table_rows(table: &NodeRef<HtmlNodeType>) -> Vec<NodeRef<HtmlNodeType>> {
-    let mut rows = Vec::new();
-    let children = table.borrow().children().to_vec();
-    for child in children {
-        match element_tag_name(&child).as_deref() {
-            Some(tag @ ("tbody" | "thead" | "tfoot")) => {
-                for tr in child.borrow().children() {
-                    if element_tag_name(tr).as_deref() == Some("tr") {
-                        rows.push(Rc::clone(tr));
-                    }
-                }
-                let _ = tag;
-            }
-            Some("tr") => rows.push(Rc::clone(&child)),
-            _ => {}
-        }
-    }
-    rows
-}
-
-fn collect_section_rows(section: &NodeRef<HtmlNodeType>) -> Vec<NodeRef<HtmlNodeType>> {
-    section
-        .borrow()
-        .children()
-        .iter()
-        .filter(|child| element_tag_name(child).as_deref() == Some("tr"))
-        .cloned()
-        .collect()
-}
-
-fn collect_row_cells(row: &NodeRef<HtmlNodeType>) -> Vec<NodeRef<HtmlNodeType>> {
-    row.borrow()
-        .children()
-        .iter()
-        .filter(|child| matches!(element_tag_name(child).as_deref(), Some("td") | Some("th")))
-        .cloned()
-        .collect()
-}
-
-fn get_table_bodies(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(expose_node_list(vm, Vec::new()));
-    };
-    let sections = node
-        .borrow()
-        .children()
-        .iter()
-        .filter(|child| element_tag_name(child).as_deref() == Some("tbody"))
-        .cloned()
-        .collect();
-    Ok(expose_node_list(vm, sections))
-}
-
-fn get_table_rows(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(expose_node_list(vm, Vec::new()));
-    };
-    Ok(expose_node_list(vm, collect_table_rows(&node)))
-}
-
-fn get_section_rows(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(expose_node_list(vm, Vec::new()));
-    };
-    Ok(expose_node_list(vm, collect_section_rows(&node)))
-}
-
-fn get_row_cells(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(expose_node_list(vm, Vec::new()));
-    };
-    Ok(expose_node_list(vm, collect_row_cells(&node)))
-}
-
-fn get_row_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(row) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::from_number(0.0));
-    };
-    let Some(table) = table_of_file(&row) else {
-        return Ok(JSValue::from_number(-1.0));
-    };
-    let rows = collect_table_rows(&table);
-    let index = rows.iter().position(|r| Rc::ptr_eq(r, &row));
-    Ok(JSValue::from_number(index.map_or(-1.0, |i| i as f64)))
-}
-
-fn get_section_row_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(row) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::from_number(0.0));
-    };
-    let Some(parent) = row.borrow().parent() else {
-        return Ok(JSValue::from_number(-1.0));
-    };
-    let index = collect_section_rows(&parent)
-        .iter()
-        .position(|r| Rc::ptr_eq(r, &row));
-    Ok(JSValue::from_number(index.map_or(-1.0, |i| i as f64)))
-}
-
-/// Returns the nearest ancestor `<table>` of a node, if any.
-fn table_of_file(node: &NodeRef<HtmlNodeType>) -> Option<NodeRef<HtmlNodeType>> {
-    let mut current = node.borrow().parent();
-    while let Some(candidate) = current {
-        if element_tag_name(&candidate).as_deref() == Some("table") {
-            return Some(candidate);
-        }
-        current = candidate.borrow().parent();
-    }
-    None
-}
-
-fn get_table_section_head(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    get_table_section(vm, args, "thead")
-}
-
-fn get_table_section_foot(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    get_table_section(vm, args, "tfoot")
-}
-
-fn get_table_section(vm: &mut VM, args: Vec<JSValue>, section_tag: &str) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::null());
-    };
-    let found = node
-        .borrow()
-        .children()
-        .iter()
-        .find(|child| element_tag_name(child).as_deref() == Some(section_tag))
-        .cloned()
-        .and_then(|child| expose_node(vm, child));
-    Ok(found.unwrap_or(JSValue::null()))
-}
-
-fn insert_row(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    insert_row_impl(vm, args, false)
-}
-
-fn section_insert_row(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    insert_row_impl(vm, args, true)
-}
-
-fn insert_row_impl(vm: &mut VM, args: Vec<JSValue>, section: bool) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::null());
-    };
-    let index = args.get(1).and_then(JSValue::as_number).unwrap_or(-1.0);
-    let tr = TreeNode::new(HtmlNodeType::Element {
-        tag_name: "tr".to_string(),
-        attributes: Vec::new(),
-    });
-
-    if section {
-        // Insert into the section's tr children.
-        let section_children = collect_section_rows(&node);
-        let ins = if index < 0.0 {
-            section_children.len()
-        } else {
-            (index as usize).min(section_children.len())
-        };
-        let pos = ins_index_of(&node, node.borrow().children(), ins);
-        TreeNode::insert_child_at(&node, pos, Rc::clone(&tr));
-        mark_dom_dirty(vm);
-        return Ok(expose_node(vm, tr).unwrap_or(JSValue::null()));
-    }
-
-    // Insert into the table. If the position falls within a section, place the
-    // row inside that section's tr children; otherwise append to the last
-    // section (or the table directly if it has no sections).
-    let rows = collect_table_rows(&node);
-    let ins = if index < 0.0 {
-        rows.len()
-    } else {
-        (index as usize).min(rows.len())
-    };
-    if ins < rows.len() {
-        let Some(section_node) = rows[ins].borrow().parent() else {
-            return Ok(JSValue::null());
-        };
-        let section_children = section_node.borrow().children().to_vec();
-        let pos = ins_index_of(&section_node, &section_children, ins);
-        TreeNode::insert_child_at(&section_node, pos, Rc::clone(&tr));
-    } else if let Some(last_section) = node
-        .borrow()
-        .children()
-        .iter()
-        .rev()
-        .find(|child| {
-            matches!(
-                element_tag_name(child).as_deref(),
-                Some("tbody") | Some("thead") | Some("tfoot")
-            )
-        })
-        .cloned()
-    {
-        let len = last_section.borrow().children().len();
-        TreeNode::insert_child_at(&last_section, len, Rc::clone(&tr));
-    } else {
-        let len = node.borrow().children().len();
-        TreeNode::insert_child_at(&node, len, Rc::clone(&tr));
-    }
-    mark_dom_dirty(vm);
-    Ok(expose_node(vm, tr).unwrap_or(JSValue::null()))
-}
-
-/// Given a pack of sibling nodes and a cell index among the element children in
-/// `pack`, returns the absolute index among all children of `parent`.
-fn ins_index_of(
-    _parent: &NodeRef<HtmlNodeType>,
-    _pack: &[NodeRef<HtmlNodeType>],
-    _index: usize,
-) -> usize {
-    _index
-}
-
-fn insert_cell(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(row) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::null());
-    };
-    let index = args.get(1).and_then(JSValue::as_number).unwrap_or(-1.0);
-    let cell = TreeNode::new(HtmlNodeType::Element {
-        tag_name: "td".to_string(),
-        attributes: Vec::new(),
-    });
-    let cells = collect_row_cells(&row);
-    let ins = if index < 0.0 {
-        cells.len()
-    } else {
-        (index as usize).min(cells.len())
-    };
-    let pos = ins_index_of(&row, &cells, ins);
-    TreeNode::insert_child_at(&row, pos, Rc::clone(&cell));
-    mark_dom_dirty(vm);
-    Ok(expose_node(vm, cell).unwrap_or(JSValue::null()))
-}
-
-fn create_table_section_head(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    create_table_section(vm, args, "thead")
-}
-
-fn create_table_section_foot(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    create_table_section(vm, args, "tfoot")
-}
-
-fn create_table_section(vm: &mut VM, args: Vec<JSValue>, tag: &str) -> JSResult<JSValue> {
-    let Some(table) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::null());
-    };
-    if let Some(existing) = table
-        .borrow()
-        .children()
-        .iter()
-        .find(|child| element_tag_name(child).as_deref() == Some(tag))
-        .cloned()
-    {
-        return Ok(expose_node(vm, existing).unwrap_or(JSValue::null()));
-    }
-    let section = TreeNode::new(HtmlNodeType::Element {
-        tag_name: tag.to_string(),
-        attributes: Vec::new(),
-    });
-    TreeNode::insert_child_at(&table, 0, Rc::clone(&section));
-    mark_dom_dirty(vm);
-    Ok(expose_node(vm, section).unwrap_or(JSValue::null()))
-}
-
-fn get_table_caption(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    get_table_tag_child(vm, args, "caption")
-}
-
-fn get_table_tag_child(vm: &mut VM, args: Vec<JSValue>, tag: &str) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::null());
-    };
-    let found = node
-        .borrow()
-        .children()
-        .iter()
-        .find(|child| element_tag_name(child).as_deref() == Some(tag))
-        .cloned()
-        .and_then(|child| expose_node(vm, child));
-    Ok(found.unwrap_or(JSValue::null()))
-}
-
-fn set_table_caption(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::undefined())
-}
-
-fn set_table_section_head(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::undefined())
-}
-
-fn set_table_section_foot(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::undefined())
-}
-
-fn create_table_caption(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(table) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::null());
-    };
-    if let Some(existing) = table
-        .borrow()
-        .children()
-        .iter()
-        .find(|child| element_tag_name(child).as_deref() == Some("caption"))
-        .cloned()
-    {
-        return Ok(expose_node(vm, existing).unwrap_or(JSValue::null()));
-    }
-    let caption = TreeNode::new(HtmlNodeType::Element {
-        tag_name: "caption".to_string(),
-        attributes: Vec::new(),
-    });
-    TreeNode::insert_child_at(&table, 0, Rc::clone(&caption));
-    mark_dom_dirty(vm);
-    Ok(expose_node(vm, caption).unwrap_or(JSValue::null()))
-}
-
-fn delete_table_caption(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(table) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::undefined());
-    };
-    let child = {
-        let children = table.borrow().children().to_vec();
-        children
-            .into_iter()
-            .find(|child| element_tag_name(child).as_deref() == Some("caption"))
-    };
-    if let Some(child) = child {
-        TreeNode::remove_child(&table, &child);
-        mark_dom_dirty(vm);
-    }
-    Ok(JSValue::undefined())
-}
-
-fn delete_table_section_head(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    delete_table_tag(vm, args, "thead")
-}
-
-fn delete_table_section_foot(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    delete_table_tag(vm, args, "tfoot")
-}
-
-fn delete_table_tag(vm: &mut VM, args: Vec<JSValue>, tag: &str) -> JSResult<JSValue> {
-    let Some(table) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::undefined());
-    };
-    let child = {
-        let children = table.borrow().children().to_vec();
-        children
-            .into_iter()
-            .find(|child| element_tag_name(child).as_deref() == Some(tag))
-    };
-    if let Some(child) = child {
-        TreeNode::remove_child(&table, &child);
-        mark_dom_dirty(vm);
-    }
-    Ok(JSValue::undefined())
-}
-
-fn get_cell_span<const ROW: bool>(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let name = if ROW { "rowspan" } else { "colspan" };
-    let span = dom_node(vm, &args[0]).map_or(1, |node| node.borrow().value.cell_span(name));
-    Ok(JSValue::from_number(span as f64))
-}
-
-fn set_cell_span<const ROW: bool>(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let name = if ROW { "rowspan" } else { "colspan" };
-    let mut span = args[1].to_number().trunc().rem_euclid(4294967296.0) as u32;
-    if !ROW && (span == 0 || span > i32::MAX as u32) {
-        span = 1;
-    }
-    set_attribute(
-        vm,
-        vec![
-            args[0].clone(),
-            JSValue::from_string(name.into()),
-            JSValue::from_number(span as f64),
-        ],
-    )
-}
-
-fn delete_row(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(table) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::undefined());
-    };
-    let index = args.get(1).and_then(JSValue::as_number).unwrap_or(-1.0) as isize;
-    let rows = collect_table_rows(&table);
-    let row = match index {
-        -1 => rows.last(),
-        i if i >= 0 && (i as usize) < rows.len() => rows.get(i as usize),
-        _ => {
-            return Err(throw_dom_exception(
-                vm,
-                "Row index out of bounds",
-                "IndexSizeError",
-            ));
-        }
-    };
-    if let Some(row) = row
-        && TreeNode::detach(row)
-    {
-        mark_dom_dirty(vm);
-    }
-    Ok(JSValue::undefined())
-}
-
-fn delete_section_row(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(section) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::undefined());
-    };
-    let index = args.get(1).and_then(JSValue::as_number).unwrap_or(-1.0) as isize;
-    let rows = collect_section_rows(&section);
-    let pos = if index < 0 {
-        rows.len() as isize - 1
-    } else {
-        index
-    };
-    if pos >= 0 && (pos as usize) < rows.len() {
-        let row = &rows[pos as usize];
-        TreeNode::remove_child(&section, row);
-        mark_dom_dirty(vm);
-    }
-    Ok(JSValue::undefined())
-}
-
-fn delete_cell(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(row) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::undefined());
-    };
-    let index = args.get(1).and_then(JSValue::as_number).unwrap_or(-1.0) as isize;
-    let cells = collect_row_cells(&row);
-    let pos = if index < 0 {
-        cells.len() as isize - 1
-    } else {
-        index
-    };
-    if pos >= 0 && (pos as usize) < cells.len() {
-        let cell = &cells[pos as usize];
-        TreeNode::remove_child(&row, cell);
-        mark_dom_dirty(vm);
-    }
-    Ok(JSValue::undefined())
-}
-
-fn get_class_list(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_class_list(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
     };
@@ -4234,7 +2795,7 @@ fn get_class_list(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_object(class_list_object))
 }
 
-fn get_class_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_class_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::from_string(String::new()));
     };
@@ -4247,7 +2808,7 @@ fn get_class_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_string(value))
 }
 
-fn get_element_id(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_id(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::from_string(String::new()));
     };
@@ -4287,7 +2848,7 @@ fn get_dataset(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_object(Rc::new(RefCell::new(dataset))))
 }
 
-fn set_element_id(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_element_id(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -4300,7 +2861,7 @@ fn set_element_id(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn set_class_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_class_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -4358,7 +2919,7 @@ fn css_style_declaration_prototype(vm: &VM) -> Option<Rc<RefCell<JSObject>>> {
         .and_then(|ctor| ctor.borrow().get("prototype").as_object())
 }
 
-fn make_style_declaration(
+pub(super) fn make_style_declaration(
     dom_id: u64,
     computed: bool,
     proto: Option<Rc<RefCell<JSObject>>>,
@@ -4421,7 +2982,7 @@ fn style_to_string(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     get_style_css_text(vm, args)
 }
 
-fn style_value_of(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn style_value_of(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(args.first().cloned().unwrap_or(JSValue::undefined()))
 }
 
@@ -4435,7 +2996,7 @@ fn is_computed_style_receiver(vm: &mut VM, args: &[JSValue]) -> bool {
         .unwrap_or(false)
 }
 
-fn get_style_css_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_style_css_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if is_computed_style_receiver(vm, &args) {
         let node = dom_node(vm, args.first().unwrap_or(&UNDEFINED));
         let css_text = node
@@ -4459,7 +3020,7 @@ fn get_style_css_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_string(css_text))
 }
 
-fn set_style_css_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_style_css_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if is_computed_style_receiver(vm, &args) {
         return Ok(JSValue::undefined());
     }
@@ -4476,7 +3037,7 @@ fn set_style_css_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn style_set_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn style_set_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(name) = args.get(1).map(JSValue::to_string) else {
         return Ok(JSValue::undefined());
     };
@@ -4486,7 +3047,7 @@ fn style_set_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn style_get_property_value(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn style_get_property_value(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(name) = args.get(1).map(JSValue::to_string) else {
         return Ok(JSValue::from_string(String::new()));
     };
@@ -4497,7 +3058,7 @@ fn style_get_property_value(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
     )))
 }
 
-fn style_remove_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn style_remove_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(name) = args.get(1).map(JSValue::to_string) else {
         return Ok(JSValue::from_string(String::new()));
     };
@@ -4506,7 +3067,7 @@ fn style_remove_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_string(previous))
 }
 
-fn style_host_get_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn style_host_get_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(name) = args.get(1).map(JSValue::to_string) else {
         return Ok(JSValue::undefined());
     };
@@ -4520,7 +3081,7 @@ fn style_host_get_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
     )))
 }
 
-fn style_host_set_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn style_host_set_property(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(name) = args.get(1).map(JSValue::to_string) else {
         return Ok(JSValue::undefined());
     };
@@ -4554,7 +3115,7 @@ fn is_plausible_css_property_key(key: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '-')
 }
 
-fn read_style_property(vm: &mut VM, args: &[JSValue], name: &str) -> String {
+pub(super) fn read_style_property(vm: &mut VM, args: &[JSValue], name: &str) -> String {
     if is_computed_style_receiver(vm, args) {
         return read_computed_style_property(vm, args, name);
     }
@@ -4624,7 +3185,7 @@ fn lookup_declaration(declarations: &[(String, String)], name: &str) -> Option<S
         .map(|(_, value)| value.clone())
 }
 
-fn read_computed_style_property(vm: &mut VM, args: &[JSValue], name: &str) -> String {
+pub(super) fn read_computed_style_property(vm: &mut VM, args: &[JSValue], name: &str) -> String {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return String::new();
     };
@@ -4638,7 +3199,7 @@ fn read_computed_style_property(vm: &mut VM, args: &[JSValue], name: &str) -> St
     read_inline_style_property(vm, args, name)
 }
 
-fn read_inline_style_property(vm: &mut VM, args: &[JSValue], name: &str) -> String {
+pub(super) fn read_inline_style_property(vm: &mut VM, args: &[JSValue], name: &str) -> String {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return String::new();
     };
@@ -4656,7 +3217,7 @@ fn read_inline_style_property(vm: &mut VM, args: &[JSValue], name: &str) -> Stri
         .unwrap_or_default()
 }
 
-fn set_style_property(
+pub(super) fn set_style_property(
     vm: &mut VM,
     args: &[JSValue],
     name: &str,
@@ -4696,7 +3257,7 @@ fn set_style_property(
     Ok(())
 }
 
-fn parse_style_declarations(css_text: &str) -> Vec<(String, String)> {
+pub(super) fn parse_style_declarations(css_text: &str) -> Vec<(String, String)> {
     css_text
         .split(';')
         .filter_map(|declaration| {
@@ -4707,7 +3268,7 @@ fn parse_style_declarations(css_text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn serialize_style_declarations(declarations: &[(String, String)]) -> String {
+pub(super) fn serialize_style_declarations(declarations: &[(String, String)]) -> String {
     declarations
         .iter()
         .map(|(name, value)| format!("{name}: {value};"))
@@ -4715,7 +3276,7 @@ fn serialize_style_declarations(declarations: &[(String, String)]) -> String {
         .join(" ")
 }
 
-fn strip_important(value: &str) -> &str {
+pub(super) fn strip_important(value: &str) -> &str {
     value
         .strip_suffix("!important")
         .map(str::trim_end)
@@ -4745,7 +3306,7 @@ pub(crate) fn style_property_name(name: &str) -> String {
     result
 }
 
-fn class_list_contains(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn class_list_contains(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::from_bool(false));
     };
@@ -4757,7 +3318,7 @@ fn class_list_contains(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     ))
 }
 
-fn class_list_add(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn class_list_add(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -4779,7 +3340,7 @@ fn class_list_add(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn class_list_remove(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn class_list_remove(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -4798,7 +3359,7 @@ fn class_list_remove(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn class_list_toggle(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn class_list_toggle(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::from_bool(false));
     };
@@ -4830,12 +3391,12 @@ fn class_list_toggle(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_bool(should_have))
 }
 
-fn class_token(value: Option<&JSValue>) -> Option<&str> {
+pub(super) fn class_token(value: Option<&JSValue>) -> Option<&str> {
     let token = value?.as_string()?;
     (!token.is_empty() && !token.chars().any(char::is_whitespace)).then_some(token)
 }
 
-fn class_tokens(node: &NodeRef<HtmlNodeType>) -> Vec<String> {
+pub(super) fn class_tokens(node: &NodeRef<HtmlNodeType>) -> Vec<String> {
     let value = node
         .borrow()
         .value
@@ -4845,7 +3406,7 @@ fn class_tokens(node: &NodeRef<HtmlNodeType>) -> Vec<String> {
     split_html_space(&value).map(str::to_string).collect()
 }
 
-fn set_class_tokens(node: &NodeRef<HtmlNodeType>, classes: &[String]) {
+pub(super) fn set_class_tokens(node: &NodeRef<HtmlNodeType>, classes: &[String]) {
     node.borrow_mut().value.set_attr("class", classes.join(" "));
 }
 
@@ -4856,7 +3417,7 @@ pub(crate) fn get_text_content(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVa
     Ok(JSValue::from_string(DomTree::inner_text(&node)))
 }
 
-fn set_text_content(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_text_content(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -4875,16 +3436,17 @@ fn set_text_content(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn get_inner_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_inner_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     get_text_content(vm, args)
 }
 
-fn set_inner_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_inner_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     set_text_content(vm, args)
 }
 
 // Comment node: read/write data from HtmlNodeType::Comment(data)
-fn get_comment_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+
+pub(super) fn get_comment_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
     };
@@ -4895,7 +3457,7 @@ fn get_comment_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_string(data))
 }
 
-fn set_comment_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_comment_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -4911,7 +3473,8 @@ fn set_comment_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
 }
 
 // ProcessingInstruction node: read/write data from HtmlNodeType::ProcessingInstruction
-fn get_pi_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+
+pub(super) fn get_pi_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::null());
     };
@@ -4922,7 +3485,7 @@ fn get_pi_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_string(data))
 }
 
-fn set_pi_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_pi_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -4937,18 +3500,18 @@ fn set_pi_data(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn escape_html_text(value: &str) -> String {
+pub(super) fn escape_html_text(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-fn escape_html_attribute(value: &str) -> String {
+pub(super) fn escape_html_attribute(value: &str) -> String {
     escape_html_text(value).replace('"', "&quot;")
 }
 
-fn is_void_html_element(tag_name: &str) -> bool {
+pub(super) fn is_void_html_element(tag_name: &str) -> bool {
     matches!(
         tag_name,
         "area"
@@ -4968,7 +3531,7 @@ fn is_void_html_element(tag_name: &str) -> bool {
     )
 }
 
-fn serialize_html_node(node: &NodeRef<HtmlNodeType>) -> String {
+pub(super) fn serialize_html_node(node: &NodeRef<HtmlNodeType>) -> String {
     let (value, children) = {
         let node = node.borrow();
         (node.value.clone(), node.children().to_vec())
@@ -5080,7 +3643,11 @@ pub(crate) fn set_inner_html(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     Ok(JSValue::undefined())
 }
 
-fn reflected_string_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
+pub(super) fn reflected_string_property(
+    vm: &mut VM,
+    args: &[JSValue],
+    name: &str,
+) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::from_string(String::new()));
     };
@@ -5132,7 +3699,11 @@ fn reflected_url_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult
     Ok(JSValue::from_string(resolved))
 }
 
-fn set_reflected_string_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
+pub(super) fn set_reflected_string_property(
+    vm: &mut VM,
+    args: &[JSValue],
+    name: &str,
+) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -5151,7 +3722,11 @@ fn set_reflected_string_property(vm: &mut VM, args: &[JSValue], name: &str) -> J
     Ok(JSValue::undefined())
 }
 
-fn reflected_boolean_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
+pub(super) fn reflected_boolean_property(
+    vm: &mut VM,
+    args: &[JSValue],
+    name: &str,
+) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::from_bool(false));
     };
@@ -5160,7 +3735,11 @@ fn reflected_boolean_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSRe
     ))
 }
 
-fn set_reflected_boolean_property(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
+pub(super) fn set_reflected_boolean_property(
+    vm: &mut VM,
+    args: &[JSValue],
+    name: &str,
+) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -5256,7 +3835,7 @@ fn run_form_control_activation(node: &NodeRef<HtmlNodeType>) {
     }
 }
 
-fn get_element_checked(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_checked(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -5265,7 +3844,7 @@ fn get_element_checked(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     ))
 }
 
-fn set_element_checked(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_element_checked(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -5286,7 +3865,7 @@ fn get_element_default_checked(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVa
     Ok(JSValue::from_bool(present))
 }
 
-fn set_element_default_checked(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_element_default_checked(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -5376,7 +3955,7 @@ fn set_select_value(vm: &mut VM, select: &NodeRef<HtmlNodeType>, value: &str) {
     mark_dom_dirty(vm);
 }
 
-fn set_select_selected_index(vm: &mut VM, select: &NodeRef<HtmlNodeType>, index: isize) {
+pub(super) fn set_select_selected_index(vm: &mut VM, select: &NodeRef<HtmlNodeType>, index: isize) {
     let options = select_options(select);
     for (position, option) in options.iter().enumerate() {
         let select_it = position as isize == index;
@@ -5405,14 +3984,14 @@ fn set_select_selected_index(vm: &mut VM, select: &NodeRef<HtmlNodeType>, index:
     mark_dom_dirty(vm);
 }
 
-fn is_select_element(node: &NodeRef<HtmlNodeType>) -> bool {
+pub(super) fn is_select_element(node: &NodeRef<HtmlNodeType>) -> bool {
     node.borrow()
         .value
         .tag_name()
         .is_some_and(|tag| tag.eq_ignore_ascii_case("select"))
 }
 
-fn get_element_value(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_value(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) {
         if is_select_element(&node) {
             return Ok(JSValue::from_string(select_value(&node)));
@@ -5466,7 +4045,7 @@ fn element_options_item(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     })
 }
 
-fn get_element_selected_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_selected_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::from_number(-1.0));
     };
@@ -5485,7 +4064,7 @@ fn get_element_selected_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVal
     }
 }
 
-fn set_element_selected_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_element_selected_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
         return Ok(JSValue::undefined());
     };
@@ -5515,11 +4094,11 @@ fn get_element_type(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_string(default.to_string()))
 }
 
-fn set_element_type(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_element_type(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     set_reflected_string_property(vm, &args, "type")
 }
 
-fn set_element_value(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_element_value(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let value = args.get(1).map(JSValue::to_string).unwrap_or_default();
     if let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED))
         && is_select_element(&node)
@@ -5592,19 +4171,19 @@ macro_rules! reflected_string_accessors {
     };
 }
 
-fn get_element_src(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_src(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     reflected_url_property(vm, &args, "src")
 }
 
-fn set_element_src(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_element_src(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     set_reflected_string_property(vm, &args, "src")
 }
 
-fn get_element_href(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_href(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     reflected_url_property(vm, &args, "href")
 }
 
-fn set_element_href(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn set_element_href(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     set_reflected_string_property(vm, &args, "href")
 }
 reflected_string_accessors!(get_element_rel, set_element_rel, "rel");
@@ -5620,57 +4199,6 @@ reflected_string_accessors!(
     set_element_cross_origin,
     "crossorigin"
 );
-
-fn canvas_dimension(vm: &mut VM, args: &[JSValue], name: &str, default: f64) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::from_number(default));
-    };
-    if node.borrow().value.tag_name() != Some("canvas") {
-        return Ok(JSValue::undefined());
-    }
-    let value = node
-        .borrow()
-        .value
-        .get_attr(name)
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(default);
-    Ok(JSValue::from_number(value))
-}
-
-fn set_canvas_dimension(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::undefined());
-    };
-    if node.borrow().value.tag_name() != Some("canvas") {
-        return Ok(JSValue::undefined());
-    }
-    let value = args.get(1).map(JSValue::to_number).unwrap_or(0.0);
-    let value = if value.is_finite() && value > 0.0 {
-        value.floor().min(u32::MAX as f64) as u32
-    } else {
-        0
-    };
-    node.borrow_mut().value.set_attr(name, value.to_string());
-    mark_dom_dirty(vm);
-    Ok(JSValue::undefined())
-}
-
-fn get_element_width(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    canvas_dimension(vm, &args, "width", 300.0)
-}
-
-fn set_element_width(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    set_canvas_dimension(vm, &args, "width")
-}
-
-fn get_element_height(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    canvas_dimension(vm, &args, "height", 150.0)
-}
-
-fn set_element_height(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    set_canvas_dimension(vm, &args, "height")
-}
 
 pub(crate) fn element_layout_size(vm: &VM, value: &JSValue) -> Option<(f64, f64)> {
     let node = dom_node(vm, value)?;
@@ -5732,7 +4260,7 @@ pub(crate) fn element_layout_metrics(vm: &VM, value: &JSValue) -> Option<JsLayou
     .flatten()
 }
 
-fn measured_or_fallback(
+pub(super) fn measured_or_fallback(
     vm: &VM,
     value: &JSValue,
     measured: impl FnOnce(JsLayoutMetrics) -> f64,
@@ -5747,11 +4275,11 @@ fn measured_or_fallback(
     element_layout_size(vm, value).map(fallback).unwrap_or(0.0)
 }
 
-fn measurement_receiver(args: &[JSValue]) -> &JSValue {
+pub(super) fn measurement_receiver(args: &[JSValue]) -> &JSValue {
     args.first().unwrap_or(&UNDEFINED)
 }
 
-fn get_element_client_width(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_client_width(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_number(
         measured_or_fallback(
             vm,
@@ -5763,7 +4291,7 @@ fn get_element_client_width(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
     ))
 }
 
-fn get_element_client_height(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_client_height(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_number(
         measured_or_fallback(
             vm,
@@ -5775,7 +4303,7 @@ fn get_element_client_height(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     ))
 }
 
-fn get_element_offset_width(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_offset_width(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_number(
         measured_or_fallback(
             vm,
@@ -5787,7 +4315,7 @@ fn get_element_offset_width(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
     ))
 }
 
-fn get_element_offset_height(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_offset_height(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_number(
         measured_or_fallback(
             vm,
@@ -5799,7 +4327,7 @@ fn get_element_offset_height(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     ))
 }
 
-fn get_element_offset_left(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_offset_left(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let receiver = measurement_receiver(&args);
     let metrics = element_layout_metrics(vm, receiver);
     let value = metrics.map(|m| m.offset_left).unwrap_or(0.0);
@@ -5809,7 +4337,7 @@ fn get_element_offset_left(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
     Ok(JSValue::from_number(value.round()))
 }
 
-fn get_element_offset_top(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_element_offset_top(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let receiver = measurement_receiver(&args);
     let metrics = element_layout_metrics(vm, receiver);
     let value = metrics.map(|m| m.offset_top).unwrap_or(0.0);
@@ -5913,7 +4441,7 @@ pub(crate) fn make_dom_rect(left: f64, top: f64, width: f64, height: f64) -> JSV
     JSValue::from_object(Rc::new(RefCell::new(rect)))
 }
 
-fn get_bounding_client_rect(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+pub(super) fn get_bounding_client_rect(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let receiver = measurement_receiver(&args);
     if dom_node(vm, receiver).is_none() {
         return Err(JSError::TypeError(
@@ -5942,525 +4470,125 @@ const CANVAS_NODE_ID: &str = "__orinium_canvas_node_id";
 const CANVAS_COMMANDS: &str = "__orinium_canvas_commands";
 const CANVAS_CONTEXT_KIND: &str = "__orinium_canvas_context_kind";
 
-fn canvas_get_context(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let this = args.first().unwrap_or(&UNDEFINED);
-    let Some(node_id) = node_dom_id(this) else {
-        return Err(JSError::TypeError(
-            "getContext called on incompatible receiver".to_string(),
-        ));
-    };
-    let Some(node) = dom_node(vm, this) else {
-        return Ok(JSValue::null());
-    };
-    if node.borrow().value.tag_name() != Some("canvas") {
-        return Err(JSError::TypeError(
-            "getContext called on incompatible receiver".to_string(),
+pub(super) fn toggle_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let element = args.first().unwrap_or(&UNDEFINED);
+    let node = dom_node(vm, element).ok_or_else(|| JSError::TypeError("Invalid element".into()))?;
+    let name = args
+        .get(1)
+        .ok_or_else(|| JSError::TypeError("toggleAttribute requires a name".into()))?
+        .to_string();
+    if name.is_empty() || name.contains(['\0', ' ', '\t', '\r', '\n', '\x0c', '/', '=', '>']) {
+        return Err(throw_dom_exception(
+            vm,
+            "Invalid attribute name",
+            "InvalidCharacterError",
         ));
     }
-    let kind = args.get(1).unwrap_or(&UNDEFINED).to_string();
-    if !matches!(
-        kind.as_str(),
-        "2d" | "webgl" | "experimental-webgl" | "webgl2"
-    ) {
-        return Ok(JSValue::null());
+    let name = qualified_attribute_name(vm, element, &name)?;
+    let present = node.borrow().value.has_attr(&name);
+    let desired = args
+        .get(2)
+        .filter(|v| !v.is_undefined())
+        .map(JSValue::to_boolean)
+        .unwrap_or(!present);
+    // A forced no-op preserves both the existing value and attribute order,
+    // and must not trigger custom element reactions.
+    if desired != present {
+        let args = vec![element.clone(), JSValue::from_string(name.into_owned())];
+        if desired {
+            set_attribute(vm, args)?;
+        } else {
+            remove_attribute(vm, args)?;
+        }
     }
-    if let Some(context) =
-        with_host(vm, |host| host.canvas_contexts.get(&node_id).cloned()).flatten()
+    Ok(JSValue::from_bool(desired))
+}
+
+pub(super) fn get_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::null());
+    };
+    let Some(name) = args.get(1).and_then(JSValue::as_string) else {
+        return Ok(JSValue::undefined());
+    };
+    let name = qualified_attribute_name(vm, &args[0], name)?;
+    match node.borrow().value.get_attr(&name) {
+        Some(value) => Ok(JSValue::from_string(value.to_string())),
+        None => Ok(JSValue::null()),
+    }
+}
+
+pub(super) fn has_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::from_bool(false));
+    };
+    let Some(name) = args.get(1).and_then(JSValue::as_string) else {
+        return Ok(JSValue::from_bool(false));
+    };
+    let name = qualified_attribute_name(vm, &args[0], name)?;
+    Ok(JSValue::from_bool(node.borrow().value.has_attr(&name)))
+}
+
+pub(super) fn set_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(name) = args.get(1).and_then(JSValue::as_string) else {
+        return Ok(JSValue::undefined());
+    };
+    let name = qualified_attribute_name(vm, &args[0], name)?;
+    set_named_attribute(vm, &args, &name)
+}
+
+pub(super) fn set_named_attribute(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::undefined());
+    };
+    let value = args
+        .get(2)
+        .map(|v| v.to_console_string())
+        .unwrap_or_default();
+    let old_value = node.borrow().value.get_attr(name).map(str::to_string);
+    node.borrow_mut().value.set_attr(name, value.clone());
+    if let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) {
+        fire_attribute_changed_callback(vm, dom_id, name, old_value.as_deref(), Some(&value));
+    }
+    if name.eq_ignore_ascii_case("src")
+        && let Some(element) = args.first()
     {
-        let existing = context.borrow().get(CANVAS_CONTEXT_KIND).to_string();
-        let compatible = existing == kind
-            || matches!(
-                (existing.as_str(), kind.as_str()),
-                ("webgl", "experimental-webgl") | ("experimental-webgl", "webgl")
-            );
-        return Ok(if compatible {
-            JSValue::from_object(context)
-        } else {
-            JSValue::null()
-        });
-    }
-
-    let context = if kind == "2d" {
-        make_canvas_2d_context(node_id)
-    } else {
-        let width = canvas_dimension(vm, std::slice::from_ref(this), "width", 300.0)?.to_number();
-        let height = canvas_dimension(vm, std::slice::from_ref(this), "height", 150.0)?.to_number();
-        make_webgl_context(node_id, &kind, width, height)
-    };
-    let _ = with_host_mut(vm, |host| {
-        host.canvas_contexts.insert(node_id, Rc::clone(&context));
-    });
-    Ok(JSValue::from_object(context))
-}
-
-fn make_canvas_2d_context(node_id: u64) -> Rc<RefCell<JSObject>> {
-    let mut context = JSObject::new();
-    context.define_property(
-        CANVAS_CONTEXT_KIND.to_string(),
-        Property::read_only(JSValue::from_string("2d".to_string())),
-    );
-    context.define_property(
-        CANVAS_NODE_ID.to_string(),
-        Property {
-            value: JSValue::from_number(node_id as f64),
-            enumerable: false,
-            writable: false,
-            configurable: false,
-            getter: None,
-            setter: None,
-        },
-    );
-    context.set(
-        "fillStyle".to_string(),
-        JSValue::from_string("#000000".to_string()),
-    );
-    context.set(
-        "strokeStyle".to_string(),
-        JSValue::from_string("#000000".to_string()),
-    );
-    context.set("globalAlpha".to_string(), JSValue::from_number(1.0));
-    context.set("lineWidth".to_string(), JSValue::from_number(1.0));
-    context.set(
-        "font".to_string(),
-        JSValue::from_string("10px sans-serif".to_string()),
-    );
-    // TODO: Implement the Canvas 2D state stack, paths, transforms, fill, and stroke commands.
-    context.set("save".to_string(), JSValue::from_native_function(noop));
-    context.set("restore".to_string(), JSValue::from_native_function(noop));
-    context.set("beginPath".to_string(), JSValue::from_native_function(noop));
-    context.set("closePath".to_string(), JSValue::from_native_function(noop));
-    context.set("moveTo".to_string(), JSValue::from_native_function(noop));
-    context.set("lineTo".to_string(), JSValue::from_native_function(noop));
-    context.set("rect".to_string(), JSValue::from_native_function(noop));
-    context.set("arc".to_string(), JSValue::from_native_function(noop));
-    context.set("fill".to_string(), JSValue::from_native_function(noop));
-    context.set("stroke".to_string(), JSValue::from_native_function(noop));
-    context.set("translate".to_string(), JSValue::from_native_function(noop));
-    context.set("rotate".to_string(), JSValue::from_native_function(noop));
-    context.set("scale".to_string(), JSValue::from_native_function(noop));
-    context.set(
-        "setTransform".to_string(),
-        JSValue::from_native_function(canvas_set_transform),
-    );
-    context.set(
-        "resetTransform".to_string(),
-        JSValue::from_native_function(canvas_reset_transform),
-    );
-    context.set(
-        "fillRect".to_string(),
-        JSValue::from_native_function(canvas_fill_rect),
-    );
-    context.set(
-        "clearRect".to_string(),
-        JSValue::from_native_function(canvas_clear_rect),
-    );
-    context.set(
-        "strokeRect".to_string(),
-        JSValue::from_native_function(canvas_stroke_rect),
-    );
-    context.set(
-        "fillText".to_string(),
-        JSValue::from_native_function(canvas_fill_text),
-    );
-    context.set(
-        "measureText".to_string(),
-        JSValue::from_native_function(canvas_measure_text),
-    );
-    context.set(
-        "getImageData".to_string(),
-        JSValue::from_native_function(canvas_get_image_data),
-    );
-    context.set(
-        "putImageData".to_string(),
-        JSValue::from_native_function(canvas_record_command),
-    );
-    context.set(
-        "drawImage".to_string(),
-        JSValue::from_native_function(canvas_record_command),
-    );
-    context.set(
-        "createLinearGradient".to_string(),
-        JSValue::from_native_function(canvas_create_gradient),
-    );
-    context.set(
-        "createRadialGradient".to_string(),
-        JSValue::from_native_function(canvas_create_gradient),
-    );
-    context.set(CANVAS_COMMANDS.to_string(), JSArray::new().to_object());
-    Rc::new(RefCell::new(context))
-}
-
-fn make_webgl_context(node_id: u64, kind: &str, width: f64, height: f64) -> Rc<RefCell<JSObject>> {
-    let mut context = JSObject::new();
-    for (name, value) in [
-        (CANVAS_CONTEXT_KIND, JSValue::from_string(kind.to_string())),
-        (CANVAS_NODE_ID, JSValue::from_number(node_id as f64)),
-        ("drawingBufferWidth", JSValue::from_number(width)),
-        ("drawingBufferHeight", JSValue::from_number(height)),
-    ] {
-        context.define_property(name.to_string(), Property::read_only(value));
-    }
-    for (name, value) in [
-        ("DEPTH_BUFFER_BIT", 0x00000100),
-        ("STENCIL_BUFFER_BIT", 0x00000400),
-        ("COLOR_BUFFER_BIT", 0x00004000),
-        ("POINTS", 0x0000),
-        ("LINES", 0x0001),
-        ("TRIANGLES", 0x0004),
-        ("ZERO", 0),
-        ("ONE", 1),
-        ("SRC_ALPHA", 0x0302),
-        ("ONE_MINUS_SRC_ALPHA", 0x0303),
-        ("ARRAY_BUFFER", 0x8892),
-        ("ELEMENT_ARRAY_BUFFER", 0x8893),
-        ("STATIC_DRAW", 0x88E4),
-        ("DYNAMIC_DRAW", 0x88E8),
-        ("FLOAT", 0x1406),
-        ("UNSIGNED_BYTE", 0x1401),
-        ("UNSIGNED_SHORT", 0x1403),
-        ("RGBA", 0x1908),
-        ("RGB", 0x1907),
-        ("TEXTURE_2D", 0x0DE1),
-        ("TEXTURE0", 0x84C0),
-        ("TEXTURE_MIN_FILTER", 0x2801),
-        ("TEXTURE_MAG_FILTER", 0x2800),
-        ("TEXTURE_WRAP_S", 0x2802),
-        ("TEXTURE_WRAP_T", 0x2803),
-        ("NEAREST", 0x2600),
-        ("LINEAR", 0x2601),
-        ("CLAMP_TO_EDGE", 0x812F),
-        ("VERTEX_SHADER", 0x8B31),
-        ("FRAGMENT_SHADER", 0x8B30),
-        ("COMPILE_STATUS", 0x8B81),
-        ("LINK_STATUS", 0x8B82),
-        ("FRAMEBUFFER", 0x8D40),
-        ("RENDERBUFFER", 0x8D41),
-        ("FRAMEBUFFER_COMPLETE", 0x8CD5),
-        ("BLEND", 0x0BE2),
-        ("DEPTH_TEST", 0x0B71),
-        ("SCISSOR_TEST", 0x0C11),
-        ("MAX_TEXTURE_SIZE", 0x0D33),
-        ("MAX_TEXTURE_IMAGE_UNITS", 0x8872),
-        ("VERSION", 0x1F02),
-        ("SHADING_LANGUAGE_VERSION", 0x8B8C),
-        ("VENDOR", 0x1F00),
-        ("RENDERER", 0x1F01),
-    ] {
-        context.define_property(
-            name.to_string(),
-            Property::read_only(JSValue::from_number(value as f64)),
-        );
-    }
-    // TODO: Implement a real WebGL command pipeline and render target; Scratch cannot render while these calls are no-ops.
-    for name in [
-        "createBuffer",
-        "createFramebuffer",
-        "createProgram",
-        "createRenderbuffer",
-        "createShader",
-        "createTexture",
-        "getUniformLocation",
-    ] {
-        context.set(
-            name.to_string(),
-            JSValue::from_native_function(webgl_create_handle),
-        );
-    }
-    for name in [
-        "activeTexture",
-        "attachShader",
-        "bindAttribLocation",
-        "bindBuffer",
-        "bindFramebuffer",
-        "bindRenderbuffer",
-        "bindTexture",
-        "blendEquation",
-        "blendFunc",
-        "bufferData",
-        "bufferSubData",
-        "clear",
-        "clearColor",
-        "colorMask",
-        "compileShader",
-        "deleteBuffer",
-        "deleteFramebuffer",
-        "deleteProgram",
-        "deleteRenderbuffer",
-        "deleteShader",
-        "deleteTexture",
-        "disable",
-        "disableVertexAttribArray",
-        "drawArrays",
-        "drawElements",
-        "enable",
-        "enableVertexAttribArray",
-        "framebufferRenderbuffer",
-        "framebufferTexture2D",
-        "generateMipmap",
-        "linkProgram",
-        "pixelStorei",
-        "renderbufferStorage",
-        "scissor",
-        "shaderSource",
-        "texImage2D",
-        "texParameteri",
-        "texSubImage2D",
-        "uniform1f",
-        "uniform1fv",
-        "uniform1i",
-        "uniform1iv",
-        "uniform2f",
-        "uniform2fv",
-        "uniform3f",
-        "uniform3fv",
-        "uniform4f",
-        "uniform4fv",
-        "uniformMatrix3fv",
-        "uniformMatrix4fv",
-        "useProgram",
-        "validateProgram",
-        "vertexAttribPointer",
-        "viewport",
-    ] {
-        context.set(name.to_string(), JSValue::from_native_function(noop));
-    }
-    for name in ["getShaderParameter", "getProgramParameter"] {
-        context.set(name.to_string(), JSValue::from_native_function(webgl_true));
-    }
-    for name in ["getShaderInfoLog", "getProgramInfoLog"] {
-        context.set(
-            name.to_string(),
-            JSValue::from_native_function(webgl_empty_string),
-        );
-    }
-    for name in ["getAttribLocation", "getError"] {
-        context.set(name.to_string(), JSValue::from_native_function(webgl_zero));
-    }
-    context.set(
-        "checkFramebufferStatus".to_string(),
-        JSValue::from_native_function(webgl_framebuffer_complete),
-    );
-    context.set(
-        "getParameter".to_string(),
-        JSValue::from_native_function(webgl_get_parameter),
-    );
-    context.set(
-        "getExtension".to_string(),
-        JSValue::from_native_function(webgl_get_extension),
-    );
-    context.set(
-        "getSupportedExtensions".to_string(),
-        JSValue::from_native_function(webgl_supported_extensions),
-    );
-    Rc::new(RefCell::new(context))
-}
-
-fn webgl_create_handle(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_object(Rc::new(RefCell::new(JSObject::new()))))
-}
-
-fn webgl_true(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_bool(true))
-}
-
-fn webgl_zero(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_number(0.0))
-}
-
-fn webgl_empty_string(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_string(String::new()))
-}
-
-fn webgl_framebuffer_complete(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_number(0x8CD5 as f64))
-}
-
-fn webgl_get_parameter(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let parameter = args.get(1).map(JSValue::to_number).unwrap_or(0.0) as u32;
-    Ok(match parameter {
-        0x1F00 => JSValue::from_string("Orinium".to_string()),
-        0x1F01 => JSValue::from_string("Orinium WebGL Compatibility Renderer".to_string()),
-        0x1F02 => JSValue::from_string("WebGL 1.0 (Orinium)".to_string()),
-        0x8B8C => JSValue::from_string("WebGL GLSL ES 1.0 (Orinium)".to_string()),
-        0x0D33 => JSValue::from_number(4096.0),
-        0x8872 => JSValue::from_number(8.0),
-        _ => JSValue::from_number(0.0),
-    })
-}
-
-fn webgl_get_extension(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let name = args.get(1).unwrap_or(&UNDEFINED).to_string();
-    if matches!(
-        name.as_str(),
-        "OES_texture_float" | "OES_element_index_uint" | "WEBGL_lose_context"
-    ) {
-        Ok(JSValue::from_object(Rc::new(RefCell::new(JSObject::new()))))
-    } else {
-        Ok(JSValue::null())
-    }
-}
-
-fn webgl_supported_extensions(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(vm.array_from_values(
-        [
-            "OES_texture_float",
-            "OES_element_index_uint",
-            "WEBGL_lose_context",
-        ]
-        .into_iter()
-        .map(|name| JSValue::from_string(name.to_string()))
-        .collect(),
-    ))
-}
-
-fn canvas_command(vm: &mut VM, args: Vec<JSValue>, name: &str) -> JSResult<JSValue> {
-    let Some(context) = args.first().and_then(JSValue::as_object) else {
-        return Err(JSError::TypeError(
-            "Canvas method called on incompatible receiver".to_string(),
-        ));
-    };
-    let mut command = JSObject::new();
-    command.set("name".to_string(), JSValue::from_string(name.to_string()));
-    command.set(
-        "arguments".to_string(),
-        vm.array_from_values(args.iter().skip(1).cloned().collect()),
-    );
-    command.set("fillStyle".to_string(), context.borrow().get("fillStyle"));
-    command.set(
-        "strokeStyle".to_string(),
-        context.borrow().get("strokeStyle"),
-    );
-    let commands = context.borrow().get(CANVAS_COMMANDS);
-    if let Some(commands) = commands.as_object() {
-        let length = commands.borrow().get("length").to_number().max(0.0) as usize;
-        commands.borrow_mut().set(
-            length.to_string(),
-            JSValue::from_object(Rc::new(RefCell::new(command))),
-        );
-        commands.borrow_mut().set(
-            "length".to_string(),
-            JSValue::from_number((length + 1) as f64),
-        );
-    }
-    if matches!(name, "fillRect" | "clearRect" | "strokeRect") {
-        let node_id = context.borrow().get(CANVAS_NODE_ID).to_number() as u64;
-        let style = if name == "strokeRect" {
-            context.borrow().get("strokeStyle").to_string()
-        } else {
-            context.borrow().get("fillStyle").to_string()
-        };
-        let numbers = (1..=4)
-            .map(|index| args.get(index).map(JSValue::to_number).unwrap_or(0.0))
-            .map(|number| if number.is_finite() { number } else { 0.0 })
-            .map(|number| number.to_string())
-            .collect::<Vec<_>>()
-            .join("|");
-        let record = format!("{name}|{}|{numbers}", style.replace('|', ""));
-        let _ = with_host_mut(vm, |host| {
-            if let Some(node) = host.refs.get(&node_id).and_then(|node| node.upgrade()) {
-                let existing = node
-                    .borrow()
-                    .value
-                    .get_attr("data-orinium-canvas-commands")
-                    .unwrap_or("")
-                    .to_string();
-                let value = if existing.is_empty() {
-                    record
-                } else {
-                    format!("{existing}\n{record}")
-                };
-                node.borrow_mut()
-                    .value
-                    .set_attr("data-orinium-canvas-commands", value);
-            }
-        });
+        queue_dynamic_image(vm, element);
+        queue_iframe_source_if_needed(vm, element);
     }
     mark_dom_dirty(vm);
     Ok(JSValue::undefined())
 }
 
-fn canvas_fill_rect(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    canvas_command(vm, args, "fillRect")
-}
-
-fn canvas_clear_rect(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    canvas_command(vm, args, "clearRect")
-}
-
-fn canvas_stroke_rect(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    canvas_command(vm, args, "strokeRect")
-}
-
-fn canvas_fill_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    canvas_command(vm, args, "fillText")
-}
-
-fn canvas_record_command(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    canvas_command(vm, args, "drawImage")
-}
-
-fn canvas_set_transform(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::undefined())
-}
-
-fn canvas_reset_transform(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::undefined())
-}
-
-fn canvas_measure_text(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let text = args.get(1).unwrap_or(&UNDEFINED).to_string();
-    let mut metrics = JSObject::new();
-    metrics.define_property(
-        "width".to_string(),
-        Property::read_only(JSValue::from_number(text.chars().count() as f64 * 6.0)),
-    );
-    Ok(JSValue::from_object(Rc::new(RefCell::new(metrics))))
-}
-
-fn canvas_get_image_data(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let width = args.get(3).map(JSValue::to_number).unwrap_or(0.0).max(0.0) as usize;
-    let height = args.get(4).map(JSValue::to_number).unwrap_or(0.0).max(0.0) as usize;
-    let mut image_data = JSObject::new();
-    image_data.define_property(
-        "width".to_string(),
-        Property::read_only(JSValue::from_number(width as f64)),
-    );
-    image_data.define_property(
-        "height".to_string(),
-        Property::read_only(JSValue::from_number(height as f64)),
-    );
-    image_data.define_property(
-        "data".to_string(),
-        Property::read_only(
-            JSArray::from_vec(vec![JSValue::from_number(0.0); width * height * 4]).to_object(),
-        ),
-    );
-    Ok(JSValue::from_object(Rc::new(RefCell::new(image_data))))
-}
-
-fn canvas_create_gradient(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    let mut gradient = JSObject::new();
-    // TODO: Store gradient color stops and resolve them when Canvas 2D paint styles are rendered.
-    gradient.set(
-        "addColorStop".to_string(),
-        JSValue::from_native_function(noop),
-    );
-    Ok(JSValue::from_object(Rc::new(RefCell::new(gradient))))
-}
-
-fn canvas_to_data_url(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let this = args.first().unwrap_or(&UNDEFINED);
-    let Some(node) = dom_node(vm, this) else {
-        return Err(JSError::TypeError(
-            "toDataURL called on incompatible receiver".to_string(),
-        ));
+pub(super) fn set_attribute_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let forwarded = vec![
+        args.first().cloned().unwrap_or(JSValue::undefined()),
+        args.get(2).cloned().unwrap_or(JSValue::undefined()),
+        args.get(3).cloned().unwrap_or(JSValue::undefined()),
+    ];
+    let Some(name) = forwarded[1].as_string() else {
+        return Ok(JSValue::undefined());
     };
-    if node.borrow().value.tag_name() != Some("canvas") {
-        return Err(JSError::TypeError(
-            "toDataURL called on incompatible receiver".to_string(),
-        ));
+    set_named_attribute(vm, &forwarded, name)
+}
+
+pub(super) fn remove_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
+        return Ok(JSValue::undefined());
+    };
+    let Some(name) = args.get(1).and_then(JSValue::as_string) else {
+        return Ok(JSValue::undefined());
+    };
+    let name = qualified_attribute_name(vm, &args[0], name)?;
+    let old_value = node.borrow_mut().value.remove_attr(&name);
+    if let Some(old_value) = old_value {
+        super::attributes::detach(&args[0], &name, &old_value);
+        if let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) {
+            fire_attribute_changed_callback(vm, dom_id, &name, Some(&old_value), None);
+        }
+        mark_dom_dirty(vm);
     }
-    Ok(JSValue::from_string("data:image/png;base64,".to_string()))
+    Ok(JSValue::undefined())
 }
 
 macro_rules! reflected_boolean_accessors {
@@ -6495,125 +4623,4 @@ pub(super) fn qualified_attribute_name<'a>(
     } else {
         Ok(name.into())
     }
-}
-
-fn toggle_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let element = args.first().unwrap_or(&UNDEFINED);
-    let node = dom_node(vm, element).ok_or_else(|| JSError::TypeError("Invalid element".into()))?;
-    let name = args
-        .get(1)
-        .ok_or_else(|| JSError::TypeError("toggleAttribute requires a name".into()))?
-        .to_string();
-    if name.is_empty() || name.contains(['\0', ' ', '\t', '\r', '\n', '\x0c', '/', '=', '>']) {
-        return Err(throw_dom_exception(
-            vm,
-            "Invalid attribute name",
-            "InvalidCharacterError",
-        ));
-    }
-    let name = qualified_attribute_name(vm, element, &name)?;
-    let present = node.borrow().value.has_attr(&name);
-    let desired = args
-        .get(2)
-        .filter(|v| !v.is_undefined())
-        .map(JSValue::to_boolean)
-        .unwrap_or(!present);
-    // A forced no-op preserves both the existing value and attribute order,
-    // and must not trigger custom element reactions.
-    if desired != present {
-        let args = vec![element.clone(), JSValue::from_string(name.into_owned())];
-        if desired {
-            set_attribute(vm, args)?;
-        } else {
-            remove_attribute(vm, args)?;
-        }
-    }
-    Ok(JSValue::from_bool(desired))
-}
-
-fn get_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::null());
-    };
-    let Some(name) = args.get(1).and_then(JSValue::as_string) else {
-        return Ok(JSValue::undefined());
-    };
-    let name = qualified_attribute_name(vm, &args[0], name)?;
-    match node.borrow().value.get_attr(&name) {
-        Some(value) => Ok(JSValue::from_string(value.to_string())),
-        None => Ok(JSValue::null()),
-    }
-}
-
-fn has_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::from_bool(false));
-    };
-    let Some(name) = args.get(1).and_then(JSValue::as_string) else {
-        return Ok(JSValue::from_bool(false));
-    };
-    let name = qualified_attribute_name(vm, &args[0], name)?;
-    Ok(JSValue::from_bool(node.borrow().value.has_attr(&name)))
-}
-
-fn set_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(name) = args.get(1).and_then(JSValue::as_string) else {
-        return Ok(JSValue::undefined());
-    };
-    let name = qualified_attribute_name(vm, &args[0], name)?;
-    set_named_attribute(vm, &args, &name)
-}
-
-pub(super) fn set_named_attribute(vm: &mut VM, args: &[JSValue], name: &str) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::undefined());
-    };
-    let value = args
-        .get(2)
-        .map(|v| v.to_console_string())
-        .unwrap_or_default();
-    let old_value = node.borrow().value.get_attr(name).map(str::to_string);
-    node.borrow_mut().value.set_attr(name, value.clone());
-    if let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) {
-        fire_attribute_changed_callback(vm, dom_id, name, old_value.as_deref(), Some(&value));
-    }
-    if name.eq_ignore_ascii_case("src")
-        && let Some(element) = args.first()
-    {
-        queue_dynamic_image(vm, element);
-        queue_iframe_source_if_needed(vm, element);
-    }
-    mark_dom_dirty(vm);
-    Ok(JSValue::undefined())
-}
-
-fn set_attribute_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let forwarded = vec![
-        args.first().cloned().unwrap_or(JSValue::undefined()),
-        args.get(2).cloned().unwrap_or(JSValue::undefined()),
-        args.get(3).cloned().unwrap_or(JSValue::undefined()),
-    ];
-    let Some(name) = forwarded[1].as_string() else {
-        return Ok(JSValue::undefined());
-    };
-    set_named_attribute(vm, &forwarded, name)
-}
-
-fn remove_attribute(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(node) = dom_node(vm, args.first().unwrap_or(&UNDEFINED)) else {
-        return Ok(JSValue::undefined());
-    };
-    let Some(name) = args.get(1).and_then(JSValue::as_string) else {
-        return Ok(JSValue::undefined());
-    };
-    let name = qualified_attribute_name(vm, &args[0], name)?;
-    let old_value = node.borrow_mut().value.remove_attr(&name);
-    if let Some(old_value) = old_value {
-        super::attributes::detach(&args[0], &name, &old_value);
-        if let Some(dom_id) = node_dom_id(args.first().unwrap_or(&UNDEFINED)) {
-            fire_attribute_changed_callback(vm, dom_id, &name, Some(&old_value), None);
-        }
-        mark_dom_dirty(vm);
-    }
-    Ok(JSValue::undefined())
 }
