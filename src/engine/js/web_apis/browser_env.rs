@@ -6,7 +6,8 @@ use crate::engine::js::web_apis::console::{
     intl_date_time_format_resolved_options, intl_date_time_format_to_parts,
     intl_get_canonical_locales, intl_locale_constructor, intl_number_format_constructor,
     intl_number_format_format, intl_plural_rules_constructor, intl_plural_rules_select,
-    intl_relative_time_constructor, intl_relative_time_resolved_options, make_intl_constructor,
+    intl_relative_time_constructor, intl_relative_time_format, intl_relative_time_format_to_parts,
+    intl_relative_time_resolved_options, make_intl_constructor,
 };
 use crate::engine::js::web_apis::dom::document::{
     add_document_event_listener, remove_document_event_listener,
@@ -221,7 +222,11 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
         "RelativeTimeFormat".to_string(),
         make_intl_constructor(
             intl_relative_time_constructor,
-            &[("resolvedOptions", intl_relative_time_resolved_options)],
+            &[
+                ("format", intl_relative_time_format),
+                ("formatToParts", intl_relative_time_format_to_parts),
+                ("resolvedOptions", intl_relative_time_resolved_options),
+            ],
         ),
     );
     intl.set(
