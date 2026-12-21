@@ -408,22 +408,23 @@ fn abort_registered_fetches(vm: &mut VM, signal: &Rc<RefCell<JSObject>>) {
     let rejections: Vec<JSValue> = with_host_mut(vm, |host| {
         let mut rejections = Vec::new();
         let mut remaining = Vec::new();
-        let requests = std::mem::take(&mut host.fetch_requests);
+        let requests = std::mem::take(&mut host.fetch.requests);
         for request in requests {
             let registered = host
-                .fetch_signals
+                .fetch
+                .signals
                 .get(&request.id)
                 .is_some_and(|candidate| Rc::ptr_eq(candidate, signal));
             if registered {
-                host.fetch_signals.remove(&request.id);
-                if let Some(capability) = host.fetch_capabilities.remove(&request.id) {
+                host.fetch.signals.remove(&request.id);
+                if let Some(capability) = host.fetch.capabilities.remove(&request.id) {
                     rejections.push(capability.reject);
                 }
             } else {
                 remaining.push(request);
             }
         }
-        host.fetch_requests = remaining;
+        host.fetch.requests = remaining;
         rejections
     })
     .unwrap_or_default();

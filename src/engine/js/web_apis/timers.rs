@@ -46,12 +46,12 @@ fn schedule_timer(vm: &mut VM, args: Vec<JSValue>, mut repeating: bool) -> JSRes
     let arguments = args.into_iter().skip(3).collect();
     const MAX_TIMERS: usize = 4096;
     let Some(id) = with_host_mut(vm, |host| {
-        if host.timers.len() >= MAX_TIMERS {
+        if host.timers.entries.len() >= MAX_TIMERS {
             return 0u64;
         }
-        host.next_timer_id += 1;
-        let id = host.next_timer_id;
-        host.timers.push(JsTimer {
+        host.timers.next_id += 1;
+        let id = host.timers.next_id;
+        host.timers.entries.push(JsTimer {
             id,
             callback,
             arguments,
@@ -81,7 +81,7 @@ fn timer_delay(value: Option<&JSValue>) -> Duration {
 pub(crate) fn clear_timer(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let id = args.get(1).map(JSValue::to_number).unwrap_or(0.0) as u64;
     let _ = with_host_mut(vm, |host| {
-        host.timers.retain(|timer| timer.id != id);
+        host.timers.entries.retain(|timer| timer.id != id);
     });
     Ok(JSValue::undefined())
 }

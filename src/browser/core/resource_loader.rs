@@ -359,7 +359,7 @@ impl DataURI {
             .context("data: URL is missing the ',' delimiter")?;
 
         if metadata.to_ascii_lowercase().contains(";base64") {
-            let decoded = percent_decode(payload);
+            let decoded = super::percent_decode_bytes(payload);
             let cleaned: Vec<u8> = decoded
                 .into_iter()
                 .filter(|b| !b.is_ascii_whitespace())
@@ -368,7 +368,7 @@ impl DataURI {
                 .decode(cleaned)
                 .context("failed to decode base64 data: URL")
         } else {
-            Ok(percent_decode(payload))
+            Ok(super::percent_decode_bytes(payload))
         }
     }
 }
@@ -386,35 +386,6 @@ impl FileURI {
             .to_file_path()
             .map_err(|()| anyhow!("Unsupported file URL (non-local host): {url}"))?;
         crate::platform::io::load_local_file(&path.to_string_lossy())
-    }
-}
-
-/// Converts `%XX` sequences into their byte values. Invalid `%` sequences are kept as-is.
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
-        {
-            out.push(hi * 16 + lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn hex_value(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 

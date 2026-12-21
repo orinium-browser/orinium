@@ -540,12 +540,12 @@ fn xml_http_request_send(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         None => Vec::new(),
     };
     with_host_mut(vm, |host| {
-        host.next_fetch_id += 1;
-        let id = host.next_fetch_id;
-        host.xhr_requests.insert(id, Rc::clone(&xhr));
+        host.fetch.next_id += 1;
+        let id = host.fetch.next_id;
+        host.fetch.xhr_requests.insert(id, Rc::clone(&xhr));
         xhr.borrow_mut()
             .set(XHR_ID.to_string(), JSValue::from_number(id as f64));
-        host.fetch_requests.push(JsFetchRequest {
+        host.fetch.requests.push(JsFetchRequest {
             id,
             use_cookies: true,
             url,
@@ -590,7 +590,7 @@ fn xml_http_request_abort(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     // Detach so a late resolve_fetch for this id finds no xhr to update.
     if let Some(id) = xhr.borrow().get(XHR_ID).as_number().map(|n| n as u64) {
         with_host_mut(vm, |host| {
-            host.xhr_requests.remove(&id);
+            host.fetch.xhr_requests.remove(&id);
         });
     }
     {
@@ -694,14 +694,14 @@ fn fetch(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     }
 
     let _ = with_host_mut(vm, |host| {
-        host.next_fetch_id += 1;
-        let id = host.next_fetch_id;
-        host.fetch_urls.insert(id, url.clone());
-        host.fetch_capabilities.insert(id, capability);
+        host.fetch.next_id += 1;
+        let id = host.fetch.next_id;
+        host.fetch.urls.insert(id, url.clone());
+        host.fetch.capabilities.insert(id, capability);
         if let Some(signal) = signal.as_ref().and_then(JSValue::as_object) {
-            host.fetch_signals.insert(id, signal);
+            host.fetch.signals.insert(id, signal);
         }
-        host.fetch_requests.push(JsFetchRequest {
+        host.fetch.requests.push(JsFetchRequest {
             id,
             use_cookies: matches!(credentials.as_str(), "same-origin" | "include"),
             url,

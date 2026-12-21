@@ -591,10 +591,10 @@ fn request_animation_frame(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
         return Ok(JSValue::from_number(0.0));
     };
     let Some(id) = with_host_mut(vm, |host| {
-        host.next_timer_id += 1;
-        let id = host.next_timer_id;
+        host.timers.next_id += 1;
+        let id = host.timers.next_id;
         let timestamp = host.time_origin.elapsed().as_secs_f64() * 1_000.0;
-        host.timers.push(JsTimer {
+        host.timers.entries.push(JsTimer {
             id,
             callback,
             arguments: vec![JSValue::from_number(timestamp)],

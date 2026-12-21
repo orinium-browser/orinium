@@ -355,49 +355,6 @@ impl Tab {
                     let html = String::from_utf8_lossy(&resp.body).to_string();
                     self.on_fetch_succeeded_html(html);
                 }
-                FetchKind::Css => {
-                    let css = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_css_from(css, &url);
-                }
-                FetchKind::Script { index } => {
-                    let source = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_script(index, source);
-                }
-                FetchKind::JsModule { request_id } => {
-                    let source = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_module(request_id, source);
-                }
-                FetchKind::DynamicScript { node_id } => {
-                    let source = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_dynamic_script(node_id, source, &url);
-                }
-                FetchKind::DynamicCss { node_id } => {
-                    let source = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_dynamic_style(node_id, source, &url);
-                }
-                FetchKind::CssImport { target } => {
-                    let source = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_css_import(source, &target);
-                }
-                FetchKind::Image { source } => {
-                    self.on_fetch_succeeded_image(source, &resp.body);
-                }
-                FetchKind::Audio { source } => {
-                    self.on_fetch_succeeded_audio(source, &resp.body);
-                }
-                FetchKind::Iframe { dom_id } => {
-                    let html = String::from_utf8_lossy(&resp.body).to_string();
-                    match Url::parse(&resp.url) {
-                        Ok(final_url) => self.on_fetch_succeeded_iframe(dom_id, html, final_url),
-                        Err(error) => {
-                            log::warn!(
-                                "Iframe response has invalid final URL {}: {error}",
-                                resp.url
-                            );
-                            self.on_fetch_failed_iframe(dom_id);
-                        }
-                    }
-                }
                 FetchKind::JavaScript { request_id, .. } => {
                     let response_url = Url::parse(&resp.url);
                     if response_url.as_ref().is_ok_and(|response_url| {
@@ -422,55 +379,25 @@ impl Tab {
                         );
                     }
                 }
-            },
-            Err(err) => match kind {
-                FetchKind::Image { source } => {
-                    log::warn!("Image fetch failed without aborting page load: {url}");
+                kind => {
                     if let Some(wv) = self.webview.as_mut() {
-                        wv.finish_image(source, false);
+                        wv.on_resource_fetched(kind, &resp, &url);
                     }
                 }
-                FetchKind::Audio { .. } => {
-                    log::warn!("Media fetch failed without aborting page load: {url}");
-                }
-                FetchKind::Iframe { dom_id } => {
-                    log::warn!("Iframe fetch failed without aborting page load: {url}");
-                    self.on_fetch_failed_iframe(dom_id);
-                }
-                FetchKind::Script { index } => {
-                    log::warn!("Classic script fetch failed without aborting page load: {url}");
-                    self.on_fetch_failed_script(index);
-                }
-                FetchKind::JsModule { request_id } => {
-                    self.on_fetch_failed_module(request_id, err.to_string());
-                }
-                FetchKind::DynamicScript { node_id } => {
-                    log::warn!("Dynamic script fetch failed without aborting page load: {url}");
-                    self.on_fetch_failed_dynamic_script(node_id);
-                }
-                FetchKind::DynamicCss { node_id } => {
-                    log::warn!("Dynamic stylesheet fetch failed without aborting page load: {url}");
-                    self.on_fetch_failed_dynamic_style(node_id);
-                }
-                FetchKind::CssImport { target } => {
-                    log::warn!("CSS import fetch failed without aborting page load: {url}");
-                    self.on_fetch_failed_css_import(&target);
+            },
+            Err(err) => match kind {
+                FetchKind::Html | FetchKind::FormPost { .. } | FetchKind::Css => {
+                    self.on_fetch_failed(err, url)
                 }
                 FetchKind::JavaScript { request_id, .. } => {
                     self.on_fetch_failed_js(request_id, err.to_string());
                 }
-                FetchKind::Html | FetchKind::FormPost { .. } | FetchKind::Css => {
-                    self.on_fetch_failed(err, url)
+                kind => {
+                    if let Some(wv) = self.webview.as_mut() {
+                        wv.on_resource_fetched_failed(kind, &err, &url);
+                    }
                 }
             },
-        }
-    }
-
-    /// BrowserApp から CSS fetch 完了を通知
-    pub fn on_css_fetched(&mut self, css: String) {
-        log::info!("CSS fetched in Tab");
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_css_fetched(css);
         }
     }
 
@@ -509,105 +436,6 @@ impl Tab {
         }
     }
 
-    pub fn on_fetch_succeeded_css(&mut self, css: String) {
-        let Some(wv) = self.webview.as_mut() else {
-            return;
-        };
-
-        wv.on_css_fetched(css);
-    }
-
-    pub fn on_fetch_succeeded_css_from(&mut self, css: String, stylesheet_url: &Url) {
-        let Some(wv) = self.webview.as_mut() else {
-            return;
-        };
-        wv.on_css_fetched_from(css, stylesheet_url);
-    }
-
-    /// Delivers encoded image bytes to the page that requested them.
-    pub fn on_fetch_succeeded_image(&mut self, source: String, bytes: &[u8]) {
-        let Some(wv) = self.webview.as_mut() else {
-            return;
-        };
-        if let Err(error) = wv.on_image_fetched(source, bytes) {
-            log::warn!("Failed to decode fetched image: {error}");
-        }
-    }
-
-    /// Delivers encoded audio bytes to the page that requested them.
-    pub fn on_fetch_succeeded_audio(&mut self, source: String, bytes: &[u8]) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_audio_fetched(source, bytes);
-        }
-    }
-
-    /// Delivers a fetched external classic script in document order.
-    pub fn on_fetch_succeeded_script(&mut self, index: usize, source: String) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_script_fetched(index, source);
-        }
-    }
-
-    /// Skips a failed external classic script without replacing the page.
-    pub fn on_fetch_failed_script(&mut self, index: usize) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_script_fetch_failed(index);
-        }
-    }
-
-    pub fn on_fetch_succeeded_dynamic_script(&mut self, node_id: u64, source: String, url: &Url) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_dynamic_script_fetched(node_id, source, url);
-        }
-    }
-
-    pub fn on_fetch_failed_dynamic_script(&mut self, node_id: u64) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_dynamic_script_fetch_failed(node_id);
-        }
-    }
-
-    pub fn on_fetch_succeeded_dynamic_style(&mut self, node_id: u64, source: String, url: &Url) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_dynamic_style_fetched(node_id, source, url);
-        }
-    }
-
-    pub fn on_fetch_failed_dynamic_style(&mut self, node_id: u64) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_dynamic_style_fetch_failed(node_id);
-        }
-    }
-
-    /// Records a fetched `@import`-ed stylesheet against its own URL.
-    pub fn on_fetch_succeeded_css_import(&mut self, source: String, url: &Url) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_css_import_fetched(source, url);
-        }
-    }
-
-    /// Records a failed `@import` fetch so importers settle without the sheet.
-    pub fn on_fetch_failed_css_import(&mut self, url: &Url) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_css_import_fetch_failed(url);
-        }
-    }
-
-    /// Installs fetched HTML as an `<iframe>` element's `contentDocument`.
-    pub fn on_fetch_succeeded_iframe(&mut self, dom_id: u64, html: String, final_url: Url) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_iframe_fetched(dom_id, html, final_url);
-        }
-    }
-
-    /// Marks an iframe load as failed so later `contentDocument` accesses do
-    /// not keep re-queuing a fetch.
-    pub fn on_fetch_failed_iframe(&mut self, dom_id: u64) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_iframe_fetch_failed(dom_id);
-        }
-    }
-
     /// Delivers a completed JavaScript `fetch()` response.
     pub fn on_fetch_succeeded_js(
         &mut self,
@@ -634,20 +462,6 @@ impl Tab {
     pub fn on_fetch_failed_js(&mut self, request_id: u64, reason: String) {
         if let Some(webview) = self.webview.as_mut() {
             webview.on_js_fetch_failed(request_id, reason);
-        }
-    }
-
-    /// Answers a blocked JS-thread module fetch with its source.
-    pub fn on_fetch_succeeded_module(&mut self, request_id: u64, source: String) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_module_fetched(request_id, source);
-        }
-    }
-
-    /// Fails a blocked JS-thread module fetch.
-    pub fn on_fetch_failed_module(&mut self, request_id: u64, reason: String) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_module_fetch_failed(request_id, reason);
         }
     }
 
@@ -1040,7 +854,7 @@ impl Tab {
             return;
         };
 
-        let Ok(url) = super::webview::resolve_url(&base_url, href) else {
+        let Ok(url) = crate::engine::url::resolve_url(&base_url, href) else {
             return;
         };
 

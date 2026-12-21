@@ -2027,7 +2027,8 @@ fn dom_implementation_create_html_document(vm: &mut VM, args: Vec<JSValue>) -> J
 
 fn get_document_cookie(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
     let cookies = with_host(vm, |host| {
-        host.document_cookies
+        host.storage
+            .cookies
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
             .collect::<Vec<_>>()
@@ -2063,9 +2064,10 @@ fn set_document_cookie(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     });
     let _ = with_host_mut(vm, |host| {
         if should_remove {
-            host.document_cookies.remove(name);
+            host.storage.cookies.remove(name);
         } else {
-            host.document_cookies
+            host.storage
+                .cookies
                 .insert(name.to_string(), value.trim().to_string());
         }
     });

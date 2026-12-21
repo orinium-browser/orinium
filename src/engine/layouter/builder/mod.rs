@@ -1808,25 +1808,7 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
 
             // Handle html→body background inheritance.
             let mut final_kind = kind;
-            if snapshot.node(frame.dom).kind.tag_name() == Some("html") {
-                let should_inherit = final_kind.is_container_with_transparent_bg();
-                if should_inherit {
-                    for (_, child_info) in &element_results {
-                        if child_info
-                            .dom_id
-                            .and_then(|id| snapshot.node(id).kind.tag_name())
-                            == Some("body")
-                        {
-                            let child_bg = child_info.kind.container_bg();
-                            if let Some(bg) = child_bg
-                                && let NodeKind::Container { ref mut style, .. } = final_kind
-                            {
-                                style.background = bg.clone();
-                            }
-                        }
-                    }
-                }
-            }
+            inherit_body_background(snapshot, frame.dom, &mut final_kind, &element_results);
 
             #[cfg(any(feature = "profile", debug_assertions))]
             {
@@ -1865,98 +1847,13 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
             }
 
             // Collapsible whitespace at a block boundary does not create an
-            // anonymous line box. Keeping indentation-only DOM text here made
-            // a block such as Scratch's `.page` start one default line-height
-            // below the viewport.
-            let keep: Vec<bool> = (0..all_layout.len())
-                .map(|index| {
-                    let white_space = match &all_info[index].kind {
-                        NodeKind::Text { flow_style, .. } => flow_style.white_space,
-                        _ => WhiteSpace::Normal,
-                    };
-                    let collapsible = is_collapsible_whitespace_info(&all_info[index], white_space);
-                    let next_to_block = index == 0
-                        || index + 1 == all_layout.len()
-                        || index
-                            .checked_sub(1)
-                            .is_some_and(|previous| is_block_layout_child(&all_layout[previous]))
-                        || all_layout.get(index + 1).is_some_and(is_block_layout_child);
-                    !(collapsible && next_to_block)
-                })
-                .collect();
-            all_layout = all_layout
-                .into_iter()
-                .zip(&keep)
-                .filter_map(|(layout, keep)| keep.then_some(layout))
-                .collect();
-            all_info = all_info
-                .into_iter()
-                .zip(keep)
-                .filter_map(|(info, keep)| keep.then_some(info))
-                .collect();
+            // anonymous line box.
+            let (filtered_layout, filtered_info) =
+                drop_block_boundary_whitespace(all_layout, all_info);
+            all_layout = filtered_layout;
+            all_info = filtered_info;
 
-            // In the block-in-inline case with only in-flow block children
-            // there are no inline runs before or after the blocks. Represent
-            // the group as a block so ui_layout doesn't add a line for it.
-            if matches!(
-                style.display,
-                Display::OutsideInner {
-                    outer: OuterDisplay::Inline,
-                    inner: InnerDisplay::Flow,
-                }
-            ) && !all_layout.is_empty()
-                && all_layout.iter().all(|child| {
-                    child.node().is_some_and(|node| {
-                        node.style().display.outer() == Some(OuterDisplay::Block)
-                            && !node.style().position.kind.is_out_of_flow()
-                    })
-                })
-            {
-                style.display = Display::OutsideInner {
-                    outer: OuterDisplay::Block,
-                    inner: InnerDisplay::Flow,
-                };
-            }
-
-            // Grid and flex items are blockified by CSS Display. Keeping an
-            // inline direct child makes its text-flow coordinates remain in
-            // the parent's inline space, so item placement cannot move the
-            // text with its box.
-            if matches!(
-                style.display.inner(),
-                Some(InnerDisplay::Grid | InnerDisplay::Flex)
-            ) {
-                if style.display.inner() == Some(InnerDisplay::Grid) {
-                    let columns = explicit_grid_track_count(&style.grid_template_columns);
-                    let rows = explicit_grid_track_count(&style.grid_template_rows);
-                    let named_lines = match &final_kind {
-                        NodeKind::Container { style, .. } => style.grid_column_lines.as_slice(),
-                        _ => &[],
-                    };
-                    for (index, child) in all_layout.iter_mut().enumerate() {
-                        if let LayoutChild::Node(child) = child {
-                            if let Some(info) = all_info.get(index) {
-                                resolve_named_grid_placement(child, info, named_lines);
-                            }
-                            resolve_named_grid_area(child, &style.grid_template_areas);
-                            resolve_grid_end_line(&mut child.style_mut().grid_column, columns);
-                            resolve_grid_end_line(&mut child.style_mut().grid_row, rows);
-                        }
-                    }
-                }
-                for child in &mut all_layout {
-                    if let LayoutChild::Node(child) = child
-                        && child.style().display.outer() == Some(OuterDisplay::Inline)
-                        && !child.style().position.kind.is_out_of_flow()
-                        && let Display::OutsideInner { inner, .. } = child.style().display
-                    {
-                        child.style_mut().display = Display::OutsideInner {
-                            outer: OuterDisplay::Block,
-                            inner,
-                        };
-                    }
-                }
-            }
+            blockify_container_children(&mut style, &final_kind, &mut all_layout, &all_info);
 
             let layout = LayoutNode::with_children(style, all_layout);
             let info = InfoNode {
@@ -2053,6 +1950,151 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
         ),
     );
 
+    let (layout, info_node) = finalize_layout_tree(results, root, snapshot, viewport);
+    (layout, info_node, animation_inputs)
+}
+
+/// Inherits a transparent `<html>` background from its `<body>` child.
+fn inherit_body_background(
+    snapshot: &DomSnapshot,
+    dom: NodeId,
+    final_kind: &mut NodeKind,
+    element_results: &[(LayoutChild, InfoNode)],
+) {
+    if snapshot.node(dom).kind.tag_name() != Some("html") {
+        return;
+    }
+    if !final_kind.is_container_with_transparent_bg() {
+        return;
+    }
+    for (_, child_info) in element_results {
+        if child_info
+            .dom_id
+            .and_then(|id| snapshot.node(id).kind.tag_name())
+            == Some("body")
+        {
+            let child_bg = child_info.kind.container_bg();
+            if let Some(bg) = child_bg
+                && let NodeKind::Container { style, .. } = final_kind
+            {
+                style.background = bg.clone();
+            }
+        }
+    }
+}
+
+/// Drops collapsible whitespace text children that sit at a block boundary.
+fn drop_block_boundary_whitespace(
+    all_layout: Vec<LayoutChild>,
+    all_info: Vec<InfoNode>,
+) -> (Vec<LayoutChild>, Vec<InfoNode>) {
+    let keep: Vec<bool> = (0..all_layout.len())
+        .map(|index| {
+            let white_space = match &all_info[index].kind {
+                NodeKind::Text { flow_style, .. } => flow_style.white_space,
+                _ => WhiteSpace::Normal,
+            };
+            let collapsible = is_collapsible_whitespace_info(&all_info[index], white_space);
+            let next_to_block = index == 0
+                || index + 1 == all_layout.len()
+                || index
+                    .checked_sub(1)
+                    .is_some_and(|previous| is_block_layout_child(&all_layout[previous]))
+                || all_layout.get(index + 1).is_some_and(is_block_layout_child);
+            !(collapsible && next_to_block)
+        })
+        .collect();
+    let layout = all_layout
+        .into_iter()
+        .zip(&keep)
+        .filter_map(|(layout, keep)| keep.then_some(layout))
+        .collect();
+    let info = all_info
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(info, keep)| keep.then_some(info))
+        .collect();
+    (layout, info)
+}
+
+/// Blockifies children of block-in-inline, grid, and flex containers.
+fn blockify_container_children(
+    container_style: &mut Style,
+    final_kind: &NodeKind,
+    all_layout: &mut [LayoutChild],
+    all_info: &[InfoNode],
+) {
+    // In the block-in-inline case with only in-flow block children
+    // there are no inline runs before or after the blocks. Represent
+    // the group as a block so ui_layout doesn't add a line for it.
+    if matches!(
+        container_style.display,
+        Display::OutsideInner {
+            outer: OuterDisplay::Inline,
+            inner: InnerDisplay::Flow,
+        }
+    ) && !all_layout.is_empty()
+        && all_layout.iter().all(|child| {
+            child.node().is_some_and(|node| {
+                node.style().display.outer() == Some(OuterDisplay::Block)
+                    && !node.style().position.kind.is_out_of_flow()
+            })
+        })
+    {
+        container_style.display = Display::OutsideInner {
+            outer: OuterDisplay::Block,
+            inner: InnerDisplay::Flow,
+        };
+    }
+
+    // Grid and flex items are blockified by CSS Display. Keeping an
+    // inline direct child makes its text-flow coordinates remain in
+    // the parent's inline space, so item placement cannot move the
+    // text with its box.
+    if matches!(
+        container_style.display.inner(),
+        Some(InnerDisplay::Grid | InnerDisplay::Flex)
+    ) {
+        if container_style.display.inner() == Some(InnerDisplay::Grid) {
+            let columns = explicit_grid_track_count(&container_style.grid_template_columns);
+            let rows = explicit_grid_track_count(&container_style.grid_template_rows);
+            let named_lines = match final_kind {
+                NodeKind::Container { style, .. } => style.grid_column_lines.as_slice(),
+                _ => &[],
+            };
+            for (index, child) in all_layout.iter_mut().enumerate() {
+                if let LayoutChild::Node(child) = child {
+                    if let Some(info) = all_info.get(index) {
+                        resolve_named_grid_placement(child, info, named_lines);
+                    }
+                    resolve_named_grid_area(child, &container_style.grid_template_areas);
+                    resolve_grid_end_line(&mut child.style_mut().grid_column, columns);
+                    resolve_grid_end_line(&mut child.style_mut().grid_row, rows);
+                }
+            }
+        }
+        for child in all_layout.iter_mut() {
+            if let LayoutChild::Node(child) = child
+                && child.style().display.outer() == Some(OuterDisplay::Inline)
+                && !child.style().position.kind.is_out_of_flow()
+                && let Display::OutsideInner { inner, .. } = child.style().display
+            {
+                child.style_mut().display = Display::OutsideInner {
+                    outer: OuterDisplay::Block,
+                    inner,
+                };
+            }
+        }
+    }
+}
+
+/// Moves the root's built tree out of `results` and applies final tree fixes.
+fn finalize_layout_tree(
+    mut results: HashMap<NodeId, (LayoutNode, InfoNode)>,
+    root: NodeId,
+    snapshot: &DomSnapshot,
+    viewport: (f32, f32),
+) -> (LayoutNode, InfoNode) {
     let (mut layout, mut info_node) = results
         .remove(&root)
         .expect("root must have been processed");
@@ -2061,7 +2103,7 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
         flatten_display_contents(&mut layout, &mut info_node);
         layout_fix::resolve_grid_content_tracks(&mut layout, &mut info_node, viewport);
     });
-    (layout, info_node, animation_inputs)
+    (layout, info_node)
 }
 
 /// Flatten `display: contents` elements out of the built layout/info trees.
