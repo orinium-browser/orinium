@@ -2,7 +2,7 @@ use super::args::{ArgResolver, CssGroupCursor, ParseError};
 use crate::engine::css::values::{
     CssValue, SeparatedCssValue, SeparatedCssValues, Unit, ValueSeparator,
 };
-use crate::engine::layouter::types::TextFlowStyle;
+use crate::engine::layouter::types::{GridColumnSizing, TextFlowStyle};
 use crate::separated_css_values_pat;
 use ui_layout::{
     GridPlacement, GridPlacementEnd, GridRepeat, GridTrack, Length, LengthOrAuto, RoundingStrategy,
@@ -161,7 +161,7 @@ pub enum CalcValue {
     Angle(f32),
 }
 
-fn resolve_length(
+pub(crate) fn resolve_length_from_unit(
     name: &str,
     v: f32,
     unit: &Unit,
@@ -182,13 +182,14 @@ fn resolve_length(
         Unit::Pt => Some(Length::Px(v * 96.0 / 72.0)),
         Unit::Pc => Some(Length::Px(v * 96.0 / 6.0)),
 
-        // TODO: Resolve against the viewport dimensions.
-        Unit::Vmin | Unit::Vmax => {
-            log::warn!(
-                target: "Layouter",
-                "TODO: Resolve viewport length unit: {}", unit.as_str());
-            None
-        }
+        Unit::Vmin => Some(Length::Min(
+            Box::new(Length::Vw(v)),
+            Box::new(Length::Vh(v)),
+        )),
+        Unit::Vmax => Some(Length::Max(
+            Box::new(Length::Vw(v)),
+            Box::new(Length::Vh(v)),
+        )),
 
         Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn => {
             log::error!(
@@ -433,7 +434,7 @@ pub fn resolve_css_calc_value(
             Unit::Rad => Some(CalcValue::Angle(v.to_degrees())),
             Unit::Grad => Some(CalcValue::Angle(*v * 0.9)),
             Unit::Turn => Some(CalcValue::Angle(*v * 360.0)),
-            unit => resolve_length(name, *v, unit, text_flow_style).map(CalcValue::Length),
+            unit => resolve_length_from_unit(name, *v, unit, text_flow_style).map(CalcValue::Length),
         },
         CssValue::Number(n) => Some(CalcValue::Number(*n)),
         // Named constants inside calc()-style expressions (CSS Values 4 §10.1).
@@ -970,7 +971,7 @@ pub fn resolve_css_len(
     text_flow_style: &TextFlowStyle,
 ) -> Option<Length> {
     match component {
-        CssValue::Length(v, unit) => resolve_length(name, *v, unit, text_flow_style),
+        CssValue::Length(v, unit) => resolve_length_from_unit(name, *v, unit, text_flow_style),
         CssValue::Number(0.0) => Some(Length::Px(0.0)),
         CssValue::Function(_, _) => calc_value_to_length(
             name,
@@ -1059,15 +1060,33 @@ pub fn parse_grid_tracks(
     value: &SeparatedCssValues,
     text_flow_style: &TextFlowStyle,
 ) -> Option<Vec<GridTrack>> {
+    parse_grid_tracks_with_sizing(name, value, text_flow_style).map(|(tracks, _)| tracks)
+}
+
+/// Parse a column track list and keep the content-based sizing metadata for
+/// resolution after the layout tree is built.
+pub fn parse_grid_tracks_with_sizing(
+    name: &str,
+    value: &SeparatedCssValues,
+    text_flow_style: &TextFlowStyle,
+) -> Option<(Vec<GridTrack>, Vec<GridColumnSizing>)> {
     if matches!(
         value.as_separated_slice(),
         separated_css_values_pat![Keyword(keyword)] if keyword == "none"
     ) {
-        return Some(Vec::new());
+        return Some((Vec::new(), Vec::new()));
     }
 
     let value = without_grid_line_names(value)?;
-    parse_grid_track_list(name, &value, text_flow_style)
+    parse_grid_track_list_with_sizing(name, &value, text_flow_style)
+}
+
+fn parse_grid_track_list_with_sizing(
+    name: &str,
+    value: &SeparatedCssValues,
+    text_flow_style: &TextFlowStyle,
+) -> Option<(Vec<GridTrack>, Vec<GridColumnSizing>)> {
+    parse_grid_track_items_with_sizing(name, value.as_separated_slice(), text_flow_style)
 }
 
 fn parse_grid_track_list(
@@ -1087,6 +1106,21 @@ fn parse_grid_track_items(
         .iter()
         .map(|item| parse_grid_track(name, &item.value, text_flow_style))
         .collect()
+}
+
+fn parse_grid_track_items_with_sizing(
+    name: &str,
+    items: &[SeparatedCssValue],
+    text_flow_style: &TextFlowStyle,
+) -> Option<(Vec<GridTrack>, Vec<GridColumnSizing>)> {
+    let mut tracks = Vec::with_capacity(items.len());
+    let mut sizing = Vec::with_capacity(items.len());
+    for item in items {
+        let (track, kind) = parse_grid_track_with_sizing(name, &item.value, text_flow_style)?;
+        tracks.push(track);
+        sizing.push(kind);
+    }
+    Some((tracks, sizing))
 }
 
 pub fn parse_grid_placement(value: &SeparatedCssValues) -> Option<GridPlacement> {
@@ -1163,26 +1197,51 @@ fn parse_grid_track(
     value: &CssValue,
     text_flow_style: &TextFlowStyle,
 ) -> Option<GridTrack> {
+    parse_grid_track_with_sizing(name, value, text_flow_style).map(|(track, _)| track)
+}
+
+fn parse_grid_track_with_sizing(
+    name: &str,
+    value: &CssValue,
+    text_flow_style: &TextFlowStyle,
+) -> Option<(GridTrack, GridColumnSizing)> {
     match value {
-        CssValue::Keyword(keyword) if keyword == "auto" => {
-            Some(GridTrack::Breadth(LengthOrAuto::Auto))
+        CssValue::Keyword(keyword) if keyword == "auto" => Some((
+            GridTrack::Breadth(LengthOrAuto::Auto),
+            GridColumnSizing::Normal,
+        )),
+        CssValue::Keyword(keyword) if keyword == "min-content" => Some((
+            GridTrack::Breadth(LengthOrAuto::Auto),
+            GridColumnSizing::MinContent,
+        )),
+        CssValue::Keyword(keyword) if keyword == "max-content" => Some((
+            GridTrack::Breadth(LengthOrAuto::Auto),
+            GridColumnSizing::MaxContent,
+        )),
+        CssValue::Function(function, args) if function == "fit-content" => {
+            let separated_css_values_pat![limit] = args.as_separated_slice() else {
+                return None;
+            };
+            let limit = resolve_css_len(name, limit, text_flow_style)?;
+            Some((
+                GridTrack::Breadth(LengthOrAuto::Auto),
+                GridColumnSizing::FitContent(LengthOrAuto::Length(limit)),
+            ))
         }
-        // TODO: Support content-based sizing; fall back to `auto` for now.
-        CssValue::Keyword(keyword) if matches!(keyword.as_str(), "min-content" | "max-content") => {
-            Some(GridTrack::Breadth(LengthOrAuto::Auto))
+        CssValue::Length(factor, Unit::Fr) if *factor >= 0.0 => {
+            Some((GridTrack::Flex(*factor), GridColumnSizing::Normal))
         }
-        // TODO: Support `fit-content()` sizing; fall back to `auto` for now.
-        CssValue::Function(function, _) if function == "fit-content" => {
-            Some(GridTrack::Breadth(LengthOrAuto::Auto))
-        }
-        CssValue::Length(factor, Unit::Fr) if *factor >= 0.0 => Some(GridTrack::Flex(*factor)),
         CssValue::Function(function, args) if function == "minmax" => {
             let separated_css_values_pat![minimum, maximum] = args.as_separated_slice() else {
                 return None;
             };
-            Some(GridTrack::MinMax(
-                Box::new(parse_grid_track(name, minimum, text_flow_style)?),
-                Box::new(parse_grid_track(name, maximum, text_flow_style)?),
+            let (min_track, min_sizing) =
+                parse_grid_track_with_sizing(name, minimum, text_flow_style)?;
+            let (max_track, max_sizing) =
+                parse_grid_track_with_sizing(name, maximum, text_flow_style)?;
+            Some((
+                GridTrack::MinMax(Box::new(min_track), Box::new(max_track)),
+                GridColumnSizing::MinMax(Box::new(min_sizing), Box::new(max_sizing)),
             ))
         }
         CssValue::Function(function, args) if function == "repeat" => {
@@ -1203,12 +1262,19 @@ fn parse_grid_track(
                 CssValue::Keyword(keyword) if keyword == "auto-fill" => GridRepeat::AutoFill,
                 _ => return None,
             };
-            let pattern = parse_grid_track_items(name, pattern_group, text_flow_style)?;
-            (!pattern.is_empty()).then_some(GridTrack::Repeat(repeat, pattern))
+            let (pattern, pattern_sizing) =
+                parse_grid_track_items_with_sizing(name, pattern_group, text_flow_style)?;
+            (!pattern.is_empty()).then_some((
+                GridTrack::Repeat(repeat, pattern),
+                GridColumnSizing::Repeat(repeat, pattern_sizing),
+            ))
         }
-        _ => resolve_css_len(name, value, text_flow_style)
-            .map(LengthOrAuto::Length)
-            .map(GridTrack::Breadth),
+        _ => resolve_css_len(name, value, text_flow_style).map(|length| {
+            (
+                GridTrack::Breadth(LengthOrAuto::Length(length)),
+                GridColumnSizing::Normal,
+            )
+        }),
     }
 }
 
@@ -1216,6 +1282,7 @@ fn parse_grid_track(
 pub struct GridTemplate {
     pub rows: Vec<GridTrack>,
     pub columns: Vec<GridTrack>,
+    pub column_sizing: Vec<GridColumnSizing>,
     pub areas: Vec<Vec<String>>,
 }
 
@@ -1244,6 +1311,7 @@ pub fn parse_grid_template(
         return Some(GridTemplate {
             rows: Vec::new(),
             columns: Vec::new(),
+            column_sizing: Vec::new(),
             areas: Vec::new(),
         });
     }
@@ -1257,25 +1325,33 @@ pub fn parse_grid_template(
     {
         let (rows, areas) = parse_grid_template_row_areas(&rows_vals, text_flow_style)?;
         // Omitting `/ <explicit-track-list>` leaves grid-template-columns none.
-        let columns = match columns_vals {
-            Some(vals) => parse_grid_track_list("grid-template-columns", &vals, text_flow_style)?,
-            None => Vec::new(),
+        let (columns, column_sizing) = match columns_vals {
+            Some(vals) => {
+                parse_grid_track_list_with_sizing("grid-template-columns", &vals, text_flow_style)?
+            }
+            None => (Vec::new(), Vec::new()),
         };
         return Some(GridTemplate {
             rows,
             columns,
+            column_sizing,
             areas,
         });
     }
 
     // Without a `/` a bare track list matches none of the grammar's forms.
     let rows = parse_grid_track_list("grid-template-rows", &rows_vals, text_flow_style)?;
-    let columns = parse_grid_track_list("grid-template-columns", &columns_vals?, text_flow_style)?;
+    let (columns, column_sizing) = parse_grid_track_list_with_sizing(
+        "grid-template-columns",
+        &columns_vals?,
+        text_flow_style,
+    )?;
 
     // `<rows> / <columns>` sets grid-template-areas to none.
     Some(GridTemplate {
         rows,
         columns,
+        column_sizing,
         areas: Vec::new(),
     })
 }
@@ -1294,14 +1370,17 @@ pub fn parse_grid(
 ) -> Option<GridTemplate> {
     let (rows_vals, columns_vals) = split_grid_template_parts(value)?;
     let rows = parse_grid_track_list("grid-template-rows", &rows_vals, text_flow_style)?;
-    let columns = match columns_vals {
-        Some(vals) => parse_grid_track_list("grid-template-columns", &vals, text_flow_style)?,
-        None => Vec::new(),
+    let (columns, column_sizing) = match columns_vals {
+        Some(vals) => {
+            parse_grid_track_list_with_sizing("grid-template-columns", &vals, text_flow_style)?
+        }
+        None => (Vec::new(), Vec::new()),
     };
 
     Some(GridTemplate {
         rows,
         columns,
+        column_sizing,
         areas: Vec::new(),
     })
 }
