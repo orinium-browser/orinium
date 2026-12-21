@@ -591,10 +591,10 @@
 <a href=#591 id=591 data-nosnippet>591</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::from_number(<span class="number">0.0</span>));
 <a href=#592 id=592 data-nosnippet>592</a>    };
 <a href=#593 id=593 data-nosnippet>593</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(id) = with_host_mut(vm, |host| {
-<a href=#594 id=594 data-nosnippet>594</a>        host.next_timer_id += <span class="number">1</span>;
-<a href=#595 id=595 data-nosnippet>595</a>        <span class="kw">let </span>id = host.next_timer_id;
+<a href=#594 id=594 data-nosnippet>594</a>        host.timers.next_id += <span class="number">1</span>;
+<a href=#595 id=595 data-nosnippet>595</a>        <span class="kw">let </span>id = host.timers.next_id;
 <a href=#596 id=596 data-nosnippet>596</a>        <span class="kw">let </span>timestamp = host.time_origin.elapsed().as_secs_f64() * <span class="number">1_000.0</span>;
-<a href=#597 id=597 data-nosnippet>597</a>        host.timers.push(JsTimer {
+<a href=#597 id=597 data-nosnippet>597</a>        host.timers.entries.push(JsTimer {
 <a href=#598 id=598 data-nosnippet>598</a>            id,
 <a href=#599 id=599 data-nosnippet>599</a>            callback,
 <a href=#600 id=600 data-nosnippet>600</a>            arguments: <span class="macro">vec!</span>[JSValue::from_number(timestamp)],

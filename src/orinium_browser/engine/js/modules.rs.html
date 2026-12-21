@@ -192,9 +192,9 @@
 <a href=#192 id=192 data-nosnippet>192</a>            <span class="kw">return </span>key;
 <a href=#193 id=193 data-nosnippet>193</a>        }
 <a href=#194 id=194 data-nosnippet>194</a>        <span class="kw">let </span>id = with_host_mut(<span class="self">self</span>.engine.vm(), |host| {
-<a href=#195 id=195 data-nosnippet>195</a>            host.next_fetch_id += <span class="number">1</span>;
-<a href=#196 id=196 data-nosnippet>196</a>            <span class="kw">let </span>id = host.next_fetch_id;
-<a href=#197 id=197 data-nosnippet>197</a>            host.fetch_requests.push(JsFetchRequest {
+<a href=#195 id=195 data-nosnippet>195</a>            host.fetch.next_id += <span class="number">1</span>;
+<a href=#196 id=196 data-nosnippet>196</a>            <span class="kw">let </span>id = host.fetch.next_id;
+<a href=#197 id=197 data-nosnippet>197</a>            host.fetch.requests.push(JsFetchRequest {
 <a href=#198 id=198 data-nosnippet>198</a>                id,
 <a href=#199 id=199 data-nosnippet>199</a>                url: url.to_string(),
 <a href=#200 id=200 data-nosnippet>200</a>                method: <span class="string">"GET"</span>.into(),

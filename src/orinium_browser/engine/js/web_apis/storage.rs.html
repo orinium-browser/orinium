@@ -58,9 +58,9 @@
 <a href=#58 id=58 data-nosnippet>58</a>    <span class="kw">let </span>kind = storage_kind(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
 <a href=#59 id=59 data-nosnippet>59</a>    <span class="kw">let </span>length = with_host(vm, |host| {
 <a href=#60 id=60 data-nosnippet>60</a>        <span class="kw">if </span>kind == <span class="string">"local" </span>{
-<a href=#61 id=61 data-nosnippet>61</a>            host.local_storage.len()
+<a href=#61 id=61 data-nosnippet>61</a>            host.storage.local.len()
 <a href=#62 id=62 data-nosnippet>62</a>        } <span class="kw">else </span>{
-<a href=#63 id=63 data-nosnippet>63</a>            host.session_storage.len()
+<a href=#63 id=63 data-nosnippet>63</a>            host.storage.session.len()
 <a href=#64 id=64 data-nosnippet>64</a>        }
 <a href=#65 id=65 data-nosnippet>65</a>    })
 <a href=#66 id=66 data-nosnippet>66</a>    .unwrap_or(<span class="number">0</span>);
@@ -72,9 +72,9 @@
 <a href=#72 id=72 data-nosnippet>72</a>    <span class="kw">let </span>key = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
 <a href=#73 id=73 data-nosnippet>73</a>    <span class="kw">let </span>value = with_host(vm, |host| {
 <a href=#74 id=74 data-nosnippet>74</a>        <span class="kw">let </span>storage = <span class="kw">if </span>kind == <span class="string">"local" </span>{
-<a href=#75 id=75 data-nosnippet>75</a>            <span class="kw-2">&amp;</span>host.local_storage
+<a href=#75 id=75 data-nosnippet>75</a>            <span class="kw-2">&amp;</span>host.storage.local
 <a href=#76 id=76 data-nosnippet>76</a>        } <span class="kw">else </span>{
-<a href=#77 id=77 data-nosnippet>77</a>            <span class="kw-2">&amp;</span>host.session_storage
+<a href=#77 id=77 data-nosnippet>77</a>            <span class="kw-2">&amp;</span>host.storage.session
 <a href=#78 id=78 data-nosnippet>78</a>        };
 <a href=#79 id=79 data-nosnippet>79</a>        storage.get(<span class="kw-2">&amp;</span>key).cloned()
 <a href=#80 id=80 data-nosnippet>80</a>    })
@@ -88,9 +88,9 @@
 <a href=#88 id=88 data-nosnippet>88</a>    <span class="kw">let </span>value = args.get(<span class="number">2</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
 <a href=#89 id=89 data-nosnippet>89</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
 <a href=#90 id=90 data-nosnippet>90</a>        <span class="kw">let </span>storage = <span class="kw">if </span>kind == <span class="string">"local" </span>{
-<a href=#91 id=91 data-nosnippet>91</a>            <span class="kw-2">&amp;mut </span>host.local_storage
+<a href=#91 id=91 data-nosnippet>91</a>            <span class="kw-2">&amp;mut </span>host.storage.local
 <a href=#92 id=92 data-nosnippet>92</a>        } <span class="kw">else </span>{
-<a href=#93 id=93 data-nosnippet>93</a>            <span class="kw-2">&amp;mut </span>host.session_storage
+<a href=#93 id=93 data-nosnippet>93</a>            <span class="kw-2">&amp;mut </span>host.storage.session
 <a href=#94 id=94 data-nosnippet>94</a>        };
 <a href=#95 id=95 data-nosnippet>95</a>        storage.insert(key, value);
 <a href=#96 id=96 data-nosnippet>96</a>    });
@@ -102,9 +102,9 @@
 <a href=#102 id=102 data-nosnippet>102</a>    <span class="kw">let </span>key = args.get(<span class="number">1</span>).unwrap_or(<span class="kw-2">&amp;</span>JSValue::undefined()).to_string();
 <a href=#103 id=103 data-nosnippet>103</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
 <a href=#104 id=104 data-nosnippet>104</a>        <span class="kw">let </span>storage = <span class="kw">if </span>kind == <span class="string">"local" </span>{
-<a href=#105 id=105 data-nosnippet>105</a>            <span class="kw-2">&amp;mut </span>host.local_storage
+<a href=#105 id=105 data-nosnippet>105</a>            <span class="kw-2">&amp;mut </span>host.storage.local
 <a href=#106 id=106 data-nosnippet>106</a>        } <span class="kw">else </span>{
-<a href=#107 id=107 data-nosnippet>107</a>            <span class="kw-2">&amp;mut </span>host.session_storage
+<a href=#107 id=107 data-nosnippet>107</a>            <span class="kw-2">&amp;mut </span>host.storage.session
 <a href=#108 id=108 data-nosnippet>108</a>        };
 <a href=#109 id=109 data-nosnippet>109</a>        storage.remove(<span class="kw-2">&amp;</span>key);
 <a href=#110 id=110 data-nosnippet>110</a>    });
@@ -115,9 +115,9 @@
 <a href=#115 id=115 data-nosnippet>115</a>    <span class="kw">let </span>kind = storage_kind(<span class="kw-2">&amp;</span>args)<span class="question-mark">?</span>;
 <a href=#116 id=116 data-nosnippet>116</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
 <a href=#117 id=117 data-nosnippet>117</a>        <span class="kw">if </span>kind == <span class="string">"local" </span>{
-<a href=#118 id=118 data-nosnippet>118</a>            host.local_storage.clear();
+<a href=#118 id=118 data-nosnippet>118</a>            host.storage.local.clear();
 <a href=#119 id=119 data-nosnippet>119</a>        } <span class="kw">else </span>{
-<a href=#120 id=120 data-nosnippet>120</a>            host.session_storage.clear();
+<a href=#120 id=120 data-nosnippet>120</a>            host.storage.session.clear();
 <a href=#121 id=121 data-nosnippet>121</a>        }
 <a href=#122 id=122 data-nosnippet>122</a>    });
 <a href=#123 id=123 data-nosnippet>123</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
@@ -131,9 +131,9 @@
 <a href=#131 id=131 data-nosnippet>131</a>    }
 <a href=#132 id=132 data-nosnippet>132</a>    <span class="kw">let </span>value = with_host(vm, |host| {
 <a href=#133 id=133 data-nosnippet>133</a>        <span class="kw">let </span>storage = <span class="kw">if </span>kind == <span class="string">"local" </span>{
-<a href=#134 id=134 data-nosnippet>134</a>            <span class="kw-2">&amp;</span>host.local_storage
+<a href=#134 id=134 data-nosnippet>134</a>            <span class="kw-2">&amp;</span>host.storage.local
 <a href=#135 id=135 data-nosnippet>135</a>        } <span class="kw">else </span>{
-<a href=#136 id=136 data-nosnippet>136</a>            <span class="kw-2">&amp;</span>host.session_storage
+<a href=#136 id=136 data-nosnippet>136</a>            <span class="kw-2">&amp;</span>host.storage.session
 <a href=#137 id=137 data-nosnippet>137</a>        };
 <a href=#138 id=138 data-nosnippet>138</a>        <span class="kw">let </span><span class="kw-2">mut </span>keys: Vec&lt;<span class="kw">_</span>&gt; = storage.keys().cloned().collect();
 <a href=#139 id=139 data-nosnippet>139</a>        keys.sort();

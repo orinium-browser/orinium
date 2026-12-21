@@ -408,190 +408,191 @@
 <a href=#408 id=408 data-nosnippet>408</a>    <span class="kw">let </span>rejections: Vec&lt;JSValue&gt; = with_host_mut(vm, |host| {
 <a href=#409 id=409 data-nosnippet>409</a>        <span class="kw">let </span><span class="kw-2">mut </span>rejections = Vec::new();
 <a href=#410 id=410 data-nosnippet>410</a>        <span class="kw">let </span><span class="kw-2">mut </span>remaining = Vec::new();
-<a href=#411 id=411 data-nosnippet>411</a>        <span class="kw">let </span>requests = std::mem::take(<span class="kw-2">&amp;mut </span>host.fetch_requests);
+<a href=#411 id=411 data-nosnippet>411</a>        <span class="kw">let </span>requests = std::mem::take(<span class="kw-2">&amp;mut </span>host.fetch.requests);
 <a href=#412 id=412 data-nosnippet>412</a>        <span class="kw">for </span>request <span class="kw">in </span>requests {
 <a href=#413 id=413 data-nosnippet>413</a>            <span class="kw">let </span>registered = host
-<a href=#414 id=414 data-nosnippet>414</a>                .fetch_signals
-<a href=#415 id=415 data-nosnippet>415</a>                .get(<span class="kw-2">&amp;</span>request.id)
-<a href=#416 id=416 data-nosnippet>416</a>                .is_some_and(|candidate| Rc::ptr_eq(candidate, signal));
-<a href=#417 id=417 data-nosnippet>417</a>            <span class="kw">if </span>registered {
-<a href=#418 id=418 data-nosnippet>418</a>                host.fetch_signals.remove(<span class="kw-2">&amp;</span>request.id);
-<a href=#419 id=419 data-nosnippet>419</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(capability) = host.fetch_capabilities.remove(<span class="kw-2">&amp;</span>request.id) {
-<a href=#420 id=420 data-nosnippet>420</a>                    rejections.push(capability.reject);
-<a href=#421 id=421 data-nosnippet>421</a>                }
-<a href=#422 id=422 data-nosnippet>422</a>            } <span class="kw">else </span>{
-<a href=#423 id=423 data-nosnippet>423</a>                remaining.push(request);
-<a href=#424 id=424 data-nosnippet>424</a>            }
-<a href=#425 id=425 data-nosnippet>425</a>        }
-<a href=#426 id=426 data-nosnippet>426</a>        host.fetch_requests = remaining;
-<a href=#427 id=427 data-nosnippet>427</a>        rejections
-<a href=#428 id=428 data-nosnippet>428</a>    })
-<a href=#429 id=429 data-nosnippet>429</a>    .unwrap_or_default();
-<a href=#430 id=430 data-nosnippet>430</a>    <span class="kw">for </span>reject <span class="kw">in </span>rejections {
-<a href=#431 id=431 data-nosnippet>431</a>        <span class="kw">if </span>is_callable(<span class="kw-2">&amp;</span>reject) {
-<a href=#432 id=432 data-nosnippet>432</a>            <span class="kw">let _ </span>= vm.call(reject, JSValue::undefined(), <span class="macro">vec!</span>[reason.clone()]);
-<a href=#433 id=433 data-nosnippet>433</a>        }
-<a href=#434 id=434 data-nosnippet>434</a>    }
-<a href=#435 id=435 data-nosnippet>435</a>}
-<a href=#436 id=436 data-nosnippet>436</a>
-<a href=#437 id=437 data-nosnippet>437</a><span class="doccomment">/// `AbortSignal.abort(reason?)` — returns an already-aborted signal.
-<a href=#438 id=438 data-nosnippet>438</a></span><span class="kw">fn </span>signal_static_abort(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#439 id=439 data-nosnippet>439</a>    <span class="kw">let </span>reason = <span class="kw">match </span>args.get(<span class="number">1</span>) {
-<a href=#440 id=440 data-nosnippet>440</a>        <span class="prelude-val">Some</span>(value) <span class="kw">if </span>!value.is_undefined() =&gt; value.clone(),
-<a href=#441 id=441 data-nosnippet>441</a>        <span class="kw">_ </span>=&gt; abort_error_value(),
-<a href=#442 id=442 data-nosnippet>442</a>    };
-<a href=#443 id=443 data-nosnippet>443</a>    <span class="prelude-val">Ok</span>(JSValue::from_object(make_signal(vm, <span class="bool-val">true</span>, reason)))
-<a href=#444 id=444 data-nosnippet>444</a>}
-<a href=#445 id=445 data-nosnippet>445</a>
-<a href=#446 id=446 data-nosnippet>446</a><span class="doccomment">/// `AbortSignal.timeout(ms)` — returns a signal that aborts with a
-<a href=#447 id=447 data-nosnippet>447</a>/// `TimeoutError` after the delay (implemented as a plain timer; the timer
-<a href=#448 id=448 data-nosnippet>448</a>/// callback aborts the signal object held in a closure-captured slot).
-<a href=#449 id=449 data-nosnippet>449</a></span><span class="kw">fn </span>signal_static_timeout(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#450 id=450 data-nosnippet>450</a>    <span class="kw">let </span>milliseconds = args.get(<span class="number">1</span>).map(JSValue::to_number).unwrap_or(<span class="number">0.0</span>);
-<a href=#451 id=451 data-nosnippet>451</a>    <span class="kw">let </span>signal = make_signal(vm, <span class="bool-val">false</span>, JSValue::undefined());
-<a href=#452 id=452 data-nosnippet>452</a>    <span class="kw">let </span>signal_value = JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>signal));
-<a href=#453 id=453 data-nosnippet>453</a>    <span class="kw">let </span>callback = JSValue::from_native_function(timeout_abort_callback);
-<a href=#454 id=454 data-nosnippet>454</a>    <span class="kw">let </span>bound =
-<a href=#455 id=455 data-nosnippet>455</a>        JSValue::from_bound_function(BoundFunctionData::new(callback, signal_value, Vec::new()));
-<a href=#456 id=456 data-nosnippet>456</a>    <span class="kw">let </span>set_timeout = vm.global_object.borrow().get(<span class="string">"setTimeout"</span>);
-<a href=#457 id=457 data-nosnippet>457</a>    <span class="kw">let _ </span>= vm.call(
-<a href=#458 id=458 data-nosnippet>458</a>        set_timeout,
-<a href=#459 id=459 data-nosnippet>459</a>        JSValue::undefined(),
-<a href=#460 id=460 data-nosnippet>460</a>        <span class="macro">vec!</span>[bound, JSValue::from_number(milliseconds)],
-<a href=#461 id=461 data-nosnippet>461</a>    );
-<a href=#462 id=462 data-nosnippet>462</a>    <span class="prelude-val">Ok</span>(JSValue::from_object(signal))
-<a href=#463 id=463 data-nosnippet>463</a>}
-<a href=#464 id=464 data-nosnippet>464</a>
-<a href=#465 id=465 data-nosnippet>465</a><span class="doccomment">/// Timer callback for `AbortSignal.timeout`: aborts the bound signal with a
-<a href=#466 id=466 data-nosnippet>466</a>/// `TimeoutError` reason.
-<a href=#467 id=467 data-nosnippet>467</a></span><span class="kw">fn </span>timeout_abort_callback(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#468 id=468 data-nosnippet>468</a>    <span class="kw">let </span>signal = <span class="kw">match </span>args.first().and_then(JSValue::as_object) {
-<a href=#469 id=469 data-nosnippet>469</a>        <span class="prelude-val">Some</span>(signal) <span class="kw">if </span>signal.borrow().get(ABORT_SIGNAL_MARKER).as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>) =&gt; {
-<a href=#470 id=470 data-nosnippet>470</a>            signal
-<a href=#471 id=471 data-nosnippet>471</a>        }
-<a href=#472 id=472 data-nosnippet>472</a>        <span class="kw">_ </span>=&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined()),
-<a href=#473 id=473 data-nosnippet>473</a>    };
-<a href=#474 id=474 data-nosnippet>474</a>    <span class="kw">let </span><span class="kw-2">mut </span>error = JSObject::new();
-<a href=#475 id=475 data-nosnippet>475</a>    error.define_property(
-<a href=#476 id=476 data-nosnippet>476</a>        <span class="string">"name"</span>.to_string(),
-<a href=#477 id=477 data-nosnippet>477</a>        Property::read_only(JSValue::from_string(<span class="string">"TimeoutError"</span>.to_string())),
-<a href=#478 id=478 data-nosnippet>478</a>    );
-<a href=#479 id=479 data-nosnippet>479</a>    error.define_property(
-<a href=#480 id=480 data-nosnippet>480</a>        <span class="string">"message"</span>.to_string(),
-<a href=#481 id=481 data-nosnippet>481</a>        Property::read_only(JSValue::from_string(<span class="string">"The operation timed out."</span>.to_string())),
-<a href=#482 id=482 data-nosnippet>482</a>    );
-<a href=#483 id=483 data-nosnippet>483</a>    <span class="kw">let </span>reason = JSValue::from_object(Rc::new(RefCell::new(error)));
-<a href=#484 id=484 data-nosnippet>484</a>    abort_signal_now(vm, <span class="kw-2">&amp;</span>signal, reason);
-<a href=#485 id=485 data-nosnippet>485</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#486 id=486 data-nosnippet>486</a>}
-<a href=#487 id=487 data-nosnippet>487</a>
-<a href=#488 id=488 data-nosnippet>488</a><span class="doccomment">/// `AbortSignal.any(signals)` — a signal that aborts when any input aborts.
-<a href=#489 id=489 data-nosnippet>489</a>/// Inputs are inspected for their current state; live propagation across
-<a href=#490 id=490 data-nosnippet>490</a>/// independent signals is registered through their listener lists.
-<a href=#491 id=491 data-nosnippet>491</a></span><span class="kw">fn </span>signal_static_any(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#492 id=492 data-nosnippet>492</a>    <span class="kw">let </span>inputs = args.get(<span class="number">1</span>).and_then(JSValue::as_object);
-<a href=#493 id=493 data-nosnippet>493</a>    <span class="kw">let </span>length = inputs
-<a href=#494 id=494 data-nosnippet>494</a>        .as_ref()
-<a href=#495 id=495 data-nosnippet>495</a>        .map(|object| object.borrow().get(<span class="string">"length"</span>).to_number().max(<span class="number">0.0</span>) <span class="kw">as </span>usize)
-<a href=#496 id=496 data-nosnippet>496</a>        .unwrap_or(<span class="number">0</span>);
-<a href=#497 id=497 data-nosnippet>497</a>    <span class="kw">let </span>combined = make_signal(vm, <span class="bool-val">false</span>, JSValue::undefined());
-<a href=#498 id=498 data-nosnippet>498</a>    <span class="kw">for </span>index <span class="kw">in </span><span class="number">0</span>..length {
-<a href=#499 id=499 data-nosnippet>499</a>        <span class="kw">let </span>value = inputs
-<a href=#500 id=500 data-nosnippet>500</a>            .as_ref()
-<a href=#501 id=501 data-nosnippet>501</a>            .map(|object| object.borrow().get(<span class="kw-2">&amp;</span>index.to_string()))
-<a href=#502 id=502 data-nosnippet>502</a>            .unwrap_or(JSValue::undefined());
-<a href=#503 id=503 data-nosnippet>503</a>        <span class="kw">let </span><span class="prelude-val">Ok</span>(input) = signal_receiver(<span class="kw-2">&amp;</span>[value]) <span class="kw">else </span>{
-<a href=#504 id=504 data-nosnippet>504</a>            <span class="kw">continue</span>;
-<a href=#505 id=505 data-nosnippet>505</a>        };
-<a href=#506 id=506 data-nosnippet>506</a>        <span class="kw">let </span>aborted = input.borrow().get(ABORTED).as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>);
-<a href=#507 id=507 data-nosnippet>507</a>        <span class="kw">if </span>aborted {
-<a href=#508 id=508 data-nosnippet>508</a>            <span class="kw">let </span>reason = input.borrow().get(ABORT_REASON);
-<a href=#509 id=509 data-nosnippet>509</a>            combined
-<a href=#510 id=510 data-nosnippet>510</a>                .borrow_mut()
-<a href=#511 id=511 data-nosnippet>511</a>                .set(ABORTED.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
-<a href=#512 id=512 data-nosnippet>512</a>            combined.borrow_mut().set(ABORT_REASON.to_string(), reason);
-<a href=#513 id=513 data-nosnippet>513</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::from_object(combined));
-<a href=#514 id=514 data-nosnippet>514</a>        }
-<a href=#515 id=515 data-nosnippet>515</a>        <span class="comment">// Register a forwarding listener on the input signal.
-<a href=#516 id=516 data-nosnippet>516</a>        </span><span class="kw">let </span>forward = JSValue::from_native_function(any_forward_callback);
-<a href=#517 id=517 data-nosnippet>517</a>        <span class="kw">let </span>bound = JSValue::from_bound_function(BoundFunctionData::new(
-<a href=#518 id=518 data-nosnippet>518</a>            forward,
-<a href=#519 id=519 data-nosnippet>519</a>            JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>combined)),
-<a href=#520 id=520 data-nosnippet>520</a>            Vec::new(),
-<a href=#521 id=521 data-nosnippet>521</a>        ));
-<a href=#522 id=522 data-nosnippet>522</a>        <span class="kw">let _ </span>= vm.call(
-<a href=#523 id=523 data-nosnippet>523</a>            JSValue::from_native_function(signal_add_event_listener),
-<a href=#524 id=524 data-nosnippet>524</a>            JSValue::from_object(input),
-<a href=#525 id=525 data-nosnippet>525</a>            <span class="macro">vec!</span>[
-<a href=#526 id=526 data-nosnippet>526</a>                JSValue::undefined(),
-<a href=#527 id=527 data-nosnippet>527</a>                JSValue::from_string(<span class="string">"abort"</span>.to_string()),
-<a href=#528 id=528 data-nosnippet>528</a>                bound,
-<a href=#529 id=529 data-nosnippet>529</a>            ],
-<a href=#530 id=530 data-nosnippet>530</a>        );
-<a href=#531 id=531 data-nosnippet>531</a>    }
-<a href=#532 id=532 data-nosnippet>532</a>    <span class="prelude-val">Ok</span>(JSValue::from_object(combined))
-<a href=#533 id=533 data-nosnippet>533</a>}
-<a href=#534 id=534 data-nosnippet>534</a>
-<a href=#535 id=535 data-nosnippet>535</a><span class="doccomment">/// Forwarding listener for `AbortSignal.any`: copies the abort state onto the
-<a href=#536 id=536 data-nosnippet>536</a>/// bound combined signal and dispatches its listeners.
-<a href=#537 id=537 data-nosnippet>537</a></span><span class="kw">fn </span>any_forward_callback(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#538 id=538 data-nosnippet>538</a>    <span class="kw">let </span>combined = <span class="kw">match </span>args.first().and_then(JSValue::as_object) {
-<a href=#539 id=539 data-nosnippet>539</a>        <span class="prelude-val">Some</span>(combined) =&gt; combined,
-<a href=#540 id=540 data-nosnippet>540</a>        <span class="prelude-val">None </span>=&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined()),
-<a href=#541 id=541 data-nosnippet>541</a>    };
-<a href=#542 id=542 data-nosnippet>542</a>    <span class="kw">let </span>event = args.get(<span class="number">2</span>).cloned().unwrap_or(JSValue::undefined());
-<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">let </span>reason = event
-<a href=#544 id=544 data-nosnippet>544</a>        .as_object()
-<a href=#545 id=545 data-nosnippet>545</a>        .map(|object| object.borrow().get(<span class="string">"detail"</span>))
-<a href=#546 id=546 data-nosnippet>546</a>        .filter(|value| value.kind() != JsValueKind::Undefined)
-<a href=#547 id=547 data-nosnippet>547</a>        .unwrap_or_else(abort_error_value);
-<a href=#548 id=548 data-nosnippet>548</a>    abort_signal_now(vm, <span class="kw-2">&amp;</span>combined, reason);
-<a href=#549 id=549 data-nosnippet>549</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#550 id=550 data-nosnippet>550</a>}
-<a href=#551 id=551 data-nosnippet>551</a>
-<a href=#552 id=552 data-nosnippet>552</a><span class="doccomment">/// Returns `true` when `signal` is an aborted `AbortSignal`.
-<a href=#553 id=553 data-nosnippet>553</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>signal_is_aborted(signal: <span class="kw-2">&amp;</span>JSValue) -&gt; bool {
-<a href=#554 id=554 data-nosnippet>554</a>    signal
-<a href=#555 id=555 data-nosnippet>555</a>        .as_object()
-<a href=#556 id=556 data-nosnippet>556</a>        .map(|object| {
-<a href=#557 id=557 data-nosnippet>557</a>            object.borrow().get(ABORT_SIGNAL_MARKER).as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>)
-<a href=#558 id=558 data-nosnippet>558</a>                &amp;&amp; object.borrow().get(ABORTED).as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>)
-<a href=#559 id=559 data-nosnippet>559</a>        })
-<a href=#560 id=560 data-nosnippet>560</a>        .unwrap_or(<span class="bool-val">false</span>)
-<a href=#561 id=561 data-nosnippet>561</a>}
-<a href=#562 id=562 data-nosnippet>562</a>
-<a href=#563 id=563 data-nosnippet>563</a><span class="doccomment">/// The reason an aborted signal carries, for fetch rejections.
-<a href=#564 id=564 data-nosnippet>564</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>signal_abort_reason(signal: <span class="kw-2">&amp;</span>JSValue) -&gt; JSValue {
-<a href=#565 id=565 data-nosnippet>565</a>    signal
-<a href=#566 id=566 data-nosnippet>566</a>        .as_object()
-<a href=#567 id=567 data-nosnippet>567</a>        .map(|object| object.borrow().get(ABORT_REASON))
-<a href=#568 id=568 data-nosnippet>568</a>        .unwrap_or_else(abort_error_value)
-<a href=#569 id=569 data-nosnippet>569</a>}
-<a href=#570 id=570 data-nosnippet>570</a>
-<a href=#571 id=571 data-nosnippet>571</a><span class="doccomment">/// Marks `signal` as aborted with `reason`, dispatches its `abort` listeners
-<a href=#572 id=572 data-nosnippet>572</a>/// synchronously, and rejects pending fetches. Shared by `controller.abort()`
-<a href=#573 id=573 data-nosnippet>573</a>/// and timers.
-<a href=#574 id=574 data-nosnippet>574</a></span><span class="kw">fn </span>abort_signal_now(vm: <span class="kw-2">&amp;mut </span>VM, signal: <span class="kw-2">&amp;</span>Rc&lt;RefCell&lt;JSObject&gt;&gt;, reason: JSValue) {
-<a href=#575 id=575 data-nosnippet>575</a>    <span class="kw">if </span>signal.borrow().get(ABORTED).as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>) {
-<a href=#576 id=576 data-nosnippet>576</a>        <span class="kw">return</span>;
-<a href=#577 id=577 data-nosnippet>577</a>    }
-<a href=#578 id=578 data-nosnippet>578</a>    signal
-<a href=#579 id=579 data-nosnippet>579</a>        .borrow_mut()
-<a href=#580 id=580 data-nosnippet>580</a>        .set(ABORTED.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
-<a href=#581 id=581 data-nosnippet>581</a>    signal
-<a href=#582 id=582 data-nosnippet>582</a>        .borrow_mut()
-<a href=#583 id=583 data-nosnippet>583</a>        .set(ABORT_REASON.to_string(), reason.clone());
-<a href=#584 id=584 data-nosnippet>584</a>    <span class="kw">let </span>listeners = signal.borrow().get(ABORT_LISTENERS);
-<a href=#585 id=585 data-nosnippet>585</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(listeners) = listeners.as_object() {
-<a href=#586 id=586 data-nosnippet>586</a>        <span class="kw">let </span>keys = listeners.borrow().keys();
-<a href=#587 id=587 data-nosnippet>587</a>        <span class="kw">for </span>key <span class="kw">in </span>keys {
-<a href=#588 id=588 data-nosnippet>588</a>            <span class="kw">let </span>listener = listeners.borrow().get(<span class="kw-2">&amp;</span>key);
-<a href=#589 id=589 data-nosnippet>589</a>            <span class="kw">if </span>is_callable(<span class="kw-2">&amp;</span>listener) {
-<a href=#590 id=590 data-nosnippet>590</a>                <span class="kw">let </span>event = make_abort_event(<span class="kw-2">&amp;</span>reason);
-<a href=#591 id=591 data-nosnippet>591</a>                <span class="kw">let _ </span>= vm.call(listener, JSValue::undefined(), <span class="macro">vec!</span>[event]);
-<a href=#592 id=592 data-nosnippet>592</a>            }
-<a href=#593 id=593 data-nosnippet>593</a>        }
-<a href=#594 id=594 data-nosnippet>594</a>    }
-<a href=#595 id=595 data-nosnippet>595</a>    abort_registered_fetches(vm, signal);
-<a href=#596 id=596 data-nosnippet>596</a>}
+<a href=#414 id=414 data-nosnippet>414</a>                .fetch
+<a href=#415 id=415 data-nosnippet>415</a>                .signals
+<a href=#416 id=416 data-nosnippet>416</a>                .get(<span class="kw-2">&amp;</span>request.id)
+<a href=#417 id=417 data-nosnippet>417</a>                .is_some_and(|candidate| Rc::ptr_eq(candidate, signal));
+<a href=#418 id=418 data-nosnippet>418</a>            <span class="kw">if </span>registered {
+<a href=#419 id=419 data-nosnippet>419</a>                host.fetch.signals.remove(<span class="kw-2">&amp;</span>request.id);
+<a href=#420 id=420 data-nosnippet>420</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(capability) = host.fetch.capabilities.remove(<span class="kw-2">&amp;</span>request.id) {
+<a href=#421 id=421 data-nosnippet>421</a>                    rejections.push(capability.reject);
+<a href=#422 id=422 data-nosnippet>422</a>                }
+<a href=#423 id=423 data-nosnippet>423</a>            } <span class="kw">else </span>{
+<a href=#424 id=424 data-nosnippet>424</a>                remaining.push(request);
+<a href=#425 id=425 data-nosnippet>425</a>            }
+<a href=#426 id=426 data-nosnippet>426</a>        }
+<a href=#427 id=427 data-nosnippet>427</a>        host.fetch.requests = remaining;
+<a href=#428 id=428 data-nosnippet>428</a>        rejections
+<a href=#429 id=429 data-nosnippet>429</a>    })
+<a href=#430 id=430 data-nosnippet>430</a>    .unwrap_or_default();
+<a href=#431 id=431 data-nosnippet>431</a>    <span class="kw">for </span>reject <span class="kw">in </span>rejections {
+<a href=#432 id=432 data-nosnippet>432</a>        <span class="kw">if </span>is_callable(<span class="kw-2">&amp;</span>reject) {
+<a href=#433 id=433 data-nosnippet>433</a>            <span class="kw">let _ </span>= vm.call(reject, JSValue::undefined(), <span class="macro">vec!</span>[reason.clone()]);
+<a href=#434 id=434 data-nosnippet>434</a>        }
+<a href=#435 id=435 data-nosnippet>435</a>    }
+<a href=#436 id=436 data-nosnippet>436</a>}
+<a href=#437 id=437 data-nosnippet>437</a>
+<a href=#438 id=438 data-nosnippet>438</a><span class="doccomment">/// `AbortSignal.abort(reason?)` — returns an already-aborted signal.
+<a href=#439 id=439 data-nosnippet>439</a></span><span class="kw">fn </span>signal_static_abort(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#440 id=440 data-nosnippet>440</a>    <span class="kw">let </span>reason = <span class="kw">match </span>args.get(<span class="number">1</span>) {
+<a href=#441 id=441 data-nosnippet>441</a>        <span class="prelude-val">Some</span>(value) <span class="kw">if </span>!value.is_undefined() =&gt; value.clone(),
+<a href=#442 id=442 data-nosnippet>442</a>        <span class="kw">_ </span>=&gt; abort_error_value(),
+<a href=#443 id=443 data-nosnippet>443</a>    };
+<a href=#444 id=444 data-nosnippet>444</a>    <span class="prelude-val">Ok</span>(JSValue::from_object(make_signal(vm, <span class="bool-val">true</span>, reason)))
+<a href=#445 id=445 data-nosnippet>445</a>}
+<a href=#446 id=446 data-nosnippet>446</a>
+<a href=#447 id=447 data-nosnippet>447</a><span class="doccomment">/// `AbortSignal.timeout(ms)` — returns a signal that aborts with a
+<a href=#448 id=448 data-nosnippet>448</a>/// `TimeoutError` after the delay (implemented as a plain timer; the timer
+<a href=#449 id=449 data-nosnippet>449</a>/// callback aborts the signal object held in a closure-captured slot).
+<a href=#450 id=450 data-nosnippet>450</a></span><span class="kw">fn </span>signal_static_timeout(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#451 id=451 data-nosnippet>451</a>    <span class="kw">let </span>milliseconds = args.get(<span class="number">1</span>).map(JSValue::to_number).unwrap_or(<span class="number">0.0</span>);
+<a href=#452 id=452 data-nosnippet>452</a>    <span class="kw">let </span>signal = make_signal(vm, <span class="bool-val">false</span>, JSValue::undefined());
+<a href=#453 id=453 data-nosnippet>453</a>    <span class="kw">let </span>signal_value = JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>signal));
+<a href=#454 id=454 data-nosnippet>454</a>    <span class="kw">let </span>callback = JSValue::from_native_function(timeout_abort_callback);
+<a href=#455 id=455 data-nosnippet>455</a>    <span class="kw">let </span>bound =
+<a href=#456 id=456 data-nosnippet>456</a>        JSValue::from_bound_function(BoundFunctionData::new(callback, signal_value, Vec::new()));
+<a href=#457 id=457 data-nosnippet>457</a>    <span class="kw">let </span>set_timeout = vm.global_object.borrow().get(<span class="string">"setTimeout"</span>);
+<a href=#458 id=458 data-nosnippet>458</a>    <span class="kw">let _ </span>= vm.call(
+<a href=#459 id=459 data-nosnippet>459</a>        set_timeout,
+<a href=#460 id=460 data-nosnippet>460</a>        JSValue::undefined(),
+<a href=#461 id=461 data-nosnippet>461</a>        <span class="macro">vec!</span>[bound, JSValue::from_number(milliseconds)],
+<a href=#462 id=462 data-nosnippet>462</a>    );
+<a href=#463 id=463 data-nosnippet>463</a>    <span class="prelude-val">Ok</span>(JSValue::from_object(signal))
+<a href=#464 id=464 data-nosnippet>464</a>}
+<a href=#465 id=465 data-nosnippet>465</a>
+<a href=#466 id=466 data-nosnippet>466</a><span class="doccomment">/// Timer callback for `AbortSignal.timeout`: aborts the bound signal with a
+<a href=#467 id=467 data-nosnippet>467</a>/// `TimeoutError` reason.
+<a href=#468 id=468 data-nosnippet>468</a></span><span class="kw">fn </span>timeout_abort_callback(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#469 id=469 data-nosnippet>469</a>    <span class="kw">let </span>signal = <span class="kw">match </span>args.first().and_then(JSValue::as_object) {
+<a href=#470 id=470 data-nosnippet>470</a>        <span class="prelude-val">Some</span>(signal) <span class="kw">if </span>signal.borrow().get(ABORT_SIGNAL_MARKER).as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>) =&gt; {
+<a href=#471 id=471 data-nosnippet>471</a>            signal
+<a href=#472 id=472 data-nosnippet>472</a>        }
+<a href=#473 id=473 data-nosnippet>473</a>        <span class="kw">_ </span>=&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined()),
+<a href=#474 id=474 data-nosnippet>474</a>    };
+<a href=#475 id=475 data-nosnippet>475</a>    <span class="kw">let </span><span class="kw-2">mut </span>error = JSObject::new();
+<a href=#476 id=476 data-nosnippet>476</a>    error.define_property(
+<a href=#477 id=477 data-nosnippet>477</a>        <span class="string">"name"</span>.to_string(),
+<a href=#478 id=478 data-nosnippet>478</a>        Property::read_only(JSValue::from_string(<span class="string">"TimeoutError"</span>.to_string())),
+<a href=#479 id=479 data-nosnippet>479</a>    );
+<a href=#480 id=480 data-nosnippet>480</a>    error.define_property(
+<a href=#481 id=481 data-nosnippet>481</a>        <span class="string">"message"</span>.to_string(),
+<a href=#482 id=482 data-nosnippet>482</a>        Property::read_only(JSValue::from_string(<span class="string">"The operation timed out."</span>.to_string())),
+<a href=#483 id=483 data-nosnippet>483</a>    );
+<a href=#484 id=484 data-nosnippet>484</a>    <span class="kw">let </span>reason = JSValue::from_object(Rc::new(RefCell::new(error)));
+<a href=#485 id=485 data-nosnippet>485</a>    abort_signal_now(vm, <span class="kw-2">&amp;</span>signal, reason);
+<a href=#486 id=486 data-nosnippet>486</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#487 id=487 data-nosnippet>487</a>}
+<a href=#488 id=488 data-nosnippet>488</a>
+<a href=#489 id=489 data-nosnippet>489</a><span class="doccomment">/// `AbortSignal.any(signals)` — a signal that aborts when any input aborts.
+<a href=#490 id=490 data-nosnippet>490</a>/// Inputs are inspected for their current state; live propagation across
+<a href=#491 id=491 data-nosnippet>491</a>/// independent signals is registered through their listener lists.
+<a href=#492 id=492 data-nosnippet>492</a></span><span class="kw">fn </span>signal_static_any(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#493 id=493 data-nosnippet>493</a>    <span class="kw">let </span>inputs = args.get(<span class="number">1</span>).and_then(JSValue::as_object);
+<a href=#494 id=494 data-nosnippet>494</a>    <span class="kw">let </span>length = inputs
+<a href=#495 id=495 data-nosnippet>495</a>        .as_ref()
+<a href=#496 id=496 data-nosnippet>496</a>        .map(|object| object.borrow().get(<span class="string">"length"</span>).to_number().max(<span class="number">0.0</span>) <span class="kw">as </span>usize)
+<a href=#497 id=497 data-nosnippet>497</a>        .unwrap_or(<span class="number">0</span>);
+<a href=#498 id=498 data-nosnippet>498</a>    <span class="kw">let </span>combined = make_signal(vm, <span class="bool-val">false</span>, JSValue::undefined());
+<a href=#499 id=499 data-nosnippet>499</a>    <span class="kw">for </span>index <span class="kw">in </span><span class="number">0</span>..length {
+<a href=#500 id=500 data-nosnippet>500</a>        <span class="kw">let </span>value = inputs
+<a href=#501 id=501 data-nosnippet>501</a>            .as_ref()
+<a href=#502 id=502 data-nosnippet>502</a>            .map(|object| object.borrow().get(<span class="kw-2">&amp;</span>index.to_string()))
+<a href=#503 id=503 data-nosnippet>503</a>            .unwrap_or(JSValue::undefined());
+<a href=#504 id=504 data-nosnippet>504</a>        <span class="kw">let </span><span class="prelude-val">Ok</span>(input) = signal_receiver(<span class="kw-2">&amp;</span>[value]) <span class="kw">else </span>{
+<a href=#505 id=505 data-nosnippet>505</a>            <span class="kw">continue</span>;
+<a href=#506 id=506 data-nosnippet>506</a>        };
+<a href=#507 id=507 data-nosnippet>507</a>        <span class="kw">let </span>aborted = input.borrow().get(ABORTED).as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>);
+<a href=#508 id=508 data-nosnippet>508</a>        <span class="kw">if </span>aborted {
+<a href=#509 id=509 data-nosnippet>509</a>            <span class="kw">let </span>reason = input.borrow().get(ABORT_REASON);
+<a href=#510 id=510 data-nosnippet>510</a>            combined
+<a href=#511 id=511 data-nosnippet>511</a>                .borrow_mut()
+<a href=#512 id=512 data-nosnippet>512</a>                .set(ABORTED.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
+<a href=#513 id=513 data-nosnippet>513</a>            combined.borrow_mut().set(ABORT_REASON.to_string(), reason);
+<a href=#514 id=514 data-nosnippet>514</a>            <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::from_object(combined));
+<a href=#515 id=515 data-nosnippet>515</a>        }
+<a href=#516 id=516 data-nosnippet>516</a>        <span class="comment">// Register a forwarding listener on the input signal.
+<a href=#517 id=517 data-nosnippet>517</a>        </span><span class="kw">let </span>forward = JSValue::from_native_function(any_forward_callback);
+<a href=#518 id=518 data-nosnippet>518</a>        <span class="kw">let </span>bound = JSValue::from_bound_function(BoundFunctionData::new(
+<a href=#519 id=519 data-nosnippet>519</a>            forward,
+<a href=#520 id=520 data-nosnippet>520</a>            JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>combined)),
+<a href=#521 id=521 data-nosnippet>521</a>            Vec::new(),
+<a href=#522 id=522 data-nosnippet>522</a>        ));
+<a href=#523 id=523 data-nosnippet>523</a>        <span class="kw">let _ </span>= vm.call(
+<a href=#524 id=524 data-nosnippet>524</a>            JSValue::from_native_function(signal_add_event_listener),
+<a href=#525 id=525 data-nosnippet>525</a>            JSValue::from_object(input),
+<a href=#526 id=526 data-nosnippet>526</a>            <span class="macro">vec!</span>[
+<a href=#527 id=527 data-nosnippet>527</a>                JSValue::undefined(),
+<a href=#528 id=528 data-nosnippet>528</a>                JSValue::from_string(<span class="string">"abort"</span>.to_string()),
+<a href=#529 id=529 data-nosnippet>529</a>                bound,
+<a href=#530 id=530 data-nosnippet>530</a>            ],
+<a href=#531 id=531 data-nosnippet>531</a>        );
+<a href=#532 id=532 data-nosnippet>532</a>    }
+<a href=#533 id=533 data-nosnippet>533</a>    <span class="prelude-val">Ok</span>(JSValue::from_object(combined))
+<a href=#534 id=534 data-nosnippet>534</a>}
+<a href=#535 id=535 data-nosnippet>535</a>
+<a href=#536 id=536 data-nosnippet>536</a><span class="doccomment">/// Forwarding listener for `AbortSignal.any`: copies the abort state onto the
+<a href=#537 id=537 data-nosnippet>537</a>/// bound combined signal and dispatches its listeners.
+<a href=#538 id=538 data-nosnippet>538</a></span><span class="kw">fn </span>any_forward_callback(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#539 id=539 data-nosnippet>539</a>    <span class="kw">let </span>combined = <span class="kw">match </span>args.first().and_then(JSValue::as_object) {
+<a href=#540 id=540 data-nosnippet>540</a>        <span class="prelude-val">Some</span>(combined) =&gt; combined,
+<a href=#541 id=541 data-nosnippet>541</a>        <span class="prelude-val">None </span>=&gt; <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined()),
+<a href=#542 id=542 data-nosnippet>542</a>    };
+<a href=#543 id=543 data-nosnippet>543</a>    <span class="kw">let </span>event = args.get(<span class="number">2</span>).cloned().unwrap_or(JSValue::undefined());
+<a href=#544 id=544 data-nosnippet>544</a>    <span class="kw">let </span>reason = event
+<a href=#545 id=545 data-nosnippet>545</a>        .as_object()
+<a href=#546 id=546 data-nosnippet>546</a>        .map(|object| object.borrow().get(<span class="string">"detail"</span>))
+<a href=#547 id=547 data-nosnippet>547</a>        .filter(|value| value.kind() != JsValueKind::Undefined)
+<a href=#548 id=548 data-nosnippet>548</a>        .unwrap_or_else(abort_error_value);
+<a href=#549 id=549 data-nosnippet>549</a>    abort_signal_now(vm, <span class="kw-2">&amp;</span>combined, reason);
+<a href=#550 id=550 data-nosnippet>550</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#551 id=551 data-nosnippet>551</a>}
+<a href=#552 id=552 data-nosnippet>552</a>
+<a href=#553 id=553 data-nosnippet>553</a><span class="doccomment">/// Returns `true` when `signal` is an aborted `AbortSignal`.
+<a href=#554 id=554 data-nosnippet>554</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>signal_is_aborted(signal: <span class="kw-2">&amp;</span>JSValue) -&gt; bool {
+<a href=#555 id=555 data-nosnippet>555</a>    signal
+<a href=#556 id=556 data-nosnippet>556</a>        .as_object()
+<a href=#557 id=557 data-nosnippet>557</a>        .map(|object| {
+<a href=#558 id=558 data-nosnippet>558</a>            object.borrow().get(ABORT_SIGNAL_MARKER).as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>)
+<a href=#559 id=559 data-nosnippet>559</a>                &amp;&amp; object.borrow().get(ABORTED).as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>)
+<a href=#560 id=560 data-nosnippet>560</a>        })
+<a href=#561 id=561 data-nosnippet>561</a>        .unwrap_or(<span class="bool-val">false</span>)
+<a href=#562 id=562 data-nosnippet>562</a>}
+<a href=#563 id=563 data-nosnippet>563</a>
+<a href=#564 id=564 data-nosnippet>564</a><span class="doccomment">/// The reason an aborted signal carries, for fetch rejections.
+<a href=#565 id=565 data-nosnippet>565</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>signal_abort_reason(signal: <span class="kw-2">&amp;</span>JSValue) -&gt; JSValue {
+<a href=#566 id=566 data-nosnippet>566</a>    signal
+<a href=#567 id=567 data-nosnippet>567</a>        .as_object()
+<a href=#568 id=568 data-nosnippet>568</a>        .map(|object| object.borrow().get(ABORT_REASON))
+<a href=#569 id=569 data-nosnippet>569</a>        .unwrap_or_else(abort_error_value)
+<a href=#570 id=570 data-nosnippet>570</a>}
+<a href=#571 id=571 data-nosnippet>571</a>
+<a href=#572 id=572 data-nosnippet>572</a><span class="doccomment">/// Marks `signal` as aborted with `reason`, dispatches its `abort` listeners
+<a href=#573 id=573 data-nosnippet>573</a>/// synchronously, and rejects pending fetches. Shared by `controller.abort()`
+<a href=#574 id=574 data-nosnippet>574</a>/// and timers.
+<a href=#575 id=575 data-nosnippet>575</a></span><span class="kw">fn </span>abort_signal_now(vm: <span class="kw-2">&amp;mut </span>VM, signal: <span class="kw-2">&amp;</span>Rc&lt;RefCell&lt;JSObject&gt;&gt;, reason: JSValue) {
+<a href=#576 id=576 data-nosnippet>576</a>    <span class="kw">if </span>signal.borrow().get(ABORTED).as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>) {
+<a href=#577 id=577 data-nosnippet>577</a>        <span class="kw">return</span>;
+<a href=#578 id=578 data-nosnippet>578</a>    }
+<a href=#579 id=579 data-nosnippet>579</a>    signal
+<a href=#580 id=580 data-nosnippet>580</a>        .borrow_mut()
+<a href=#581 id=581 data-nosnippet>581</a>        .set(ABORTED.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
+<a href=#582 id=582 data-nosnippet>582</a>    signal
+<a href=#583 id=583 data-nosnippet>583</a>        .borrow_mut()
+<a href=#584 id=584 data-nosnippet>584</a>        .set(ABORT_REASON.to_string(), reason.clone());
+<a href=#585 id=585 data-nosnippet>585</a>    <span class="kw">let </span>listeners = signal.borrow().get(ABORT_LISTENERS);
+<a href=#586 id=586 data-nosnippet>586</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(listeners) = listeners.as_object() {
+<a href=#587 id=587 data-nosnippet>587</a>        <span class="kw">let </span>keys = listeners.borrow().keys();
+<a href=#588 id=588 data-nosnippet>588</a>        <span class="kw">for </span>key <span class="kw">in </span>keys {
+<a href=#589 id=589 data-nosnippet>589</a>            <span class="kw">let </span>listener = listeners.borrow().get(<span class="kw-2">&amp;</span>key);
+<a href=#590 id=590 data-nosnippet>590</a>            <span class="kw">if </span>is_callable(<span class="kw-2">&amp;</span>listener) {
+<a href=#591 id=591 data-nosnippet>591</a>                <span class="kw">let </span>event = make_abort_event(<span class="kw-2">&amp;</span>reason);
+<a href=#592 id=592 data-nosnippet>592</a>                <span class="kw">let _ </span>= vm.call(listener, JSValue::undefined(), <span class="macro">vec!</span>[event]);
+<a href=#593 id=593 data-nosnippet>593</a>            }
+<a href=#594 id=594 data-nosnippet>594</a>        }
+<a href=#595 id=595 data-nosnippet>595</a>    }
+<a href=#596 id=596 data-nosnippet>596</a>    abort_registered_fetches(vm, signal);
+<a href=#597 id=597 data-nosnippet>597</a>}
 </code></pre></div></section></main></body></html>

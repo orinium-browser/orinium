@@ -540,12 +540,12 @@
 <a href=#540 id=540 data-nosnippet>540</a>        <span class="prelude-val">None </span>=&gt; Vec::new(),
 <a href=#541 id=541 data-nosnippet>541</a>    };
 <a href=#542 id=542 data-nosnippet>542</a>    with_host_mut(vm, |host| {
-<a href=#543 id=543 data-nosnippet>543</a>        host.next_fetch_id += <span class="number">1</span>;
-<a href=#544 id=544 data-nosnippet>544</a>        <span class="kw">let </span>id = host.next_fetch_id;
-<a href=#545 id=545 data-nosnippet>545</a>        host.xhr_requests.insert(id, Rc::clone(<span class="kw-2">&amp;</span>xhr));
+<a href=#543 id=543 data-nosnippet>543</a>        host.fetch.next_id += <span class="number">1</span>;
+<a href=#544 id=544 data-nosnippet>544</a>        <span class="kw">let </span>id = host.fetch.next_id;
+<a href=#545 id=545 data-nosnippet>545</a>        host.fetch.xhr_requests.insert(id, Rc::clone(<span class="kw-2">&amp;</span>xhr));
 <a href=#546 id=546 data-nosnippet>546</a>        xhr.borrow_mut()
 <a href=#547 id=547 data-nosnippet>547</a>            .set(XHR_ID.to_string(), JSValue::from_number(id <span class="kw">as </span>f64));
-<a href=#548 id=548 data-nosnippet>548</a>        host.fetch_requests.push(JsFetchRequest {
+<a href=#548 id=548 data-nosnippet>548</a>        host.fetch.requests.push(JsFetchRequest {
 <a href=#549 id=549 data-nosnippet>549</a>            id,
 <a href=#550 id=550 data-nosnippet>550</a>            use_cookies: <span class="bool-val">true</span>,
 <a href=#551 id=551 data-nosnippet>551</a>            url,
@@ -590,7 +590,7 @@
 <a href=#590 id=590 data-nosnippet>590</a>    <span class="comment">// Detach so a late resolve_fetch for this id finds no xhr to update.
 <a href=#591 id=591 data-nosnippet>591</a>    </span><span class="kw">if let </span><span class="prelude-val">Some</span>(id) = xhr.borrow().get(XHR_ID).as_number().map(|n| n <span class="kw">as </span>u64) {
 <a href=#592 id=592 data-nosnippet>592</a>        with_host_mut(vm, |host| {
-<a href=#593 id=593 data-nosnippet>593</a>            host.xhr_requests.remove(<span class="kw-2">&amp;</span>id);
+<a href=#593 id=593 data-nosnippet>593</a>            host.fetch.xhr_requests.remove(<span class="kw-2">&amp;</span>id);
 <a href=#594 id=594 data-nosnippet>594</a>        });
 <a href=#595 id=595 data-nosnippet>595</a>    }
 <a href=#596 id=596 data-nosnippet>596</a>    {
@@ -694,14 +694,14 @@
 <a href=#694 id=694 data-nosnippet>694</a>    }
 <a href=#695 id=695 data-nosnippet>695</a>
 <a href=#696 id=696 data-nosnippet>696</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
-<a href=#697 id=697 data-nosnippet>697</a>        host.next_fetch_id += <span class="number">1</span>;
-<a href=#698 id=698 data-nosnippet>698</a>        <span class="kw">let </span>id = host.next_fetch_id;
-<a href=#699 id=699 data-nosnippet>699</a>        host.fetch_urls.insert(id, url.clone());
-<a href=#700 id=700 data-nosnippet>700</a>        host.fetch_capabilities.insert(id, capability);
+<a href=#697 id=697 data-nosnippet>697</a>        host.fetch.next_id += <span class="number">1</span>;
+<a href=#698 id=698 data-nosnippet>698</a>        <span class="kw">let </span>id = host.fetch.next_id;
+<a href=#699 id=699 data-nosnippet>699</a>        host.fetch.urls.insert(id, url.clone());
+<a href=#700 id=700 data-nosnippet>700</a>        host.fetch.capabilities.insert(id, capability);
 <a href=#701 id=701 data-nosnippet>701</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(signal) = signal.as_ref().and_then(JSValue::as_object) {
-<a href=#702 id=702 data-nosnippet>702</a>            host.fetch_signals.insert(id, signal);
+<a href=#702 id=702 data-nosnippet>702</a>            host.fetch.signals.insert(id, signal);
 <a href=#703 id=703 data-nosnippet>703</a>        }
-<a href=#704 id=704 data-nosnippet>704</a>        host.fetch_requests.push(JsFetchRequest {
+<a href=#704 id=704 data-nosnippet>704</a>        host.fetch.requests.push(JsFetchRequest {
 <a href=#705 id=705 data-nosnippet>705</a>            id,
 <a href=#706 id=706 data-nosnippet>706</a>            use_cookies: <span class="macro">matches!</span>(credentials.as_str(), <span class="string">"same-origin" </span>| <span class="string">"include"</span>),
 <a href=#707 id=707 data-nosnippet>707</a>            url,
