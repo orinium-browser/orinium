@@ -9,10 +9,7 @@ use std::time::Instant;
 use crate::engine::animation::{AnimatedOverrides, AnimationRuntime};
 use crate::engine::bridge::audio::AudioSinkFactory;
 use crate::engine::image_decoder::ImageDecoder;
-use crate::engine::layouter::types::{
-    BackgroundOffset, BackgroundPositionAxis, Color, ColorScheme, ContainerStyle, CursorKeyword,
-    CursorStyle, FontStyle, ObjectFit, TextAlign, TextFlowStyle, TextStyle, Visibility, WhiteSpace,
-};
+use crate::engine::layouter::types::{ColorScheme, CursorKeyword, CursorStyle, TextFlowStyle};
 use crate::engine::{
     css::{
         self,
@@ -29,7 +26,7 @@ use crate::engine::{
     js::{
         JsDevToolsRequest, JsDynamicImageRequest, JsDynamicScriptRequest, JsDynamicScriptSource,
         JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse, JsIframeFetchRequest,
-        JsLayoutMetrics, JsModuleFetchRequest, JsProcessor, JsTask, JsTaskResult, JsTraceEvent,
+        JsModuleFetchRequest, JsTask, JsTraceEvent,
     },
     layouter::{
         self, InheritedCss, LayoutResult, NodeId,
@@ -38,15 +35,21 @@ use crate::engine::{
     },
     origin::Origin,
     permissions::Permissions,
-    renderer_model::{Image, StickyViewport, is_scrollport, sticky_offset},
+    renderer_model::Image,
     tree::{NodeRef, TreeNode},
 };
 use crate::platform::{
-    audio::default_audio_sink_factory, locale, renderer::text_measurer::PlatformTextMeasurer,
+    audio::default_audio_sink_factory, renderer::text_measurer::PlatformTextMeasurer,
 };
 use crate::{perf_scope, profile_log};
-use ui_layout::{Display, InnerDisplay, LayoutChild, LayoutNode, OuterDisplay, Position};
+use ui_layout::{LayoutChild, LayoutNode};
 use url::Url;
+
+use self::frame::FrameDirty;
+use self::geometry::GeometryHub;
+#[cfg(test)]
+pub(crate) use self::geometry::MAX_POST_LAYOUT_PASSES;
+use self::script::ScriptRuntime;
 
 const USER_AGENT_CSS: &str = include_str!("../../../../resource/user-agent.css");
 
@@ -70,7 +73,17 @@ pub enum WebViewTask {
     },
 }
 
+mod frame;
+mod geometry;
 mod inspector;
+mod layout;
+mod loader;
+mod resources;
+mod script;
+
+use self::layout::{LayoutContext, LayoutEngine};
+use self::loader::PageLoader;
+use self::resources::ResourcePipeline;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FetchKind {
@@ -215,193 +228,30 @@ type FetchCb = Box<dyn Fn(&Url, FetchKind)>;
 type ConsoleCb = Box<dyn Fn(u32, &str)>;
 type InspectRequestCb = Box<dyn Fn(u64, &str, &str)>;
 
+/// The public window into a page. State and work are owned by the extracted
+/// [`LayoutEngine`], [`PageLoader`] and [`ResourcePipeline`] components; this
+/// type wires them together and exposes the embedder-facing API.
 pub struct WebView {
-    phase: PagePhase,
+    loader: PageLoader,
+    resources: ResourcePipeline,
+    layout: LayoutEngine,
+    /// Background JS runtime, its task accounting, mirror sync and script
+    /// execution wait queues.
+    script: ScriptRuntime,
 
-    docment_info: Option<DocumentInfo>,
-
-    pending_css_urls: Vec<Url>,
-    /// `@import` targets waiting to be fetched, as `(importing sheet url,
-    /// imported sheet url)` pairs.
-    pending_css_imports: Vec<(Url, Url)>,
-    /// URL → stylesheet unit currently being (or already) processed for
-    /// `@import` flattening. Keyed by the sheet's own URL so imports resolve
-    /// relative to it and cycles / duplicate imports collapse to one unit.
-    css_sheets: HashMap<Url, CssSheetState>,
-    /// Imported sheet URLs whose fetch is already in flight, to avoid
-    /// re-requesting the same sheet from multiple importers.
-    css_import_fetches: HashSet<Url>,
-    pending_images: Vec<(String, Url)>,
-    pending_audio: Vec<(String, Url)>,
-    loaded_css: Vec<String>,
-    linked_css: Vec<String>,
-    images: HashMap<String, Image>,
-    image_decoder: ImageDecoder,
-    pending_image_decodes: usize,
-    decoded_image_events: Vec<String>,
-    audio: HashMap<String, Arc<[u8]>>,
-
-    resolved_styles: Arc<layouter::css_resolver::ResolvedStyles>,
-    /// Parsed `@keyframes` rules available to the animation runtime.
-    resolved_keyframes: Arc<layouter::css_resolver::KeyframesRegistry>,
-    /// Monotonic version of `resolved_styles`, bumped on every in-place or
-    /// wholesale mutation so the layout processor can detect stale rule sets.
-    resolved_styles_version: u64,
-    layout_and_info: Option<(LayoutNode, InfoNode)>,
-
-    needs_redraw: bool,
-
-    text_measurer: Option<Arc<PlatformTextMeasurer>>,
-
-    /// Builds one audio sink per `<audio>` element during layout.
-    ///
-    /// Held as a trait object so the layout task stays free of any concrete
-    /// platform audio type. The factory is stateless and cheap, so it is
-    /// built once per `WebView` and survives navigation resets.
-    audio_sinks: Arc<dyn AudioSinkFactory>,
-
-    system_color_scheme: ColorScheme,
-    viewport: (f32, f32),
-
-    css_processor: css::processor::CssProcessor,
-    css_strategy: CssApplicationStrategy,
-    css_results_expected: usize,
-    css_results_received: usize,
-
-    /// Policy controlling whether page scripts are executed and how
-    /// `<noscript>` contents are parsed.
-    js_policy: JsPolicy,
-
-    /// Whether this webview renders a browser-created chrome document (shell or
-    /// DevTools). Chrome webviews hold [`Permissions::chrome`].
-    privileged: bool,
-
-    layout_processor: layouter::LayoutProcessor,
-    layout_pending: bool,
-    layout_requested_version: u64,
-    layout_applied_version: u64,
-    /// The `(layout version, viewport)` the current tree was last positioned
-    /// for. Applied background results start out unpositioned; hit-testing
-    /// must never observe them before [`WebView::position_layout_if_needed`]
-    /// has run, so this memo gate runs the positioning pass eagerly.
-    positioned_layout: Option<(u64, (f32, f32))>,
-    /// Layout generation whose computed styles the JS runtime already holds.
-    ///
-    /// Serializing every node for `getComputedStyle` is proportional to the
-    /// document size, so it must not repeat while the layout is unchanged.
-    js_computed_styles_layout_version: Option<u64>,
-    /// `(layout generation, viewport bits, scroll signature)` of the geometry
-    /// the JS runtime already holds for `getBoundingClientRect` and friends.
-    ///
-    /// Scroll offsets move boxes without rebuilding the layout tree, so they
-    /// are part of the identity of the geometry snapshot.
-    js_layout_metrics_key: Option<(u64, (u32, u32), u64)>,
-    /// Live DOM references for the latest snapshot, used to apply write-backs.
-    layout_dom_refs: Vec<Weak<RefCell<TreeNode<HtmlNodeType>>>>,
-    interaction_state: Arc<InteractionState>,
-    interaction_version: u64,
-    /// Cached DOM snapshot, reused while the tree's mutation version is
-    /// unchanged so that CSS/image-driven relayouts skip the full clone.
-    snapshot_cache: Option<SnapshotCache>,
-    /// The most recent serialized content documents of any `<iframe>`s, keyed
-    /// by the iframe's JS-facing dom id. Used by layout to render them nested.
-    iframe_content: HashMap<u64, DomSnapshot>,
-
-    /// Engine animation runtime (clock-injected, sampled from tick).
-    animation_runtime: AnimationRuntime,
-    /// Last instant used to advance the animation clock while visible.
-    animation_last_tick: Option<Instant>,
-    /// Accumulated animation time in milliseconds (advances only while visible).
-    animation_time_ms: f64,
-    /// Current per-element animated style overrides applied to layout builds.
-    animated_overrides: AnimatedOverrides,
-    /// Whether the hosting view is visible; when hidden, timelines are paused.
-    animation_visible: bool,
-    /// Latest per-element animation inputs from layout build.
-    latest_animation_inputs: crate::engine::animation::AnimationInputs,
-    /// Channel on which text inputs report value write-backs (received here).
-    write_back_tx: mpsc::Sender<(u32, crate::engine::ui::registry::DomWrite)>,
-    write_back_rx: mpsc::Receiver<(u32, crate::engine::ui::registry::DomWrite)>,
-    /// JS runtime on a background thread, sharing a mirror of the current
-    /// document's DOM. Results are applied in [`WebView::try_apply_js_results`].
-    pub js_processor: Option<JsProcessor>,
-    /// JS-facing dom id per live node address of the committed tree.
-    ///
-    /// Rebuilt whenever a JS result is committed, so hit-tested layout
-    /// nodes and write-back serialization can be translated to JS dom ids.
-    js_dom_ids: HashMap<usize, u64>,
-    /// Ordered JS tasks sent but not yet applied. Write-backs are only synced
-    /// to the JS thread once this reaches zero, so the mirror and the real tree
-    /// cannot diverge mid-task.
-    pub pending_js_tasks: usize,
-    /// The real DOM diverged from the JS thread's mirror and needs syncing.
-    js_dom_dirty: bool,
-    /// Version of the newest `RunTimers` poke still in flight. Write-backs are
-    /// not synced while one is pending: a timer callback can mutate the mirror,
-    /// and a snapshot produced behind the sync would clobber it.
-    in_flight_timer_version: Option<u64>,
-    /// Deadline hint reported by the JS thread for the next timer. `None`
-    /// means no timers are known to be scheduled, so `tick()` can skip poking
-    /// the JS thread with `RunTimers`.
-    next_js_timer_due: Option<Instant>,
-    /// Whether the window `load` event has been dispatched for the current page.
-    window_load_dispatched: bool,
-    /// `fetch()` requests collected from applied JS results.
-    pending_js_fetches: Vec<JsFetchRequest>,
-    /// Module sources the JS thread is blocked waiting for.
-    pending_module_fetches: Vec<JsModuleFetchRequest>,
-    /// In-flight module fetches, by JS-thread request id.
-    pending_module_fetch_urls: HashMap<u64, Url>,
-    /// DevTools inspection requests collected from applied JS results.
-    pending_devtools_requests: Vec<JsDevToolsRequest>,
     /// JavaScript execution trace events collected from applied JS results.
     js_trace_events: Vec<JsTraceEvent>,
     /// JavaScript operations currently in progress (best-effort snapshot).
     js_trace_active: Vec<crate::engine::js::JsActiveTrace>,
-    /// Whether the JS thread should record execution trace events.
     js_trace_enabled: bool,
-    /// Total events recorded since the trace was cleared.
     js_trace_total: u64,
-    /// Events evicted by the JS thread's ring buffer before reaching the UI.
     js_trace_dropped: u64,
     /// Results waiting for DevTools console polling.
     js_console_results: HashMap<u64, String>,
     /// Stable DOM ids for the inspector, assigned lazily over the live tree.
     inspector_ids: RefCell<inspector::DomIdRegistry>,
-    /// Inspector-facing DOM id of the element selected via "Inspect Element"
-    /// from the context menu. `getVersion` exposes this so the DevTools
-    /// frontend can highlight the selected node.
     selected_dom_id: Option<u64>,
-    /// Dynamically inserted scripts collected from applied JS results.
-    pending_dynamic_scripts: Vec<JsDynamicScriptRequest>,
-    /// Dynamically inserted stylesheet links collected from JS results.
-    pending_dynamic_styles: Vec<JsDynamicStyleRequest>,
-    /// Images created or populated by scripts, awaiting network scheduling.
-    pending_dynamic_images: Vec<JsDynamicImageRequest>,
-    /// Script-initiated top-level navigation URLs awaiting dispatch.
-    pending_navigations: Vec<crate::engine::js::JsNavigation>,
-    /// `<iframe src="...">` requests queued by JS results, awaiting fetch.
-    pending_iframe_fetches: Vec<JsIframeFetchRequest>,
-    /// Parser-inserted classic and module scripts in document order.
-    pub classic_scripts: Vec<ClassicScript>,
-    // Script indices survive replacement of the UI DOM with a worker snapshot.
-    script_node_ids: Vec<Option<u64>>,
-    scripts_awaiting_layout: Vec<JsTask>,
-    next_script_index: usize,
-    pending_script_fetches: HashMap<usize, ClassicScriptExecution>,
-    /// Module scripts already sent to the JS thread or queued for fetching.
-    non_blocking_scripts_scheduled: bool,
-    deferred_script_results: HashMap<usize, Option<JsTask>>,
-    pending_module_scripts: bool,
-    next_deferred_script_index: usize,
-    /// Fragment to reveal once the document has a completed layout.
-    pending_fragment_scroll: Option<String>,
-    /// Layout generation that contains every initially linked stylesheet.
-    fragment_ready_version: Option<u64>,
 
-    /// Embedder-provided callbacks for events the WebView cannot handle itself.
-    /// When `None`, the corresponding `WebViewTask` is still emitted from
-    /// [`tick`](Self::tick) for the in-tree browser core to handle.
     on_navigation: Option<NavigationCb>,
     on_fetch: Option<FetchCb>,
     on_console: Option<ConsoleCb>,
@@ -451,6 +301,28 @@ fn js_snapshot_from_tree(dom: &DomTree) -> (DomSnapshot, HashMap<usize, u64>) {
         next_id += 1;
     });
     (DomSnapshot::from_mirror(&dom.root, &dom_ids), dom_ids)
+}
+
+/// Hash of the document's inline `<style>` sources. A DOM commit compares the
+/// old and new hash so only a real stylesheet source change marks style dirty.
+fn inline_style_signature(dom: &DomTree) -> u64 {
+    fn mix(hash: &mut u64, value: u64) {
+        *hash = (*hash ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let styles = dom.get_elements_by_tag_name("style");
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    mix(&mut hash, styles.len() as u64);
+    for style in styles {
+        let source = DomTree::inner_text(&style);
+        mix(&mut hash, source.len() as u64);
+        for byte in source.bytes() {
+            mix(&mut hash, u64::from(byte));
+        }
+        let shadow_root =
+            crate::engine::html::parser::shadow_root_owner_id(&style).unwrap_or(u64::MAX);
+        mix(&mut hash, shadow_root);
+    }
+    hash
 }
 
 /// Grafts each committed iframe's content document into its host `<iframe>`
@@ -542,3056 +414,6 @@ impl Default for WebView {
         Self::new(ColorScheme::default(), JsPolicy::default())
     }
 }
-
-impl WebView {
-    pub fn new(system_color_scheme: ColorScheme, js_policy: JsPolicy) -> Self {
-        let (write_back_tx, write_back_rx) = mpsc::channel();
-        Self {
-            phase: PagePhase::Init,
-
-            docment_info: None,
-
-            pending_css_urls: Vec::new(),
-            pending_css_imports: Vec::new(),
-            css_sheets: HashMap::new(),
-            css_import_fetches: HashSet::new(),
-            pending_images: Vec::new(),
-            pending_audio: Vec::new(),
-            loaded_css: Vec::new(),
-            linked_css: Vec::new(),
-            images: HashMap::new(),
-            image_decoder: ImageDecoder::new(),
-            pending_image_decodes: 0,
-            decoded_image_events: Vec::new(),
-            audio: HashMap::new(),
-
-            resolved_styles: Arc::new(layouter::css_resolver::ResolvedStyles::default()),
-            resolved_keyframes: Arc::new(layouter::css_resolver::KeyframesRegistry::new()),
-            resolved_styles_version: 0,
-            layout_and_info: None,
-
-            needs_redraw: false,
-
-            text_measurer: None,
-            audio_sinks: default_audio_sink_factory(),
-
-            system_color_scheme,
-            viewport: (800.0, 600.0),
-
-            css_processor: css::processor::CssProcessor::new(),
-            css_strategy: CssApplicationStrategy::Incremental,
-            css_results_expected: 0,
-            css_results_received: 0,
-
-            js_policy,
-
-            privileged: false,
-
-            layout_processor: layouter::LayoutProcessor::new(),
-            layout_pending: false,
-            layout_requested_version: 0,
-            layout_applied_version: 0,
-            positioned_layout: None,
-            js_computed_styles_layout_version: None,
-            js_layout_metrics_key: None,
-            layout_dom_refs: Vec::new(),
-            interaction_state: Arc::new(InteractionState::default()),
-            interaction_version: 0,
-            snapshot_cache: None,
-            iframe_content: HashMap::new(),
-
-            animation_runtime: AnimationRuntime::new(),
-            animation_last_tick: None,
-            animation_time_ms: 0.0,
-            animated_overrides: HashMap::new(),
-            animation_visible: true,
-            latest_animation_inputs: std::collections::HashMap::new(),
-            write_back_tx,
-            write_back_rx,
-            js_processor: None,
-            js_dom_ids: HashMap::new(),
-            pending_js_tasks: 0,
-            js_dom_dirty: false,
-            in_flight_timer_version: None,
-            next_js_timer_due: None,
-            window_load_dispatched: false,
-            pending_js_fetches: Vec::new(),
-            pending_module_fetches: Vec::new(),
-            pending_module_fetch_urls: HashMap::new(),
-            pending_devtools_requests: Vec::new(),
-            js_trace_events: Vec::new(),
-            js_trace_active: Vec::new(),
-            js_trace_enabled: crate::engine::js::default_trace_enabled(),
-            js_trace_total: 0,
-            js_trace_dropped: 0,
-            js_console_results: HashMap::new(),
-            inspector_ids: RefCell::new(inspector::DomIdRegistry::default()),
-            selected_dom_id: None,
-            pending_dynamic_scripts: Vec::new(),
-            pending_dynamic_styles: Vec::new(),
-            pending_dynamic_images: Vec::new(),
-            pending_navigations: Vec::new(),
-            pending_iframe_fetches: Vec::new(),
-            classic_scripts: Vec::new(),
-            script_node_ids: Vec::new(),
-            scripts_awaiting_layout: Vec::new(),
-            next_script_index: 0,
-            pending_script_fetches: HashMap::new(),
-            non_blocking_scripts_scheduled: false,
-            deferred_script_results: HashMap::new(),
-            pending_module_scripts: false,
-            next_deferred_script_index: 0,
-            pending_fragment_scroll: None,
-            fragment_ready_version: None,
-
-            on_navigation: None,
-            on_fetch: None,
-            on_console: None,
-            on_inspect_request: None,
-        }
-    }
-
-    /// Set the CSS application strategy.
-    ///
-    /// Default is `Incremental`.
-    pub fn set_css_strategy(&mut self, strategy: CssApplicationStrategy) {
-        self.css_strategy = strategy;
-    }
-
-    /// Sets the JavaScript execution policy.
-    ///
-    /// The policy is applied to `<noscript>` parsing on the next document load
-    /// and takes effect immediately for execution: disabling it drops the JS
-    /// runtime, cancels pending script work, and stops running scripts.
-    pub fn set_js_policy(&mut self, policy: JsPolicy) {
-        if self.js_policy == policy {
-            return;
-        }
-        self.js_policy = policy;
-
-        if policy == JsPolicy::Disabled {
-            self.teardown_script_execution();
-        } else if self.js_processor.is_none()
-            && let Some(dom) = self.docment_info.as_ref().map(|info| Rc::clone(&info.dom))
-        {
-            // Re-enabling: install a processor so DOM APIs work again, without
-            // replaying scripts that were skipped while disabled.
-            let document_url = self
-                .docment_info
-                .as_ref()
-                .map(|info| info.document_url.to_string())
-                .unwrap_or_default();
-            let (snapshot, dom_ids) = js_snapshot_from_tree(&dom);
-            let processor = JsProcessor::new(snapshot);
-            processor.send(JsTask::SetDocumentUrl { url: document_url });
-            let permissions = self
-                .docment_info
-                .as_ref()
-                .map(|info| self.page_permissions_for(&info.document_url))
-                .unwrap_or_else(Permissions::none);
-            processor.send(JsTask::SetPermissions { permissions });
-            processor.send(JsTask::SetViewport {
-                width: self.viewport.0,
-                height: self.viewport.1,
-            });
-            processor.send(JsTask::SetLanguage {
-                language: locale::preferred_language(),
-            });
-            self.js_processor = Some(processor);
-            self.js_dom_ids = dom_ids;
-            self.js_computed_styles_layout_version = None;
-            self.js_layout_metrics_key = None;
-            self.pending_js_tasks = 4;
-            self.reset_js_trace_buffer();
-            self.sync_initial_js_tracing();
-        }
-    }
-
-    fn reset_js_trace_buffer(&mut self) {
-        self.js_trace_events.clear();
-        self.js_trace_active.clear();
-        self.js_trace_total = 0;
-        self.js_trace_dropped = 0;
-    }
-
-    /// Applies the webview's tracing preference to a freshly created processor.
-    ///
-    /// New runtimes start with [`crate::engine::js::default_trace_enabled()`],
-    /// so a task is only needed when the user has chosen otherwise.
-    fn sync_initial_js_tracing(&mut self) {
-        if self.js_trace_enabled == crate::engine::js::default_trace_enabled() {
-            return;
-        }
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::SetTracing {
-                enabled: self.js_trace_enabled,
-            });
-            self.pending_js_tasks += 1;
-        }
-    }
-
-    /// Enables or disables JavaScript execution tracing.
-    ///
-    /// The preference is kept across navigations; buffered events belong to
-    /// the current page and are cleared on load.
-    pub fn set_js_tracing(&mut self, enabled: bool) {
-        if self.js_trace_enabled == enabled {
-            return;
-        }
-        self.js_trace_enabled = enabled;
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::SetTracing { enabled });
-            self.pending_js_tasks += 1;
-        }
-    }
-
-    /// Clears the buffered JavaScript execution trace.
-    pub fn clear_js_trace(&mut self) {
-        self.reset_js_trace_buffer();
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::ClearTrace);
-            self.pending_js_tasks += 1;
-        }
-    }
-
-    /// Returns the current JavaScript execution policy.
-    pub fn js_policy(&self) -> JsPolicy {
-        self.js_policy
-    }
-
-    /// Marks this webview as rendering a browser-created chrome document.
-    ///
-    /// Chrome webviews derive [`Permissions::chrome`] instead of the ordinary
-    /// content capabilities for their document URL.
-    pub fn set_privileged(&mut self, privileged: bool) {
-        self.privileged = privileged;
-    }
-
-    /// Effective capabilities for a document loaded from `url` in this webview.
-    fn page_permissions_for(&self, url: &Url) -> Permissions {
-        if self.privileged {
-            Permissions::chrome()
-        } else {
-            Permissions::content_for(url)
-        }
-    }
-
-    /// Stops script execution immediately, dropping the runtime and any
-    /// pending script work.
-    fn teardown_script_execution(&mut self) {
-        self.js_processor = None;
-        self.pending_js_tasks = 0;
-        self.js_dom_dirty = false;
-        self.in_flight_timer_version = None;
-        self.pending_js_fetches.clear();
-        self.pending_devtools_requests.clear();
-        self.reset_js_trace_buffer();
-        self.inspector_ids.borrow_mut().clear();
-        self.selected_dom_id = None;
-        self.pending_dynamic_scripts.clear();
-        self.pending_dynamic_styles.clear();
-        self.pending_dynamic_images.clear();
-        self.pending_iframe_fetches.clear();
-        self.js_dom_ids.clear();
-        self.classic_scripts.clear();
-        self.script_node_ids.clear();
-        self.next_script_index = 0;
-        self.pending_script_fetches.clear();
-        self.scripts_awaiting_layout.clear();
-        self.pending_module_fetches.clear();
-        self.pending_module_fetch_urls.clear();
-        self.non_blocking_scripts_scheduled = false;
-        self.deferred_script_results.clear();
-        self.pending_module_scripts = false;
-        self.next_deferred_script_index = 0;
-
-        // Nothing will advance past CssApplied anymore.
-        if self.phase == PagePhase::CssApplied {
-            self.phase = PagePhase::ScriptApplied;
-        }
-    }
-
-    pub fn tick(&mut self) -> Vec<WebViewTask> {
-        let mut tasks = Vec::new();
-
-        match self.phase {
-            PagePhase::Init => {
-                let ua_styles = layouter::css_resolver::CssResolver::resolve_stylesheet_with_origin(
-                    &CssParser::new(USER_AGENT_CSS).parse().unwrap(),
-                    layouter::css_resolver::StyleOrigin::UserAgent,
-                );
-                layouter::css_resolver::append_resolved_styles(
-                    Arc::make_mut(&mut self.resolved_styles),
-                    ua_styles.declarations,
-                );
-                Arc::make_mut(&mut self.resolved_keyframes).extend(ua_styles.keyframes);
-                self.resolved_styles_version += 1;
-
-                tasks.push(WebViewTask::AskTabHtml);
-
-                self.phase = PagePhase::BeforeHtmlParsing;
-            }
-
-            PagePhase::BeforeHtmlParsing => {}
-
-            PagePhase::HtmlParsed => {
-                // Phase 1: UA.css only layout
-                self.ensure_text_measurer();
-                self.update_layout();
-
-                for (source, url) in std::mem::take(&mut self.pending_images) {
-                    log::info!("Image fetch requested in WebView: url={}", url);
-                    if let Some(cb) = &self.on_fetch {
-                        cb(
-                            &url,
-                            FetchKind::Image {
-                                source: source.clone(),
-                            },
-                        );
-                    }
-                    tasks.push(WebViewTask::Fetch {
-                        url,
-                        kind: FetchKind::Image { source },
-                    });
-                }
-
-                for (source, url) in std::mem::take(&mut self.pending_audio) {
-                    log::info!("Audio fetch requested in WebView: url={}", url);
-                    if let Some(cb) = &self.on_fetch {
-                        cb(
-                            &url,
-                            FetchKind::Audio {
-                                source: source.clone(),
-                            },
-                        );
-                    }
-                    tasks.push(WebViewTask::Fetch {
-                        url,
-                        kind: FetchKind::Audio { source },
-                    });
-                }
-
-                // CSS fetch を要求
-                if self.pending_css_urls.is_empty() {
-                    self.fragment_ready_version = Some(self.layout_requested_version);
-                    self.phase = PagePhase::CssApplied;
-                } else {
-                    for url in &self.pending_css_urls {
-                        log::info!("Fetch requested in WebView: url={}", url);
-                        if let Some(cb) = &self.on_fetch {
-                            cb(url, FetchKind::Css);
-                        }
-                        tasks.push(WebViewTask::Fetch {
-                            url: url.clone(),
-                            kind: FetchKind::Css,
-                        });
-                    }
-
-                    self.phase = PagePhase::CssPending;
-                }
-            }
-
-            PagePhase::CssPending => {
-                // Poll for CSS processor results (Incremental strategy)
-                self.try_apply_css_results();
-            }
-
-            PagePhase::CssProcessing => {
-                // Poll for the single batch result (Batch strategy)
-                self.try_apply_batch_result();
-            }
-
-            PagePhase::CssApplied => {
-                self.advance_classic_scripts(&mut tasks);
-            }
-
-            PagePhase::ScriptApplied => {
-                // 安定状態
-            }
-        }
-
-        self.try_apply_js_results();
-        self.collect_module_fetch_requests();
-        self.schedule_module_fetches(&mut tasks);
-        self.schedule_js_fetches(&mut tasks);
-        self.schedule_iframe_fetches(&mut tasks);
-        self.schedule_navigations(&mut tasks);
-        self.schedule_dynamic_scripts(&mut tasks);
-        for request in std::mem::take(&mut self.pending_devtools_requests) {
-            tasks.push(WebViewTask::DevToolsRequest {
-                id: request.id,
-                method: request.method,
-                params: request.params,
-            });
-        }
-        self.schedule_dynamic_styles(&mut tasks);
-        self.schedule_dynamic_images(&mut tasks);
-        self.schedule_css_imports(&mut tasks);
-        self.schedule_pending_images(&mut tasks);
-        self.try_apply_decoded_images();
-        self.run_due_js_timers();
-        self.try_apply_layout_results();
-        if !self.layout_pending {
-            for task in std::mem::take(&mut self.scripts_awaiting_layout) {
-                self.queue_script_task(task);
-            }
-            for source in std::mem::take(&mut self.decoded_image_events) {
-                self.finish_image(source, true);
-            }
-        }
-        self.drain_write_backs();
-        self.sync_dom_to_worker();
-
-        self.sample_animation_runtime();
-
-        // Window `load` fires once the page is stable: after DOMContentLoaded
-        // (phase `ScriptApplied`), with no JS-visible subresource work still in
-        // flight. Reaching `ScriptApplied` guarantees the page scripts and
-        // DOMContentLoaded listeners have already been applied, so the `onload`
-        // handler is in place before we dispatch.
-        if !self.window_load_dispatched
-            && self.phase == PagePhase::ScriptApplied
-            && self.pending_js_tasks == 0
-            && !self.layout_pending
-            && self.pending_image_decodes == 0
-            && !self.has_pending_subresource_work()
-        {
-            self.dispatch_window_load();
-        }
-
-        tasks
-    }
-
-    pub fn on_html_fetched(&mut self, html: String, document_url: Url) {
-        log::info!("Fetched HTML: {}", document_url);
-        self.pending_fragment_scroll = document_url.fragment().map(str::to_string);
-        self.fragment_ready_version = None;
-        perf_scope!(html_parse);
-        let parsed = parse_html(&html, document_url, self.js_policy.into());
-        #[cfg(any(feature = "profile", debug_assertions))]
-        let html_parse_time = html_parse.elapsed();
-
-        self.pending_css_urls = parsed.style_links;
-        self.pending_images = parsed.image_sources;
-        self.pending_audio = parsed.audio_sources;
-        self.classic_scripts = parsed.scripts;
-        self.next_script_index = 0;
-        self.pending_script_fetches.clear();
-        self.scripts_awaiting_layout.clear();
-        self.pending_module_fetches.clear();
-        self.pending_module_fetch_urls.clear();
-        self.non_blocking_scripts_scheduled = false;
-        self.deferred_script_results.clear();
-        self.pending_module_scripts = false;
-        self.next_deferred_script_index = 0;
-        self.css_results_expected = self.pending_css_urls.len();
-
-        let mut initial_js_tasks = 0;
-        let mut initial_js_dom_ids = HashMap::new();
-        #[cfg(any(feature = "profile", debug_assertions))]
-        let mut js_snapshot_time = std::time::Duration::ZERO;
-        self.js_processor = if self.js_policy == JsPolicy::Enabled {
-            perf_scope!(js_snapshot);
-            let (snapshot, dom_ids) = js_snapshot_from_tree(&parsed.dom);
-            #[cfg(any(feature = "profile", debug_assertions))]
-            {
-                js_snapshot_time = js_snapshot.elapsed();
-            }
-            initial_js_dom_ids = dom_ids;
-            let processor = JsProcessor::new(snapshot);
-            processor.send(JsTask::SetDocumentUrl {
-                url: parsed.document_url.to_string(),
-            });
-            processor.send(JsTask::SetPermissions {
-                permissions: self.page_permissions_for(&parsed.document_url),
-            });
-            processor.send(JsTask::SetViewport {
-                width: self.viewport.0,
-                height: self.viewport.1,
-            });
-            processor.send(JsTask::SetLanguage {
-                language: locale::preferred_language(),
-            });
-            initial_js_tasks = 4;
-            Some(processor)
-        } else {
-            None
-        };
-        // A fresh runtime starts with empty measurement maps.
-        self.js_computed_styles_layout_version = None;
-        self.js_layout_metrics_key = None;
-        self.pending_js_tasks = initial_js_tasks;
-        self.js_dom_ids = initial_js_dom_ids;
-        self.script_node_ids = parsed
-            .script_elements
-            .iter()
-            .map(|element| self.js_dom_ids.get(element).copied())
-            .collect();
-        self.js_dom_dirty = false;
-        self.in_flight_timer_version = None;
-        self.next_js_timer_due = None;
-        self.window_load_dispatched = false;
-        self.pending_js_fetches.clear();
-        self.pending_devtools_requests.clear();
-        self.reset_js_trace_buffer();
-        self.sync_initial_js_tracing();
-        self.inspector_ids.borrow_mut().clear();
-        self.selected_dom_id = None;
-        self.pending_dynamic_scripts.clear();
-        self.pending_dynamic_styles.clear();
-        self.pending_dynamic_images.clear();
-        self.pending_iframe_fetches.clear();
-        self.iframe_content.clear();
-
-        let css_base_url = parsed.base_url.clone();
-        let docment_info = DocumentInfo {
-            origin: Origin::from_url(&parsed.document_url),
-            document_url: parsed.document_url,
-            base_url: parsed.base_url,
-            dom: parsed.dom,
-            title: parsed.title,
-        };
-        self.docment_info = Some(docment_info);
-        self.snapshot_cache = None;
-
-        for inline_css in &parsed.inline_styles {
-            self.queue_css_images(inline_css, &css_base_url);
-            let sheet = CssParser::new(inline_css).parse_lossy();
-            let resolved = layouter::css_resolver::CssResolver::resolve_stylesheet(&sheet);
-            layouter::css_resolver::append_resolved_styles(
-                Arc::make_mut(&mut self.resolved_styles),
-                resolved.declarations,
-            );
-            Arc::make_mut(&mut self.resolved_keyframes).extend(resolved.keyframes);
-            self.resolved_styles_version += 1;
-        }
-        self.phase = PagePhase::HtmlParsed;
-        profile_log!(
-            target: "PageLoad",
-            log::Level::Info,
-            "[HtmlParse] html_parse: {:?} | js_snapshot: {:?}",
-            html_parse_time,
-            js_snapshot_time,
-        );
-    }
-
-    pub fn on_css_fetched(&mut self, css: String) {
-        let base_url = self
-            .docment_info
-            .as_ref()
-            .map(|info| info.base_url.clone())
-            .unwrap_or_else(|| Url::parse("about:blank").expect("valid fallback URL"));
-        self.on_css_fetched_from(css, &base_url);
-    }
-
-    pub fn on_css_fetched_from(&mut self, css: String, stylesheet_url: &Url) {
-        // Wait out any @imports the sheet declares: its rules (with the import
-        // rules inlined before them) only reach the resolver once every import
-        // has been fetched and flattened too.
-        self.accept_stylesheet(stylesheet_url, css, Some(CssSink::External));
-    }
-
-    /// Registers a stylesheet under its own URL, resolving any `@import`
-    /// statements it declares.
-    ///
-    /// Imports are resolved against the *sheet's* URL (not the document base),
-    /// fetched once per URL, and flattened in document order before the sheet's
-    /// own rules. `sink` describes where a top-level sheet's rules finally
-    /// land; `None` marks a sheet reachable only via `@import`, whose text is
-    /// inlined into its importers instead.
-    fn accept_stylesheet(&mut self, url: &Url, css: String, sink: Option<CssSink>) {
-        if let Some(existing) = self.css_sheets.get_mut(url) {
-            // A URL can be both linked directly and @import-ed. If the sheet
-            // was already handled as a plain import, promote it to a top-level
-            // sheet now; if it is still deferred, the application sink is
-            // recorded so its rules land once its own imports settle.
-            match existing {
-                CssSheetState::Applied {
-                    text,
-                    sink: current,
-                } if sink.is_some() => {
-                    *current = sink;
-                    if let Some(sink) = sink {
-                        let text = text.clone();
-                        self.apply_stylesheet(text, sink);
-                    }
-                }
-                CssSheetState::Deferred { sink: current, .. } if current.is_none() => {
-                    *current = sink;
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        self.queue_css_images(&css, url);
-        let (imports, body) = split_css_imports(&css);
-        if imports.is_empty() {
-            self.css_sheets.insert(
-                url.clone(),
-                CssSheetState::Applied {
-                    text: css.clone(),
-                    sink,
-                },
-            );
-            if let Some(sink) = sink {
-                self.apply_stylesheet(css, sink);
-            }
-            return;
-        }
-
-        let mut entries = Vec::new();
-        for raw in imports {
-            let Ok(target) = resolve_url(url, &raw) else {
-                continue;
-            };
-            // A sheet cannot import itself; drop the statement rather than
-            // deferring forever on a cycle back to the root.
-            if target == *url {
-                continue;
-            }
-            let text = match self.css_sheets.get(&target) {
-                // Already-flattened sheet: reuse its text directly.
-                Some(CssSheetState::Applied { text, .. }) => Some(text.clone()),
-                // A sheet still being resolved is either part of an import
-                // cycle (A -> B -> A) or otherwise already loading; waiting on
-                // it can only deadlock, so it contributes nothing here.
-                Some(CssSheetState::Deferred { .. }) => Some(String::new()),
-                _ => None,
-            };
-            if text.is_none() && self.css_import_fetches.insert(target.clone()) {
-                self.pending_css_imports.push((url.clone(), target.clone()));
-            }
-            entries.push(CssImportEntry { url: target, text });
-        }
-
-        self.css_sheets.insert(
-            url.clone(),
-            CssSheetState::Deferred {
-                source: body,
-                entries,
-                sink,
-            },
-        );
-        self.settle_css_imports();
-    }
-
-    /// Records a fetched `@import`-ed stylesheet under its own URL.
-    pub fn on_css_import_fetched(&mut self, source: String, url: &Url) {
-        self.accept_stylesheet(url, source, None);
-        self.settle_css_imports();
-    }
-
-    /// Records a failed `@import` fetch: the sheet contributes nothing, and
-    /// its importers proceed without it instead of blocking the load.
-    pub fn on_css_import_fetch_failed(&mut self, url: &Url) {
-        self.css_import_fetches.remove(url);
-        self.css_sheets.insert(
-            url.clone(),
-            CssSheetState::Applied {
-                text: String::new(),
-                sink: None,
-            },
-        );
-        self.settle_css_imports();
-    }
-
-    fn schedule_css_imports(&mut self, tasks: &mut Vec<WebViewTask>) {
-        for (_, target) in std::mem::take(&mut self.pending_css_imports) {
-            tasks.push(WebViewTask::Fetch {
-                url: target.clone(),
-                kind: FetchKind::CssImport { target },
-            });
-        }
-    }
-
-    /// Flattens every sheet whose imports have all resolved, applying top-level
-    /// sheets when they do. Iterates until no progress: settling one sheet can
-    /// unblock the parents that imported it.
-    fn settle_css_imports(&mut self) {
-        loop {
-            let mut ready: Vec<(Url, String, Option<CssSink>)> = Vec::new();
-            for (url, state) in &self.css_sheets {
-                let CssSheetState::Deferred {
-                    source,
-                    entries,
-                    sink,
-                } = state
-                else {
-                    continue;
-                };
-                let mut text = String::new();
-                let mut done = true;
-                for entry in entries {
-                    let resolved = match &entry.text {
-                        Some(text) => text.clone(),
-                        None => match self.css_sheets.get(&entry.url) {
-                            Some(CssSheetState::Applied { text, .. }) => text.clone(),
-                            _ => {
-                                done = false;
-                                break;
-                            }
-                        },
-                    };
-                    text.push_str(&resolved);
-                }
-                if done {
-                    text.push_str(source);
-                    ready.push((url.clone(), text, *sink));
-                }
-            }
-
-            if ready.is_empty() {
-                break;
-            }
-            for (url, text, sink) in ready {
-                self.css_import_fetches.remove(&url);
-                self.css_sheets.insert(
-                    url.clone(),
-                    CssSheetState::Applied {
-                        text: text.clone(),
-                        sink,
-                    },
-                );
-                if let Some(sink) = sink {
-                    self.apply_stylesheet(text, sink);
-                }
-            }
-        }
-    }
-
-    fn apply_stylesheet(&mut self, css: String, sink: CssSink) {
-        match sink {
-            CssSink::External => {
-                self.linked_css.push(css.clone());
-                match self.css_strategy {
-                    CssApplicationStrategy::Batch => {
-                        self.loaded_css.push(css);
-
-                        if self.loaded_css.len() == self.pending_css_urls.len() {
-                            let all_css = std::mem::take(&mut self.loaded_css);
-                            self.css_results_expected = 1;
-                            self.css_results_received = 0;
-                            self.css_processor.process(all_css);
-                            self.phase = PagePhase::CssProcessing;
-                        }
-                    }
-                    CssApplicationStrategy::Incremental => {
-                        self.css_processor.process(vec![css]);
-                    }
-                }
-            }
-            CssSink::Dynamic(node_id) => {
-                self.linked_css.push(css);
-                self.rebuild_styles_and_layout();
-                self.needs_redraw = true;
-                self.dispatch_js_element_event(node_id, "load");
-            }
-        }
-    }
-
-    /// Decodes a fetched image and rebuilds layout using its intrinsic size.
-    pub fn on_image_fetched(&mut self, source: String, bytes: &[u8]) -> anyhow::Result<()> {
-        self.pending_image_decodes += 1;
-        self.image_decoder.decode(source, bytes.to_vec());
-        Ok(())
-    }
-
-    /// Stores fetched audio bytes for the matching `<audio>` control.
-    pub fn on_audio_fetched(&mut self, source: String, bytes: &[u8]) {
-        self.audio.insert(source, Arc::from(bytes));
-        self.update_layout();
-    }
-
-    /// Executes or queues a fetched external classic script by scheduling mode.
-    pub fn on_script_fetched(&mut self, index: usize, source: String) {
-        let Some(execution) = self.pending_script_fetches.get(&index).copied() else {
-            log::warn!("Ignoring unexpected classic script response at index {index}");
-            return;
-        };
-
-        if execution == ClassicScriptExecution::Default && self.next_script_index != index {
-            log::warn!("Ignoring out-of-order blocking script response at index {index}");
-            return;
-        }
-        self.pending_script_fetches.remove(&index);
-        let label = self
-            .classic_scripts
-            .get(index)
-            .and_then(ClassicScript::label);
-        let task = JsTask::RunElementScript {
-            source,
-            label,
-            node_id: self.script_node_ids.get(index).copied().flatten(),
-        };
-
-        match execution {
-            ClassicScriptExecution::Default => {
-                self.next_script_index += 1;
-                self.queue_script_task(task);
-            }
-            ClassicScriptExecution::Defer => {
-                self.deferred_script_results.insert(index, Some(task));
-            }
-            ClassicScriptExecution::Async => self.queue_script_task(task),
-        }
-    }
-
-    /// Records a failed external classic script without aborting page loading.
-    pub fn on_script_fetch_failed(&mut self, index: usize) {
-        let Some(execution) = self.pending_script_fetches.get(&index).copied() else {
-            log::warn!("Ignoring unexpected classic script failure at index {index}");
-            return;
-        };
-
-        if execution == ClassicScriptExecution::Default && self.next_script_index != index {
-            log::warn!("Ignoring out-of-order blocking script failure at index {index}");
-            return;
-        }
-        self.pending_script_fetches.remove(&index);
-
-        match execution {
-            ClassicScriptExecution::Default => self.next_script_index += 1,
-            ClassicScriptExecution::Defer => {
-                self.deferred_script_results.insert(index, None);
-            }
-            ClassicScriptExecution::Async => {}
-        }
-    }
-
-    /// Executes a fetched dynamically inserted script and dispatches `load`.
-    pub fn on_dynamic_script_fetched(&mut self, node_id: u64, source: String, url: &Url) {
-        self.queue_script_task(JsTask::RunElementScript {
-            source,
-            label: Some(url.to_string()),
-            node_id: Some(node_id),
-        });
-        self.dispatch_js_element_event(node_id, "load");
-    }
-
-    /// Dispatches `error` for a dynamically inserted script that failed to load.
-    pub fn on_dynamic_script_fetch_failed(&mut self, node_id: u64) {
-        self.dispatch_js_element_event(node_id, "error");
-    }
-
-    pub fn on_dynamic_style_fetched(&mut self, node_id: u64, source: String, stylesheet_url: &Url) {
-        // Resolve relative url() inside the dynamic sheet against the sheet's
-        // own location (not the document base), like a real browser does.
-        self.accept_stylesheet(stylesheet_url, source, Some(CssSink::Dynamic(node_id)));
-    }
-
-    pub fn on_dynamic_style_fetch_failed(&mut self, node_id: u64) {
-        self.dispatch_js_element_event(node_id, "error");
-    }
-
-    /// Resolves a JavaScript `fetch()` request with a network response.
-    pub fn on_js_fetch_succeeded(&mut self, request_id: u64, response: JsFetchResponse) {
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::ResolveFetch {
-                id: request_id,
-                response,
-            });
-            self.pending_js_tasks += 1;
-        }
-    }
-
-    /// Rejects a JavaScript `fetch()` request after a network failure.
-    pub fn on_js_fetch_failed(&mut self, request_id: u64, reason: String) {
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::RejectFetch {
-                id: request_id,
-                reason,
-            });
-            self.pending_js_tasks += 1;
-        }
-    }
-
-    /// Answers a blocked JS-thread module fetch with its source.
-    pub fn on_module_fetched(&mut self, request_id: u64, source: String) {
-        self.pending_module_fetch_urls.remove(&request_id);
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.provide_module_source(request_id, Ok(source));
-        }
-    }
-
-    /// Fails a blocked JS-thread module fetch.
-    pub fn on_module_fetch_failed(&mut self, request_id: u64, reason: String) {
-        self.pending_module_fetch_urls.remove(&request_id);
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.provide_module_source(request_id, Err(reason));
-        }
-    }
-
-    /// Installs parsed iframe HTML as the host element's `contentDocument` and
-    /// fires its `load` event.
-    pub fn on_iframe_fetched(&mut self, dom_id: u64, html: String, final_url: Url) {
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::ResolveIframe {
-                dom_id,
-                html,
-                url: final_url.to_string(),
-            });
-            self.pending_js_tasks += 1;
-        }
-    }
-
-    /// Marks an iframe load as failed so later `contentDocument` accesses do
-    /// not keep re-queuing a fetch.
-    pub fn on_iframe_fetch_failed(&mut self, dom_id: u64) {
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::RejectIframe { dom_id });
-            self.pending_js_tasks += 1;
-        }
-    }
-
-    /// Settles a DevTools inspection request with its JSON envelope.
-    pub fn on_devtools_response(&mut self, id: u64, result: String) {
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::ResolveDevTools { id, result });
-            self.pending_js_tasks += 1;
-        }
-    }
-
-    /// Answers a DevTools inspection query against this page's live state.
-    pub fn inspect(&mut self, method: &str, params: &str) -> Result<serde_json::Value, String> {
-        if method == "evaluate" {
-            let parsed: serde_json::Value =
-                serde_json::from_str(params).map_err(|error| error.to_string())?;
-            let id = parsed
-                .get("id")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| "params must include an integer id".to_string())?;
-            let source = parsed
-                .get("source")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| "params must include a source string".to_string())?;
-            let processor = self
-                .js_processor
-                .as_ref()
-                .ok_or_else(|| "page JavaScript runtime is not ready".to_string())?;
-            processor.send(JsTask::EvaluateConsole {
-                id,
-                source: source.to_string(),
-            });
-            self.pending_js_tasks += 1;
-            return Ok(serde_json::json!({"id": id, "pending": true}));
-        }
-        inspector::handle(self, method, params)
-    }
-
-    /// Update page (e.g. DOM changed)
-    ///
-    /// This is a stub method for now.
-    pub fn update_page(&mut self) {
-        self.ensure_text_measurer();
-        // The caller mutated the DOM (e.g. TreeNode::replace_child), which does
-        // not bump Tree::version on its own. Mark the tree dirty so the cached
-        // snapshot is rebuilt instead of reused stale.
-        if let Some(doc_info) = self.docment_info.as_mut() {
-            doc_info.dom.mark_dirty();
-        }
-        self.update_layout();
-        // The JS thread's mirror must reflect the external DOM mutation too.
-        self.js_dom_dirty = true;
-    }
-
-    fn apply_resolved_styles_and_relayout(
-        &mut self,
-        resolved: layouter::css_resolver::StylesheetResolution,
-    ) {
-        layouter::css_resolver::append_resolved_styles(
-            Arc::make_mut(&mut self.resolved_styles),
-            resolved.declarations,
-        );
-        Arc::make_mut(&mut self.resolved_keyframes).extend(resolved.keyframes);
-        self.resolved_styles_version += 1;
-        self.update_layout();
-    }
-
-    fn rebuild_styles_and_layout(&mut self) {
-        let Some(document) = self.docment_info.as_ref() else {
-            self.update_layout();
-            return;
-        };
-        perf_scope!(resolve_styles);
-        let mut resolved = layouter::css_resolver::CssResolver::resolve_stylesheet_with_origin(
-            &CssParser::new(USER_AGENT_CSS).parse().unwrap(),
-            layouter::css_resolver::StyleOrigin::UserAgent,
-        );
-        // Only the (cfg-gated) profile log reads the count.
-        #[cfg(any(feature = "profile", debug_assertions))]
-        let mut stylesheet_count = 1;
-        for source in &self.linked_css {
-            let sheet = CssParser::new(source).parse_lossy();
-            resolved.append(layouter::css_resolver::CssResolver::resolve_stylesheet(
-                &sheet,
-            ));
-            #[cfg(any(feature = "profile", debug_assertions))]
-            {
-                stylesheet_count += 1;
-            }
-        }
-        for style in document.dom.get_elements_by_tag_name("style") {
-            let source = DomTree::inner_text(&style);
-            let sheet = CssParser::new(&source).parse_lossy();
-            let mut sheet_resolution =
-                layouter::css_resolver::CssResolver::resolve_stylesheet(&sheet);
-            // A `<style>` inside a shadow root styles that tree only.
-            if let Some(shadow_root_id) = crate::engine::html::parser::shadow_root_owner_id(&style)
-            {
-                sheet_resolution.set_shadow_root(shadow_root_id);
-            }
-            resolved.append(sheet_resolution);
-            #[cfg(any(feature = "profile", debug_assertions))]
-            {
-                stylesheet_count += 1;
-            }
-        }
-        #[cfg(any(feature = "profile", debug_assertions))]
-        let resolve_styles_time = resolve_styles.elapsed();
-        profile_log!(
-            target: "PageLoad",
-            log::Level::Info,
-            "[StyleResolve] stylesheet_resolve: {:?} (sheets: {})",
-            resolve_styles_time,
-            stylesheet_count,
-        );
-        self.resolved_styles = Arc::new(resolved.declarations);
-        self.resolved_keyframes = Arc::new(resolved.keyframes);
-        self.resolved_styles_version += 1;
-        self.update_layout();
-    }
-
-    fn try_apply_css_results(&mut self) {
-        while let Some(resolved) = self.css_processor.try_receive() {
-            self.css_results_received += 1;
-            self.apply_resolved_styles_and_relayout(resolved);
-            self.needs_redraw = true;
-
-            if self.css_results_received >= self.css_results_expected {
-                self.fragment_ready_version = Some(self.layout_requested_version);
-                self.phase = PagePhase::CssApplied;
-            }
-        }
-    }
-
-    fn try_apply_batch_result(&mut self) {
-        if let Some(resolved) = self.css_processor.try_receive() {
-            self.css_results_received += 1;
-            self.apply_resolved_styles_and_relayout(resolved);
-            self.needs_redraw = true;
-            self.fragment_ready_version = Some(self.layout_requested_version);
-            self.phase = PagePhase::CssApplied;
-        }
-    }
-
-    fn advance_classic_scripts(&mut self, tasks: &mut Vec<WebViewTask>) {
-        if self.js_policy == JsPolicy::Disabled {
-            self.phase = PagePhase::ScriptApplied;
-            return;
-        }
-
-        self.schedule_non_blocking_scripts(tasks);
-
-        while self.next_script_index < self.classic_scripts.len() {
-            let script = self.classic_scripts[self.next_script_index].clone();
-            let label = script.label();
-            let node_id = self
-                .script_node_ids
-                .get(self.next_script_index)
-                .copied()
-                .flatten();
-            match script {
-                ClassicScript::ImportMap(source) => {
-                    self.next_script_index += 1;
-                    if let Some(base) = self.base_url().cloned() {
-                        self.queue_script_task(JsTask::RegisterImportMap { source, base });
-                    }
-                }
-                ClassicScript::Module { source, execution } => {
-                    // An inline async module can run immediately. Enqueue it
-                    // only after the preceding parser-blocking scripts.
-                    let index = self.next_script_index;
-                    self.next_script_index += 1;
-                    if let Some(info) = self.document_info() {
-                        self.queue_script_task(JsTask::LoadModule {
-                            source,
-                            base: info.base_url.clone(),
-                            node_id,
-                            deferred: (execution == ClassicScriptExecution::Defer).then_some(index),
-                        });
-                    }
-                }
-                ClassicScript::Inline(source) => {
-                    self.next_script_index += 1;
-                    self.queue_script_task(JsTask::RunElementScript {
-                        source,
-                        label,
-                        node_id,
-                    });
-                }
-                ClassicScript::External { url, execution } => {
-                    if execution != ClassicScriptExecution::Default {
-                        self.next_script_index += 1;
-                        continue;
-                    }
-
-                    let index = self.next_script_index;
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        self.pending_script_fetches.entry(index)
-                    {
-                        entry.insert(ClassicScriptExecution::Default);
-                        tasks.push(WebViewTask::Fetch {
-                            url,
-                            kind: FetchKind::Script { index },
-                        });
-                    }
-                    return;
-                }
-            }
-        }
-
-        self.advance_deferred_scripts();
-    }
-
-    fn schedule_non_blocking_scripts(&mut self, tasks: &mut Vec<WebViewTask>) {
-        if self.non_blocking_scripts_scheduled {
-            return;
-        }
-        self.non_blocking_scripts_scheduled = true;
-
-        for (index, script) in self.classic_scripts.iter().enumerate() {
-            let ClassicScript::External { url, execution } = script else {
-                continue;
-            };
-            if *execution == ClassicScriptExecution::Default {
-                continue;
-            }
-
-            self.pending_script_fetches.insert(index, *execution);
-            tasks.push(WebViewTask::Fetch {
-                url: url.clone(),
-                kind: FetchKind::Script { index },
-            });
-        }
-    }
-
-    fn advance_deferred_scripts(&mut self) {
-        loop {
-            let Some(index) =
-                (self.next_deferred_script_index..self.classic_scripts.len()).find(|&index| {
-                    matches!(
-                        self.classic_scripts.get(index),
-                        Some(
-                            ClassicScript::Module {
-                                execution: ClassicScriptExecution::Defer,
-                                ..
-                            } | ClassicScript::External {
-                                execution: ClassicScriptExecution::Defer,
-                                ..
-                            }
-                        )
-                    )
-                })
-            else {
-                self.dispatch_dom_content_loaded();
-                self.phase = PagePhase::ScriptApplied;
-                return;
-            };
-
-            let Some(task) = self.deferred_script_results.remove(&index) else {
-                return;
-            };
-            self.next_deferred_script_index = index + 1;
-            if let Some(task) = task {
-                self.queue_script_task(task);
-            }
-        }
-    }
-
-    /// Sends a script to the JS thread for ordered execution.
-    #[cfg(test)]
-    fn send_script(&mut self, source: &str, label: Option<&str>) {
-        self.queue_script_task(JsTask::RunScript {
-            source: source.to_string(),
-            label: label.map(str::to_string),
-        });
-    }
-
-    // Fetch scripts as soon as the parser discovers them. Only execution
-    // and DOMContentLoaded need to wait for the styled geometry.
-    fn queue_script_task(&mut self, task: JsTask) {
-        if let Some(processor) = self.js_processor.as_ref() {
-            if self.layout_pending {
-                self.scripts_awaiting_layout.push(task);
-            } else {
-                processor.send(task);
-                self.pending_js_tasks += 1;
-            }
-        }
-    }
-
-    fn dispatch_js_element_event(&mut self, dom_id: u64, event_type: &str) {
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::DispatchElementEvent {
-                dom_id,
-                event_type: event_type.to_string(),
-            });
-            self.pending_js_tasks += 1;
-        }
-    }
-
-    fn dispatch_dom_content_loaded(&mut self) {
-        self.queue_script_task(JsTask::DispatchDomContentLoaded);
-    }
-
-    fn dispatch_window_load(&mut self) {
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::DispatchWindowLoad);
-            self.pending_js_tasks += 1;
-            self.window_load_dispatched = true;
-        }
-    }
-
-    /// Whether any JS-visible subresource work still awaits its round trip
-    /// (classic/dynamic scripts, stylesheets, images, or `fetch()` requests).
-    ///
-    /// When this returns `false` the JS thread is idle, so its `mirror` DOM
-    /// matches the committed tree and the page can be considered fully loaded.
-    fn has_pending_subresource_work(&self) -> bool {
-        !self.pending_script_fetches.is_empty()
-            || !self.pending_module_fetches.is_empty()
-            || !self.pending_module_fetch_urls.is_empty()
-            || self.pending_module_scripts
-            || !self.pending_js_fetches.is_empty()
-            || !self.pending_iframe_fetches.is_empty()
-            || !self.pending_dynamic_scripts.is_empty()
-            || !self.pending_dynamic_styles.is_empty()
-            || !self.pending_dynamic_images.is_empty()
-    }
-
-    fn run_due_js_timers(&mut self) {
-        if self.js_dom_dirty || self.in_flight_timer_version.is_some() {
-            // A write-back sync is owed, or a timer tick is already in flight.
-            // Avoid queuing redundant timer pokes while the JS worker is busy.
-            return;
-        }
-        let Some(due) = self.next_js_timer_due else {
-            return;
-        };
-        if due > Instant::now() {
-            return;
-        }
-        if let Some(processor) = self.js_processor.as_ref() {
-            let version = processor.send(JsTask::RunTimers);
-            self.in_flight_timer_version = Some(version);
-        }
-    }
-
-    /// Drains module fetch requests the blocked JS thread is waiting on.
-    fn collect_module_fetch_requests(&mut self) {
-        let Some(processor) = self.js_processor.as_ref() else {
-            return;
-        };
-        self.pending_module_fetches
-            .extend(processor.try_receive_module_requests());
-    }
-
-    fn schedule_module_fetches(&mut self, tasks: &mut Vec<WebViewTask>) {
-        let requests = std::mem::take(&mut self.pending_module_fetches);
-        for request in requests {
-            match self.resolve_url(&request.url) {
-                Ok(url) => {
-                    self.pending_module_fetch_urls
-                        .insert(request.id, url.clone());
-                    if let Some(cb) = &self.on_fetch {
-                        cb(
-                            &url,
-                            FetchKind::JsModule {
-                                request_id: request.id,
-                            },
-                        );
-                    }
-                    tasks.push(WebViewTask::Fetch {
-                        url,
-                        kind: FetchKind::JsModule {
-                            request_id: request.id,
-                        },
-                    });
-                }
-                Err(error) => self.on_module_fetch_failed(
-                    request.id,
-                    format!("Failed to parse module URL: {error}"),
-                ),
-            }
-        }
-    }
-
-    fn schedule_js_fetches(&mut self, tasks: &mut Vec<WebViewTask>) {
-        let requests = std::mem::take(&mut self.pending_js_fetches);
-
-        for request in requests {
-            match self.resolve_url(&request.url) {
-                Ok(url) => {
-                    if let Some(cb) = &self.on_fetch {
-                        cb(
-                            &url,
-                            FetchKind::JavaScript {
-                                request_id: request.id,
-                                use_cookies: request.use_cookies,
-                                method: request.method.clone(),
-                                headers: request.headers.clone(),
-                                body: request.body.clone(),
-                            },
-                        );
-                    }
-                    tasks.push(WebViewTask::Fetch {
-                        url,
-                        kind: FetchKind::JavaScript {
-                            request_id: request.id,
-                            use_cookies: request.use_cookies,
-                            method: request.method,
-                            headers: request.headers,
-                            body: request.body,
-                        },
-                    });
-                }
-                Err(error) => self
-                    .on_js_fetch_failed(request.id, format!("Failed to parse fetch URL: {error}")),
-            }
-        }
-    }
-
-    /// Emits queued script-initiated top-level navigations (form submits).
-    /// Each navigation restarts the page-load cycle for the target URL.
-    fn schedule_navigations(&mut self, tasks: &mut Vec<WebViewTask>) {
-        let requests = std::mem::take(&mut self.pending_navigations);
-        for crate::engine::js::JsNavigation {
-            url: url_text,
-            post_body,
-        } in requests
-        {
-            match self.resolve_url(&url_text) {
-                Ok(url) => {
-                    log::info!("Script navigation requested: {url}");
-                    if let Some(cb) = &self.on_navigation {
-                        cb(&url);
-                    }
-                    tasks.push(WebViewTask::Navigate { url, post_body });
-                }
-                Err(error) => {
-                    log::warn!("Dropping script navigation to {url_text}: {error}");
-                }
-            }
-        }
-    }
-
-    fn schedule_iframe_fetches(&mut self, tasks: &mut Vec<WebViewTask>) {
-        let requests = std::mem::take(&mut self.pending_iframe_fetches);
-
-        for request in requests {
-            match Url::parse(&request.url) {
-                Ok(url) => {
-                    log::info!("Iframe fetch requested in WebView: url={}", url);
-                    if let Some(cb) = &self.on_fetch {
-                        cb(
-                            &url,
-                            FetchKind::Iframe {
-                                dom_id: request.dom_id,
-                            },
-                        );
-                    }
-                    tasks.push(WebViewTask::Fetch {
-                        url,
-                        kind: FetchKind::Iframe {
-                            dom_id: request.dom_id,
-                        },
-                    })
-                }
-                Err(error) => {
-                    log::warn!("Failed to parse iframe URL: {error}");
-                    self.on_iframe_fetch_failed(request.dom_id);
-                }
-            }
-        }
-    }
-
-    fn schedule_dynamic_scripts(&mut self, tasks: &mut Vec<WebViewTask>) {
-        let requests = std::mem::take(&mut self.pending_dynamic_scripts);
-
-        for request in requests {
-            if request.kind == ScriptKind::ImportMap {
-                if let JsDynamicScriptSource::Inline(source) = request.source
-                    && let Some(base) = self.base_url().cloned()
-                {
-                    self.queue_script_task(JsTask::RegisterImportMap { source, base });
-                }
-                continue;
-            }
-            if request.kind == ScriptKind::Module {
-                if let Some(info) = self.document_info() {
-                    self.queue_script_task(JsTask::LoadModule {
-                        source: request.source,
-                        base: info.base_url.clone(),
-                        node_id: Some(request.node_id),
-                        deferred: None,
-                    });
-                }
-                continue;
-            }
-            match request.source {
-                JsDynamicScriptSource::Inline(source) => {
-                    let label = format!("dynamic inline script #{}", request.node_id);
-                    self.queue_script_task(JsTask::RunElementScript {
-                        source,
-                        label: Some(label),
-                        node_id: Some(request.node_id),
-                    });
-                    self.dispatch_js_element_event(request.node_id, "load");
-                }
-                JsDynamicScriptSource::External(source) => match self.resolve_url(&source) {
-                    Ok(url) => {
-                        if let Some(cb) = &self.on_fetch {
-                            cb(
-                                &url,
-                                FetchKind::DynamicScript {
-                                    node_id: request.node_id,
-                                },
-                            );
-                        }
-                        tasks.push(WebViewTask::Fetch {
-                            url,
-                            kind: FetchKind::DynamicScript {
-                                node_id: request.node_id,
-                            },
-                        });
-                    }
-                    Err(error) => {
-                        log::warn!("Failed to resolve dynamic script URL: {error}");
-                        self.on_dynamic_script_fetch_failed(request.node_id);
-                    }
-                },
-            }
-        }
-    }
-
-    fn schedule_dynamic_styles(&mut self, tasks: &mut Vec<WebViewTask>) {
-        let requests = std::mem::take(&mut self.pending_dynamic_styles);
-
-        for request in requests {
-            match self.resolve_url(&request.url) {
-                Ok(url) => {
-                    if let Some(cb) = &self.on_fetch {
-                        cb(
-                            &url,
-                            FetchKind::DynamicCss {
-                                node_id: request.node_id,
-                            },
-                        );
-                    }
-                    tasks.push(WebViewTask::Fetch {
-                        url,
-                        kind: FetchKind::DynamicCss {
-                            node_id: request.node_id,
-                        },
-                    });
-                }
-                Err(error) => {
-                    log::warn!("Failed to resolve dynamic stylesheet URL: {error}");
-                    self.on_dynamic_style_fetch_failed(request.node_id);
-                }
-            }
-        }
-    }
-
-    fn schedule_dynamic_images(&mut self, tasks: &mut Vec<WebViewTask>) {
-        let requests = std::mem::take(&mut self.pending_dynamic_images);
-
-        for request in requests {
-            match self.resolve_url(&request.source) {
-                Ok(url) => {
-                    if let Some(cb) = &self.on_fetch {
-                        cb(
-                            &url,
-                            FetchKind::Image {
-                                source: request.source.clone(),
-                            },
-                        );
-                    }
-                    tasks.push(WebViewTask::Fetch {
-                        url,
-                        kind: FetchKind::Image {
-                            source: request.source,
-                        },
-                    });
-                }
-                Err(error) => {
-                    log::warn!("Failed to resolve dynamic image URL: {error}");
-                    self.finish_image(request.source, false);
-                }
-            }
-        }
-    }
-
-    fn queue_css_images(&mut self, css: &str, base_url: &Url) {
-        for source in collect_css_image_sources(css) {
-            if self.images.contains_key(&source)
-                || self
-                    .pending_images
-                    .iter()
-                    .any(|(pending, _)| pending == &source)
-            {
-                continue;
-            }
-            if let Ok(url) = resolve_url(base_url, &source) {
-                self.pending_images.push((source, url));
-            }
-        }
-    }
-
-    fn schedule_pending_images(&mut self, tasks: &mut Vec<WebViewTask>) {
-        for (source, url) in std::mem::take(&mut self.pending_images) {
-            tasks.push(WebViewTask::Fetch {
-                url,
-                kind: FetchKind::Image { source },
-            });
-        }
-    }
-
-    /// Dispatches a click on the given DOM snapshot node id to the page's JS.
-    ///
-    /// Resolves the live DOM node behind the snapshot id, translates it to the
-    /// JS-facing dom id and hands the click to the JS thread. Returns whether
-    /// a redraw is needed; the JS result triggers the relayout once applied.
-    pub fn on_js_click(&mut self, dom_id: u32) -> bool {
-        let Some(processor) = self.js_processor.as_ref() else {
-            return false;
-        };
-        let Some(node) = self
-            .layout_dom_refs
-            .get(dom_id as usize)
-            .and_then(|weak| weak.upgrade())
-        else {
-            return false;
-        };
-        let Some(js_dom_id) = self.js_dom_ids.get(&(Rc::as_ptr(&node) as usize)) else {
-            return false;
-        };
-        processor.send(JsTask::Click { dom_id: *js_dom_id });
-        self.pending_js_tasks += 1;
-        false
-    }
-
-    /// Dispatches a `scroll` event on the given DOM snapshot node id to the
-    /// page's JS.
-    ///
-    /// Resolves the live DOM node behind the snapshot id, translates it to the
-    /// JS-facing dom id and hands the scroll to the JS thread. Returns whether
-    /// a redraw is needed; the JS result triggers the relayout once applied.
-    pub fn on_js_scroll(&mut self, dom_id: u32) -> bool {
-        let Some(processor) = self.js_processor.as_ref() else {
-            return false;
-        };
-        let Some(node) = self
-            .layout_dom_refs
-            .get(dom_id as usize)
-            .and_then(|weak| weak.upgrade())
-        else {
-            return false;
-        };
-        let Some(js_dom_id) = self.js_dom_ids.get(&(Rc::as_ptr(&node) as usize)) else {
-            return false;
-        };
-        processor.send(JsTask::Scroll { dom_id: *js_dom_id });
-        self.pending_js_tasks += 1;
-        false
-    }
-
-    fn ensure_text_measurer(&mut self) {
-        if self.text_measurer.is_none() {
-            self.text_measurer = Some(Arc::new(PlatformTextMeasurer::new().unwrap()));
-        }
-    }
-
-    /// Installs a text measurer created by the owning [`Tab`], so its shape
-    /// cache survives across navigations instead of being rebuilt (and
-    /// re-shaped from scratch) for every document.
-    ///
-    /// A `None` measurer leaves the web view to create its own on first use.
-    ///
-    /// [`Tab`]: crate::browser::core::tab::Tab
-    pub fn set_text_measurer(&mut self, measurer: Option<Arc<PlatformTextMeasurer>>) {
-        self.text_measurer = measurer;
-    }
-
-    /// The measurer this web view is using, if one has been created yet.
-    pub fn text_measurer(&self) -> Option<&Arc<PlatformTextMeasurer>> {
-        self.text_measurer.as_ref()
-    }
-
-    /// Builds a snapshot and hands the heavy tree construction to the background.
-    fn update_layout(&mut self) {
-        if self.docment_info.is_none() {
-            return;
-        }
-        self.ensure_text_measurer();
-
-        let doc_info = self.docment_info.as_ref().unwrap();
-        let dom_version = doc_info.dom.version();
-        // Snapshot construction happens at function scope so the profile log
-        // below can read accumulators regardless of which branch ran.
-        #[cfg(any(feature = "profile", debug_assertions))]
-        let mut snapshot_build_time = std::time::Duration::ZERO;
-        #[cfg(any(feature = "profile", debug_assertions))]
-        let mut snapshot_cached = false;
-
-        let (snapshot, dom_refs) = if let Some(cache) = &self.snapshot_cache
-            // The DOM is unchanged since the last snapshot: reuse it instead of
-            // re-cloning the whole tree (CSS/image relayouts dominate).
-            && cache.dom_version == dom_version
-        {
-            #[cfg(any(feature = "profile", debug_assertions))]
-            {
-                snapshot_cached = true;
-            }
-            (Arc::clone(&cache.snapshot), cache.dom_refs.clone())
-        } else {
-            perf_scope!(snapshot_build);
-            let (snapshot, dom_refs) = DomSnapshot::from_tree(&doc_info.dom.root);
-            #[cfg(any(feature = "profile", debug_assertions))]
-            {
-                snapshot_build_time = snapshot_build.elapsed();
-            }
-            let snapshot = Arc::new(snapshot);
-            self.snapshot_cache = Some(SnapshotCache {
-                dom_version,
-                snapshot: Arc::clone(&snapshot),
-                dom_refs: dom_refs.clone(),
-            });
-            (snapshot, dom_refs)
-        };
-        profile_log!(
-            target: "PageLoad",
-            log::Level::Info,
-            "[DomSnapshot] build: {:?} (cache hit: {})",
-            snapshot_build_time,
-            snapshot_cached,
-        );
-        let root = snapshot.roots()[0];
-
-        let media_environment =
-            layouter::css_resolver::MediaEnvironment::new(self.viewport, self.system_color_scheme);
-        let existing_custom_nodes = self.collect_custom_nodes();
-        let task = layouter::LayoutTask {
-            snapshot,
-            root,
-            resolved_styles: Arc::clone(&self.resolved_styles),
-            media_environment,
-            measurer: self.text_measurer.clone().unwrap(),
-            audio_sinks: Arc::clone(&self.audio_sinks),
-            system_color_scheme: self.system_color_scheme,
-            scripting_mode: self.js_policy.into(),
-            images: self.images.clone(),
-            audio: self.audio.clone(),
-            parent: InheritedCss {
-                text_flow_style: TextFlowStyle {
-                    font_size: 16.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            chain: ElementChain::default(),
-            write_back_sender: Some(self.write_back_tx.clone()),
-            styles_version: self.resolved_styles_version,
-            dom_version,
-            version: 0,
-            interaction: Arc::clone(&self.interaction_state),
-            interaction_version: self.interaction_version,
-            existing_custom_nodes,
-            animated_overrides: self.animated_overrides.clone(),
-        };
-        self.layout_dom_refs = dom_refs;
-        self.layout_requested_version = self.layout_processor.send(task);
-        self.layout_pending = true;
-    }
-
-    fn collect_custom_nodes(
-        &self,
-    ) -> std::collections::HashMap<u32, Arc<dyn crate::engine::ui::custom_node::CustomNode>> {
-        fn walk(
-            info: &InfoNode,
-            out: &mut std::collections::HashMap<
-                u32,
-                Arc<dyn crate::engine::ui::custom_node::CustomNode>,
-            >,
-        ) {
-            if let NodeKind::Custom { node, .. } = &info.kind
-                && let Some(dom_id) = info.dom_id
-            {
-                out.entry(dom_id).or_insert_with(|| Arc::clone(node));
-            }
-            for child in &info.children {
-                walk(child, out);
-            }
-        }
-        let mut out = std::collections::HashMap::new();
-        if let Some((_, info)) = &self.layout_and_info {
-            walk(info, &mut out);
-        }
-        out
-    }
-
-    pub(super) fn finish_image(&mut self, source: String, success: bool) {
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::FinishImage { source, success });
-            self.pending_js_tasks += 1;
-        }
-    }
-
-    /// Takes decoded images from the background thread and triggers a relayout.
-    fn try_apply_decoded_images(&mut self) {
-        while let Some((source, result)) = self.image_decoder.try_receive() {
-            self.pending_image_decodes -= 1;
-            match result {
-                Ok(image) => {
-                    self.images.insert(source.clone(), image);
-                    self.update_layout();
-                    self.decoded_image_events.push(source);
-                }
-                Err(error) => {
-                    log::warn!("Image decode failed: {error:#}");
-                    self.finish_image(source, false);
-                }
-            }
-        }
-    }
-
-    /// Takes completed layout results from the thread and makes them drawable.
-    fn try_apply_layout_results(&mut self) {
-        while let Some(result) = self.layout_processor.try_receive() {
-            let LayoutResult {
-                layout,
-                mut info,
-                animation_inputs,
-                version,
-            } = result;
-            if version < self.layout_requested_version {
-                continue;
-            }
-            // The builder initializes every node's scroll offset to 0, so a
-            // rebuilt tree would otherwise drop the scroll position (e.g. the
-            // viewport change on a window resize). Re-apply the offsets of the
-            // previous tree before swapping the new one in.
-            if let Some((_, old_info)) = self.layout_and_info.as_ref() {
-                let mut scroll_offsets = HashMap::new();
-                capture_scroll_offsets(old_info, &mut scroll_offsets);
-                apply_scroll_offsets(&mut info, &scroll_offsets);
-            }
-
-            self.layout_and_info = Some((layout, info));
-            self.latest_animation_inputs = animation_inputs;
-            self.layout_applied_version = version;
-            self.layout_pending = false;
-            self.needs_redraw = true;
-            // The fresh tree has no geometry yet (positioning normally happens
-            // during draws). Position it right away so input events arriving
-            // before the next redraw still hit-test against real boxes.
-            self.relayout(self.viewport);
-        }
-    }
-
-    /// Takes completed JS results from the thread and commits them.
-    ///
-    /// A result that mutated the DOM carries a snapshot of the thread's mirror;
-    /// committing it replaces the authoritative tree, re-registers the JS dom
-    /// id map and triggers a relayout.
-    fn try_apply_js_results(&mut self) {
-        let results: Vec<JsTaskResult> = {
-            let Some(processor) = self.js_processor.as_ref() else {
-                return;
-            };
-            let mut results = Vec::new();
-            while let Some(result) = processor.try_receive() {
-                results.push(result);
-            }
-            results
-        };
-        for result in results {
-            self.pending_js_tasks = self.pending_js_tasks.saturating_sub(1);
-            self.pending_module_scripts = result.pending_module_scripts;
-            for index in result.ready_modules {
-                self.deferred_script_results
-                    .insert(index, Some(JsTask::EvaluateModule { index }));
-            }
-            self.pending_js_fetches.extend(result.fetch_requests);
-            self.pending_module_fetches.extend(result.module_requests);
-            self.pending_devtools_requests
-                .extend(result.devtools_requests);
-            let trace = result.js_trace;
-            self.js_trace_total = trace.total;
-            self.js_trace_dropped = trace.dropped;
-            self.js_trace_active = trace.active;
-            if !trace.events.is_empty() {
-                self.js_trace_events.extend(trace.events);
-                const MAX_UI_TRACE_EVENTS: usize = 1024;
-                if self.js_trace_events.len() > MAX_UI_TRACE_EVENTS {
-                    let excess = self.js_trace_events.len() - MAX_UI_TRACE_EVENTS;
-                    self.js_trace_events.drain(..excess);
-                }
-            }
-            self.js_console_results.extend(result.console_results);
-            self.pending_dynamic_scripts
-                .extend(result.dynamic_script_requests);
-            self.pending_dynamic_styles
-                .extend(result.dynamic_style_requests);
-            self.pending_dynamic_images
-                .extend(result.dynamic_image_requests);
-            self.pending_iframe_fetches
-                .extend(result.iframe_fetch_requests);
-            self.pending_navigations.extend(result.navigation_requests);
-
-            self.next_js_timer_due = result
-                .next_timer_due_in_ms
-                .map(|ms| Instant::now() + std::time::Duration::from_millis(ms));
-
-            if let Some(in_flight) = self.in_flight_timer_version
-                && result.version >= in_flight
-            {
-                // The newest timer poke has been processed (run or superseded),
-                // so its snapshot can no longer race the write-back sync.
-                self.in_flight_timer_version = None;
-            }
-
-            let Some(snapshot) = result.dom else {
-                continue;
-            };
-            let Some(info) = self.docment_info.as_mut() else {
-                continue;
-            };
-            // Commit the thread's mirror as the new authoritative tree. The
-            // rebuilt tree starts with a fresh version, so the cached snapshot
-            // and live layout references are stale and must be dropped.
-            let (tree, dom_ids) = snapshot.into_tree();
-            // Retain only iframe content for iframes still present; stale
-            // entries from removed iframes are dropped on the next nav anyway.
-            self.iframe_content.clear();
-            for iframe_doc in result.iframe_documents {
-                self.iframe_content
-                    .insert(iframe_doc.iframe_dom_id, iframe_doc.content);
-            }
-            info.dom = Rc::new(tree);
-            self.js_dom_ids = dom_ids;
-            // Splice committed iframe content under the host <iframe> nodes so
-            // layout/paint render it nested.
-            graft_iframe_documents(&info.dom, &self.js_dom_ids, &self.iframe_content);
-            self.snapshot_cache = None;
-            self.layout_dom_refs.clear();
-            self.interaction_state = Arc::new(InteractionState::default());
-            self.interaction_version = 0;
-
-            self.rebuild_styles_and_layout();
-            self.needs_redraw = true;
-        }
-    }
-
-    /// Syncs UI-side DOM mutations (write-backs, `update_page`) to the JS thread.
-    ///
-    /// Only runs when no JS task is in flight: mid-task the thread's mirror
-    /// legitimately diverges from the real tree, and committing an in-flight
-    /// snapshot after this sync would clobber the thread's newer mutations.
-    /// An in-flight `RunTimers` poke counts as in flight for the same reason:
-    /// its callback may mutate the mirror and commit a stale snapshot.
-    fn sync_dom_to_worker(&mut self) {
-        if !self.js_dom_dirty
-            || self.pending_js_tasks != 0
-            || self.in_flight_timer_version.is_some()
-        {
-            return;
-        }
-        let Some(processor) = self.js_processor.as_ref() else {
-            return;
-        };
-        let Some(doc_info) = self.docment_info.as_ref() else {
-            return;
-        };
-        let snapshot = DomSnapshot::from_mirror(&doc_info.dom.root, &self.js_dom_ids);
-        processor.send(JsTask::UpdateDom { snapshot });
-        self.pending_js_tasks += 1;
-        self.js_dom_dirty = false;
-    }
-
-    /// Applies form-control write-backs reported by custom components to the live DOM.
-    fn drain_write_backs(&mut self) {
-        use crate::engine::ui::registry::DomWrite;
-        let mut applied = false;
-        let mut submits: Vec<u32> = Vec::new();
-        while let Ok((node_id, write)) = self.write_back_rx.try_recv() {
-            if let Some(weak) = self.layout_dom_refs.get(node_id as usize)
-                && let Some(node) = weak.upgrade()
-            {
-                match write {
-                    DomWrite::Value(value) => node.borrow_mut().value.set_attr("value", value),
-                    DomWrite::Checked(checked) => {
-                        if checked
-                            && node.borrow().value.tag_name() == Some("input")
-                            && node
-                                .borrow()
-                                .value
-                                .get_attr("type")
-                                .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
-                        {
-                            Self::select_radio_group(&node);
-                        } else {
-                            node.borrow().set_checkedness(checked);
-                        }
-                    }
-                    DomWrite::Submit => submits.push(node_id),
-                }
-                applied = true;
-            }
-            self.needs_redraw = true;
-        }
-
-        if applied {
-            self.update_layout();
-        }
-        // The DOM mutated, so the cached snapshot is stale and must be rebuilt
-        // on the next relayout. Future JS mutations must also bump the version.
-        if applied && let Some(doc_info) = self.docment_info.as_mut() {
-            doc_info.dom.mark_dirty();
-        }
-        // The JS thread's mirror must reflect the new state; synced once
-        // the in-flight JS tasks have all been applied.
-        if applied {
-            self.js_dom_dirty = true;
-        }
-
-        // Dispatch `submit` events on forms whose text input received Enter.
-        // Sync the DOM to the JS mirror first so the onsubmit handler reads
-        // the current input value, then fire the event.
-        if !submits.is_empty() {
-            self.sync_dom_to_worker();
-            let Some(processor) = self.js_processor.as_ref() else {
-                return;
-            };
-            for node_id in submits {
-                let Some(weak) = self.layout_dom_refs.get(node_id as usize) else {
-                    continue;
-                };
-                let Some(node) = weak.upgrade() else {
-                    continue;
-                };
-                let js_dom_id = Rc::as_ptr(&node) as usize;
-                let Some(&js_dom_id) = self.js_dom_ids.get(&js_dom_id) else {
-                    continue;
-                };
-                processor.send(JsTask::DispatchElementEvent {
-                    dom_id: js_dom_id,
-                    event_type: "submit".to_string(),
-                });
-            }
-        }
-    }
-
-    fn select_radio_group(node: &NodeRef<HtmlNodeType>) {
-        let name = node.borrow().value.get_attr("name").map(str::to_owned);
-        if let Some(name) = name {
-            let root = Self::tree_root_of(node);
-            let mut stack = vec![root];
-            while let Some(current) = stack.pop() {
-                let children = current.borrow().children().to_vec();
-                for child in children {
-                    let borrow = child.borrow();
-                    let is_radio = borrow.value.tag_name() == Some("input")
-                        && borrow
-                            .value
-                            .get_attr("type")
-                            .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
-                        && borrow.value.get_attr("name") == Some(name.as_str());
-                    drop(borrow);
-                    if is_radio {
-                        child
-                            .borrow()
-                            .set_checkedness(std::rc::Rc::ptr_eq(&child, node));
-                    }
-                    stack.push(child);
-                }
-            }
-        } else {
-            node.borrow().set_checkedness(true);
-        }
-    }
-
-    fn tree_root_of(node: &NodeRef<HtmlNodeType>) -> NodeRef<HtmlNodeType> {
-        let mut current = std::rc::Rc::clone(node);
-        loop {
-            let parent = current.borrow().parent();
-            match parent {
-                Some(p) => current = p,
-                None => return current,
-            }
-        }
-    }
-
-    /// Returns the cursor style for the element under the given point, if any.
-    ///
-    /// The point is in CSS pixels relative to the viewport origin.
-    ///
-    /// Walks the hit path from innermost to outermost. The first node with an
-    /// explicit `cursor` (anything other than `auto`) wins. If every node is
-    /// `auto`, text nodes get `text` (I-beam) and everything else gets
-    /// `default`.
-    pub fn cursor_at(&self, x: f32, y: f32) -> Option<CursorStyle> {
-        let (layout, info) = self.layout_and_info.as_ref()?;
-        let path = hit_test(layout, info, x, y);
-
-        let mut has_text_node = false;
-        for hit in path.iter() {
-            match &hit.info.kind {
-                NodeKind::Text { .. } => {
-                    has_text_node = true;
-                }
-                NodeKind::Container { style, .. }
-                | NodeKind::Custom { style, .. }
-                | NodeKind::Svg { style, .. } => match &style.cursor {
-                    CursorStyle::Keyword(CursorKeyword::Auto) => continue,
-                    other => return Some(other.clone()),
-                },
-                _ => continue,
-            }
-        }
-
-        if has_text_node {
-            Some(CursorStyle::Keyword(CursorKeyword::Text))
-        } else {
-            Some(CursorStyle::Keyword(CursorKeyword::Default))
-        }
-    }
-
-    /// Returns the inspector-facing DOM id of the element at page-space `(x, y)`.
-    ///
-    /// Hit-tests the layout tree at the given point, finds the corresponding
-    /// DOM node, and interns it in [`DomIdRegistry`] so the id is stable across
-    /// DevTools queries within the same document. Returns `None` when no DOM
-    /// element is under the point.
-    pub fn inspect_element_at(&mut self, x: f32, y: f32) -> Option<u64> {
-        let (layout, info) = self.layout_and_info.as_ref()?;
-        let path = hit_test(layout, info, x, y);
-        let layout_dom_id = hit_dom_id(&path)? as usize;
-
-        // Resolve the live node from the snapshot cache's dom_refs, then
-        // intern it in DomIdRegistry for a stable inspector-facing id.
-        let node = self
-            .snapshot_cache
-            .as_ref()
-            .and_then(|cache| cache.dom_refs.get(layout_dom_id))
-            .and_then(Weak::upgrade)?;
-        let mut registry = self.inspector_ids.borrow_mut();
-        Some(registry.intern(&node))
-    }
-
-    pub fn navigate(&mut self) {
-        self.reset_for_navigation();
-    }
-
-    /// Loads a URL, resetting the WebView state and notifying the embedder via
-    /// [`on_navigation`](Self::set_on_navigation).
-    ///
-    /// The embedder is responsible for fetching the document and calling
-    /// [`on_html_fetched`](Self::on_html_fetched) with the result. If no
-    /// `on_navigation` callback is set, this method only resets internal state
-    /// without requesting a fetch.
-    pub fn load_url(&mut self, url: &Url) {
-        if let Some(cb) = &self.on_navigation {
-            cb(url);
-        } else {
-            // No embedder callback: just reset state, waiting for explicit
-            // on_html_fetched from the in-tree browser core.
-            self.reset_for_navigation();
-        }
-    }
-
-    /// Sets the callback invoked when the WebView requests navigation to a URL.
-    pub fn set_on_navigation<F>(&mut self, cb: F)
-    where
-        F: Fn(&Url) + 'static,
-    {
-        self.on_navigation = Some(Box::new(cb));
-    }
-
-    /// Sets the callback invoked when the WebView needs to fetch a resource.
-    pub fn set_on_fetch<F>(&mut self, cb: F)
-    where
-        F: Fn(&Url, FetchKind) + 'static,
-    {
-        self.on_fetch = Some(Box::new(cb));
-    }
-
-    /// Sets the callback invoked when a page script logs a console message.
-    pub fn set_on_console<F>(&mut self, cb: F)
-    where
-        F: Fn(u32, &str) + 'static,
-    {
-        self.on_console = Some(Box::new(cb));
-    }
-
-    /// Sets the callback invoked when page script requests DevTools inspection.
-    pub fn set_on_inspect_request<F>(&mut self, cb: F)
-    where
-        F: Fn(u64, &str, &str) + 'static,
-    {
-        self.on_inspect_request = Some(Box::new(cb));
-    }
-
-    fn reset_for_navigation(&mut self) {
-        if self.phase != PagePhase::Init {
-            self.phase = PagePhase::BeforeHtmlParsing;
-        }
-
-        self.docment_info = None;
-        self.pending_css_urls.clear();
-        self.pending_css_imports.clear();
-        self.css_sheets.clear();
-        self.css_import_fetches.clear();
-        self.pending_images.clear();
-        self.pending_audio.clear();
-        self.pending_navigations.clear();
-        self.loaded_css.clear();
-        self.linked_css.clear();
-        self.images.clear();
-        self.decoded_image_events.clear();
-        self.audio.clear();
-        Arc::make_mut(&mut self.resolved_styles).clear();
-        Arc::make_mut(&mut self.resolved_keyframes).clear();
-        self.layout_and_info = None;
-
-        self.needs_redraw = false;
-
-        self.css_processor = css::processor::CssProcessor::new();
-        self.css_results_expected = 0;
-        self.css_results_received = 0;
-
-        self.layout_processor = layouter::LayoutProcessor::new();
-        self.layout_pending = false;
-        self.layout_requested_version = 0;
-        self.layout_applied_version = 0;
-        self.positioned_layout = None;
-        self.js_computed_styles_layout_version = None;
-        self.js_layout_metrics_key = None;
-        self.layout_dom_refs.clear();
-        self.interaction_state = Arc::new(InteractionState::default());
-        self.interaction_version = 0;
-        self.snapshot_cache = None;
-
-        self.animation_runtime.clear();
-        self.animation_last_tick = None;
-        self.animation_time_ms = 0.0;
-        self.animated_overrides.clear();
-        self.animation_visible = true;
-        self.latest_animation_inputs.clear();
-        self.js_processor = None;
-        self.js_dom_ids.clear();
-        self.pending_js_tasks = 0;
-        self.js_dom_dirty = false;
-        self.in_flight_timer_version = None;
-        self.next_js_timer_due = None;
-        self.pending_js_fetches.clear();
-        self.pending_devtools_requests.clear();
-        self.reset_js_trace_buffer();
-        self.inspector_ids.borrow_mut().clear();
-        self.selected_dom_id = None;
-        self.pending_dynamic_scripts.clear();
-        self.pending_dynamic_styles.clear();
-        self.pending_dynamic_images.clear();
-        self.pending_iframe_fetches.clear();
-        self.iframe_content.clear();
-        self.classic_scripts.clear();
-        self.script_node_ids.clear();
-        self.next_script_index = 0;
-        self.pending_script_fetches.clear();
-        self.scripts_awaiting_layout.clear();
-        self.pending_module_fetches.clear();
-        self.pending_module_fetch_urls.clear();
-        self.non_blocking_scripts_scheduled = false;
-        self.deferred_script_results.clear();
-        self.pending_module_scripts = false;
-        self.next_deferred_script_index = 0;
-        self.pending_fragment_scroll = None;
-        self.fragment_ready_version = None;
-        let (write_back_tx, write_back_rx) = mpsc::channel();
-        self.write_back_tx = write_back_tx;
-        self.write_back_rx = write_back_rx;
-    }
-
-    pub fn set_system_color_scheme(&mut self, scheme: ColorScheme) {
-        if self.system_color_scheme == scheme {
-            return;
-        }
-        self.system_color_scheme = scheme;
-        self.update_layout();
-    }
-
-    pub fn title(&self) -> Option<&String> {
-        self.docment_info.as_ref().map(|d| &d.title)
-    }
-
-    /// Runs the box-positioning pass over the current layout tree unless it
-    /// has already been positioned for the current version + viewport.
-    ///
-    /// Background layout results arrive unpositioned (geometry is computed on
-    /// the main thread), so this must run before the tree is used for anything
-    /// geometry-sensitive — drawing, but crucially also hit-testing. Without
-    /// the eager call in [`WebView::try_apply_layout_results`], a click landing
-    /// between a result being applied and the next draw would walk boxes with
-    /// no geometry and find nothing.
-    fn position_layout_if_needed(&mut self) {
-        let viewport = self.viewport;
-        if self.positioned_layout == Some((self.layout_applied_version, viewport)) {
-            return;
-        }
-        let Some((layout, info)) = self.layout_and_info.as_mut() else {
-            return;
-        };
-
-        let mut position = || {
-            for _ in 0..3 {
-                ui_layout::LayoutEngine::layout(layout, viewport.0, viewport.1);
-                if !layouter::constrain_auto_grid_track_items(layout) {
-                    break;
-                }
-            }
-            layouter::correct_atomic_inline_spacing_with_info(layout, info);
-            layouter::align_table_columns(layout, info);
-            layouter::refresh_missing_text_layout_results(layout, info, viewport);
-            layouter::resolve_anchor_positioning(layout, info);
-        };
-        if let Some(cache) = &self.snapshot_cache {
-            cache.snapshot.with_layout_stack(position);
-        } else {
-            position();
-        }
-
-        self.positioned_layout = Some((self.layout_applied_version, viewport));
-    }
-
-    /// Updates pointer interaction state used for `:hover`/`:active` resolution.
-    ///
-    /// Returns `true` when the state changed and a relayout was requested.
-    pub fn set_interaction_paths(&mut self, hovered_path: Vec<u32>, active_path: Vec<u32>) -> bool {
-        let next = InteractionState {
-            hovered_path,
-            active_path,
-        };
-        if *self.interaction_state == next {
-            return false;
-        }
-        self.interaction_state = Arc::new(next);
-        self.interaction_version = self.interaction_version.saturating_add(1);
-        self.update_layout();
-        true
-    }
-
-    pub fn clear_active_interaction(&mut self) -> bool {
-        if self.interaction_state.active_path.is_empty() {
-            return false;
-        }
-        let next = InteractionState {
-            hovered_path: self.interaction_state.hovered_path.clone(),
-            active_path: Vec::new(),
-        };
-        self.interaction_state = Arc::new(next);
-        self.interaction_version = self.interaction_version.saturating_add(1);
-        self.update_layout();
-        true
-    }
-
-    pub fn relayout(&mut self, viewport: (f32, f32)) {
-        if self.viewport != viewport {
-            self.viewport = viewport;
-            if let Some(processor) = self.js_processor.as_ref() {
-                processor.send(JsTask::SetViewport {
-                    width: viewport.0,
-                    height: viewport.1,
-                });
-                self.pending_js_tasks += 1;
-            }
-            self.update_layout();
-        }
-        self.position_layout_if_needed();
-
-        if fragment_layout_is_ready(self.fragment_ready_version, self.layout_applied_version)
-            && let Some((layout, info)) = self.layout_and_info.as_mut()
-            && fragment_scroll_update(
-                layout,
-                info,
-                &self.layout_dom_refs,
-                self.pending_fragment_scroll.as_deref(),
-                viewport.1,
-            )
-        {
-            self.pending_fragment_scroll = None;
-            self.needs_redraw = true;
-        }
-
-        let Some((layout, info)) = self.layout_and_info.as_mut() else {
-            return;
-        };
-
-        // Serializing every laid-out node for `getBoundingClientRect` and
-        // `getComputedStyle` costs time proportional to the document size — on
-        // a heavy page it dominates the frame — and only a scripted page can
-        // observe the result. Skip it when no JS runtime is attached, and send
-        // only the half that actually changed.
-        if self.js_processor.is_none() {
-            return;
-        }
-        let layout_version = self.layout_applied_version;
-        let metrics_key = (
-            layout_version,
-            (viewport.0.to_bits(), viewport.1.to_bits()),
-            layout_scroll_signature(info),
-        );
-        let metrics_stale = self.js_layout_metrics_key != Some(metrics_key);
-        let styles_stale = self.js_computed_styles_layout_version != Some(layout_version);
-        if !metrics_stale && !styles_stale {
-            return;
-        }
-
-        let layout_metrics = metrics_stale.then(|| {
-            collect_js_layout_metrics(
-                layout,
-                info,
-                &self.layout_dom_refs,
-                &self.js_dom_ids,
-                viewport,
-            )
-        });
-        let computed_styles = styles_stale.then(|| {
-            collect_js_computed_styles(layout, info, &self.layout_dom_refs, &self.js_dom_ids)
-        });
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::SetLayoutMetrics {
-                metrics: layout_metrics,
-                computed_styles,
-            });
-            self.pending_js_tasks += 1;
-        }
-        if metrics_stale {
-            self.js_layout_metrics_key = Some(metrics_key);
-        }
-        if styles_stale {
-            self.js_computed_styles_layout_version = Some(layout_version);
-        }
-    }
-
-    /// Scrolls the already-loaded document to the fragment in `url` without
-    /// reloading it (same-document anchor navigation, e.g. `<a href="#id">`).
-    ///
-    /// The page stays loaded and only the scroll position and URL change; an
-    /// empty fragment scrolls back to the top of the document. Fragments are
-    /// percent-decoded before matching, so `#my%20id` reaches
-    /// `<div id="my id">`.
-    ///
-    /// The current document URL is recorded so page scripts (`location.hash`,
-    /// `location.href`) and the address bar reflect the new location.
-    pub fn scroll_to_fragment(&mut self, url: &Url) {
-        if let Some(info) = self.docment_info.as_mut() {
-            info.document_url = url.clone();
-        }
-        if let Some(processor) = self.js_processor.as_ref() {
-            processor.send(JsTask::SetDocumentUrl {
-                url: url.to_string(),
-            });
-            self.pending_js_tasks += 1;
-        }
-        self.pending_fragment_scroll = Some(url.fragment().unwrap_or("").to_string());
-        // The document is already laid out; do not wait for a fresh styling
-        // pass before revealing the fragment.
-        self.fragment_ready_version = Some(self.layout_applied_version);
-        self.needs_redraw = true;
-    }
-
-    /// Whether the current document has loaded and its latest layout can be
-    /// captured. Call after ticking and relayout. Future timers can still run.
-    pub fn is_ready_for_snapshot(&self) -> bool {
-        self.phase == PagePhase::ScriptApplied
-            && (self.js_processor.is_none() || self.window_load_dispatched)
-            && self.pending_js_tasks == 0
-            && self.in_flight_timer_version.is_none()
-            && !self.has_pending_subresource_work()
-            && self.pending_image_decodes == 0
-            && !self.layout_pending
-            && self.layout_and_info.is_some()
-    }
-
-    /// 現在描画可能な Layout / Info を返す（なければ None）
-    pub fn layout_and_info(&self) -> Option<(&LayoutNode, &InfoNode)> {
-        self.layout_and_info.as_ref().map(|(l, i)| (l, i))
-    }
-
-    pub fn layout_and_info_mut(&mut self) -> Option<(&LayoutNode, &mut InfoNode)> {
-        self.layout_and_info.as_mut().map(|(l, i)| (&*l, i))
-    }
-
-    /// Returns document info
-    pub fn document_info(&self) -> Option<&DocumentInfo> {
-        self.docment_info.as_ref()
-    }
-
-    pub fn document_url(&self) -> Option<&Url> {
-        self.docment_info.as_ref().map(|info| &info.document_url)
-    }
-
-    pub fn base_url(&self) -> Option<&Url> {
-        self.docment_info.as_ref().map(|info| &info.base_url)
-    }
-
-    /// Sets whether this view is visible for animation timing.
-    ///
-    /// When hidden, animation timelines are paused and no continuous redraw is
-    /// requested. Visibility changes take effect on the next tick/sample.
-    pub fn set_animation_visible(&mut self, visible: bool) {
-        if self.animation_visible == visible {
-            return;
-        }
-        self.animation_visible = visible;
-        // Reset tick marker so visibility transitions do not create a time jump.
-        self.animation_last_tick = None;
-    }
-
-    fn sample_animation_runtime(&mut self) {
-        if self.animation_visible {
-            let now = Instant::now();
-            if let Some(last) = self.animation_last_tick {
-                self.animation_time_ms += now.duration_since(last).as_secs_f64() * 1000.0;
-            }
-            // Avoid counting time spent before first visible sample and prevent
-            // large first-frame deltas after (re)becoming visible.
-            self.animation_last_tick = Some(now);
-        } else {
-            self.animation_last_tick = None;
-        }
-
-        let sample = self.animation_runtime.sample(
-            self.animation_time_ms,
-            self.animation_visible,
-            &self.latest_animation_inputs,
-            &self.resolved_keyframes,
-            self.system_color_scheme,
-        );
-
-        // Apply override changes even when runtime reports idle (e.g. final frame
-        // clears overrides after a transition/animation completes).
-        if sample.dirty || sample.overrides != self.animated_overrides {
-            self.animated_overrides = sample.overrides;
-            // Rebuild layout so animated values flow into layout/paint trees.
-            self.update_layout();
-            self.needs_redraw = true;
-        } else if sample.active {
-            self.needs_redraw = true;
-        }
-    }
-
-    pub fn needs_redraw(&self) -> bool {
-        self.needs_redraw
-            || self
-                .layout_and_info
-                .as_ref()
-                .is_some_and(|(_, info)| crate::engine::input::any_custom_node_needs_repaint(info))
-    }
-
-    pub fn clear_redraw_flag(&mut self) {
-        self.needs_redraw = false;
-    }
-
-    fn resolve_url(&self, url: &str) -> Result<Url, url::ParseError> {
-        let base = self
-            .docment_info
-            .as_ref()
-            .map(|info| &info.base_url)
-            .ok_or(url::ParseError::RelativeUrlWithoutBase)?;
-
-        Url::parse(url).or_else(|_| base.join(url))
-    }
-}
-
-/// Hashes the scroll offsets of every laid-out node.
-///
-/// Scrolling moves boxes without rebuilding the layout tree, so the offsets are
-/// part of the identity of the geometry snapshot handed to the JS runtime.
-/// The walk allocates nothing and only reads offsets, so it is far cheaper than
-/// the serialization it guards.
-fn layout_scroll_signature(info: &InfoNode) -> u64 {
-    fn mix(hash: &mut u64, value: f32) {
-        *hash = (*hash ^ u64::from(value.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    fn walk(info: &InfoNode, hash: &mut u64) {
-        let (x, y) = info.kind.scroll_offsets();
-        mix(hash, x);
-        mix(hash, y);
-        for child in &info.children {
-            walk(child, hash);
-        }
-    }
-
-    let mut hash = 0xcbf2_9ce4_8422_2325;
-    walk(info, &mut hash);
-    hash
-}
-
-/// Builds the geometry snapshot used by DOM measurement APIs from the same
-/// layout boxes and scroll offsets consumed by painting and hit testing.
-///
-/// Sticky-position paint offsets are applied exactly like the renderer applies
-/// them (same scrollport resolution), so `getBoundingClientRect()` agrees with
-/// what is drawn.
-fn collect_js_layout_metrics(
-    layout: &LayoutNode,
-    info: &InfoNode,
-    dom_refs: &[Weak<RefCell<TreeNode<HtmlNodeType>>>],
-    js_dom_ids: &HashMap<usize, u64>,
-    viewport: (f32, f32),
-) -> HashMap<u64, JsLayoutMetrics> {
-    let mut metrics = HashMap::new();
-    let (scroll_x, scroll_y) = info.kind.scroll_offsets();
-    let root_viewport = StickyViewport {
-        top_left: (-scroll_x, scroll_y),
-        size: viewport,
-    };
-    let containing = layout
-        .layout_box
-        .iter()
-        .next()
-        .map_or((0.0, 0.0), |b| (b.content_box.width, b.content_box.height));
-    collect_js_layout_metrics_inner(
-        layout,
-        info,
-        dom_refs,
-        js_dom_ids,
-        (0.0, 0.0),
-        (0.0, 0.0),
-        (0.0, 0.0),
-        true,
-        root_viewport,
-        containing,
-        viewport,
-        &mut metrics,
-    );
-    metrics
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_js_layout_metrics_inner(
-    layout: &LayoutNode,
-    info: &InfoNode,
-    dom_refs: &[Weak<RefCell<TreeNode<HtmlNodeType>>>],
-    js_dom_ids: &HashMap<usize, u64>,
-    parent_content_origin: (f32, f32),
-    inherited_scroll: (f32, f32),
-    offset_parent_padding_origin: (f32, f32),
-    is_root: bool,
-    sticky_viewport: StickyViewport,
-    containing: (f32, f32),
-    viewport_size: (f32, f32),
-    metrics: &mut HashMap<u64, JsLayoutMetrics>,
-) {
-    let is_fixed = layout.style().position.kind == ui_layout::Position::Fixed;
-    let effective_scroll = if is_fixed {
-        (0.0, 0.0)
-    } else {
-        inherited_scroll
-    };
-    let own_scroll = info.kind.scroll_offsets();
-    let child_scroll = if is_fixed {
-        own_scroll
-    } else {
-        (
-            inherited_scroll.0 + own_scroll.0,
-            inherited_scroll.1 + own_scroll.1,
-        )
-    };
-
-    // Shift sticky boxes so each specified inset stays within the visible area
-    // of the nearest scrollport, matching the renderer's paint offset. Fixed
-    // boxes are positioned relative to the viewport and never stick.
-    let is_sticky = layout.style().position.kind == ui_layout::Position::Sticky;
-    let sticky_push = if is_sticky && !is_fixed {
-        layout
-            .layout_box
-            .iter()
-            .next()
-            .and_then(|bm| {
-                bm.sticky_edges
-                    .map(|edges| sticky_offset(&edges, &bm.border_box, sticky_viewport, containing))
-            })
-            .unwrap_or((0.0, 0.0))
-    } else {
-        (0.0, 0.0)
-    };
-
-    let boxes: Vec<_> = layout.layout_box.iter().collect();
-    if let Some(first) = boxes.first() {
-        let mut page_left = parent_content_origin.0 + first.border_box.x + sticky_push.0;
-        let mut page_top = parent_content_origin.1 + first.border_box.y + sticky_push.1;
-        let mut page_right = page_left + first.border_box.width;
-        let mut page_bottom = page_top + first.border_box.height;
-        for model in boxes.iter().skip(1) {
-            let left = parent_content_origin.0 + model.border_box.x + sticky_push.0;
-            let top = parent_content_origin.1 + model.border_box.y + sticky_push.1;
-            page_left = page_left.min(left);
-            page_top = page_top.min(top);
-            page_right = page_right.max(left + model.border_box.width);
-            page_bottom = page_bottom.max(top + model.border_box.height);
-        }
-
-        if let Some(node) = info
-            .dom_id
-            .and_then(|id| dom_refs.get(id as usize))
-            .and_then(Weak::upgrade)
-        {
-            let node_key = Rc::as_ptr(&node) as usize;
-            if let Some(dom_id) = js_dom_ids.get(&node_key).copied() {
-                // `offsetLeft/Top` are relative to the offsetParent padding edge.
-                // The offsetParent is the nearest positioned ancestor, or the
-                // root (initial containing block) when none exists. `fixed`
-                // elements use the viewport as their reference.
-                let (offset_origin_x, offset_origin_y) = if is_fixed {
-                    (0.0, 0.0)
-                } else {
-                    offset_parent_padding_origin
-                };
-                metrics.insert(
-                    dom_id,
-                    JsLayoutMetrics {
-                        offset_left: (page_left - offset_origin_x) as f64,
-                        offset_top: (page_top - offset_origin_y) as f64,
-                        offset_width: (page_right - page_left) as f64,
-                        offset_height: (page_bottom - page_top) as f64,
-                        client_width: first.padding_box.width as f64,
-                        client_height: first.padding_box.height as f64,
-                        rect_left: (page_left - effective_scroll.0) as f64,
-                        rect_top: (page_top - effective_scroll.1) as f64,
-                        rect_width: (page_right - page_left) as f64,
-                        rect_height: (page_bottom - page_top) as f64,
-                    },
-                );
-            }
-        }
-
-        // Sticky viewport state for this subtree, rebased into each child's
-        // parent-content space exactly as the renderer does: a node that
-        // scrolls its own content (or the root) becomes the scrollport for its
-        // descendants; otherwise the inherited visible region shifts by the
-        // node's content-box offset.
-        let child_viewport = if is_root || is_scrollport(&info.kind) {
-            let bm = layout.layout_box.iter().next();
-            StickyViewport {
-                top_left: bm.as_ref().map_or((0.0, 0.0), |b| {
-                    (
-                        b.padding_box.x - b.content_box.x - own_scroll.0,
-                        b.padding_box.y - b.content_box.y + own_scroll.1,
-                    )
-                }),
-                size: if is_root {
-                    viewport_size
-                } else {
-                    bm.map_or(viewport_size, |b| {
-                        (b.padding_box.width, b.padding_box.height)
-                    })
-                },
-            }
-        } else {
-            let bm = layout.layout_box.iter().next();
-            StickyViewport {
-                top_left: bm.map_or(sticky_viewport.top_left, |b| {
-                    (
-                        sticky_viewport.top_left.0 - b.content_box.x,
-                        sticky_viewport.top_left.1 - b.content_box.y,
-                    )
-                }),
-                size: sticky_viewport.size,
-            }
-        };
-        let child_containing = layout
-            .layout_box
-            .iter()
-            .next()
-            .map_or(containing, |b| (b.content_box.width, b.content_box.height));
-        let child_origin = (
-            parent_content_origin.0 + first.content_box.x + sticky_push.0,
-            parent_content_origin.1 + first.content_box.y + sticky_push.1,
-        );
-        // Positioned elements (and the root) form the offsetParent for static
-        // descendants; their padding edge is the reference for offsetLeft/Top.
-        let is_positioned = !matches!(layout.style().position.kind, ui_layout::Position::Static);
-        let child_offset_parent_padding_origin = if is_root || is_positioned {
-            (
-                parent_content_origin.0 + first.padding_box.x + sticky_push.0,
-                parent_content_origin.1 + first.padding_box.y + sticky_push.1,
-            )
-        } else {
-            offset_parent_padding_origin
-        };
-        for (child_layout, child_info) in layout.children.iter().zip(&info.children) {
-            if let Some(child_layout) = child_layout.node() {
-                collect_js_layout_metrics_inner(
-                    child_layout,
-                    child_info,
-                    dom_refs,
-                    js_dom_ids,
-                    child_origin,
-                    child_scroll,
-                    child_offset_parent_padding_origin,
-                    false,
-                    child_viewport,
-                    child_containing,
-                    viewport_size,
-                    metrics,
-                );
-            }
-        }
-    }
-}
-
-/// Serializes each laid-out node's computed CSS values (resolved cascade
-/// result plus box geometry) for `getComputedStyle`, keyed by stable
-/// JS-facing DOM id.
-fn collect_js_computed_styles(
-    layout: &LayoutNode,
-    info: &InfoNode,
-    dom_refs: &[Weak<RefCell<TreeNode<HtmlNodeType>>>],
-    js_dom_ids: &HashMap<usize, u64>,
-) -> HashMap<u64, Vec<(String, String)>> {
-    let mut computed = HashMap::new();
-    collect_js_computed_styles_inner(layout, info, dom_refs, js_dom_ids, &mut computed);
-    computed
-}
-
-fn collect_js_computed_styles_inner(
-    layout: &LayoutNode,
-    info: &InfoNode,
-    dom_refs: &[Weak<RefCell<TreeNode<HtmlNodeType>>>],
-    js_dom_ids: &HashMap<usize, u64>,
-    computed: &mut HashMap<u64, Vec<(String, String)>>,
-) {
-    if layout.layout_box.is_empty() {
-        return;
-    }
-
-    if let Some(node) = info
-        .dom_id
-        .and_then(|id| dom_refs.get(id as usize))
-        .and_then(Weak::upgrade)
-    {
-        let node_key = Rc::as_ptr(&node) as usize;
-        if let Some(dom_id) = js_dom_ids.get(&node_key).copied() {
-            let declarations = computed_style_declarations(layout, info);
-            if !declarations.is_empty() {
-                computed.insert(dom_id, declarations);
-            }
-        }
-    }
-
-    for (child_layout, child_info) in layout.children.iter().zip(&info.children) {
-        if let Some(child_layout) = child_layout.node() {
-            collect_js_computed_styles_inner(
-                child_layout,
-                child_info,
-                dom_refs,
-                js_dom_ids,
-                computed,
-            );
-        }
-    }
-}
-
-/// Computes the `name: value` pair set for one laid-out node, merging the
-/// layout-level (`ui_layout::Style`), appearance (`ContainerStyle`) and text
-/// style results of the cascade into CSS property strings.
-fn computed_style_declarations(layout: &LayoutNode, info: &InfoNode) -> Vec<(String, String)> {
-    let mut declarations: Vec<(String, String)> = Vec::new();
-
-    let layout_style = &layout.style();
-    declarations.push(("display".into(), css_display(layout_style.display)));
-    declarations.push(("position".into(), css_position(layout_style.position.kind)));
-    if let Some(box_model) = layout.layout_box.iter().next() {
-        declarations.push(("width".into(), css_px(box_model.content_box.width)));
-        declarations.push(("height".into(), css_px(box_model.content_box.height)));
-    }
-
-    match &info.kind {
-        NodeKind::Container { style, .. }
-        | NodeKind::Custom { style, .. }
-        | NodeKind::Svg { style, .. } => {
-            push_container_computed(&mut declarations, style);
-        }
-        _ => {}
-    }
-
-    // Text-rendering values live on text nodes and custom elements.
-    let text_style = match &info.kind {
-        NodeKind::Text {
-            style, flow_style, ..
-        } => Some((style, flow_style)),
-        NodeKind::Custom {
-            text_style,
-            text_flow_style,
-            ..
-        } => Some((text_style, text_flow_style)),
-        _ => None,
-    };
-    if let Some((text_style, flow_style)) = text_style {
-        push_text_computed(&mut declarations, text_style, flow_style);
-    }
-
-    // Overflow flags are the layout's scroll-ability record; they cannot
-    // distinguish `hidden` from `scroll`, so report boolean width.
-    let overflow_x = container_overflow(&info.kind, true);
-    let overflow_y = container_overflow(&info.kind, false);
-    declarations.push(("overflow-x".into(), overflow_x));
-    declarations.push(("overflow-y".into(), overflow_y));
-
-    declarations
-}
-
-fn container_overflow(info: &NodeKind, horizontal: bool) -> String {
-    let scrollable = match info {
-        NodeKind::Container {
-            scroll_x, scroll_y, ..
-        }
-        | NodeKind::Custom {
-            scroll_x, scroll_y, ..
-        }
-        | NodeKind::Svg {
-            scroll_x, scroll_y, ..
-        } => {
-            if horizontal {
-                *scroll_x
-            } else {
-                *scroll_y
-            }
-        }
-        _ => false,
-    };
-    if scrollable {
-        "auto".to_string()
-    } else {
-        "visible".to_string()
-    }
-}
-
-fn push_container_computed(declarations: &mut Vec<(String, String)>, style: &ContainerStyle) {
-    let ratio = style.aspect_ratio.map_or_else(
-        || "auto".to_owned(),
-        |r| {
-            let prefix = if r.auto { "auto " } else { "" };
-            format!("{prefix}{} / {}", r.numerator, r.denominator)
-        },
-    );
-    declarations.push(("aspect-ratio".into(), ratio));
-    let fit = match style.object_fit {
-        ObjectFit::Fill => "fill",
-        ObjectFit::Contain => "contain",
-        ObjectFit::Cover => "cover",
-        ObjectFit::None => "none",
-        ObjectFit::ScaleDown => "scale-down",
-    };
-    declarations.push(("object-fit".into(), fit.into()));
-    let position = style.object_position;
-    declarations.push((
-        "object-position".into(),
-        format!(
-            "{} {}",
-            css_object_axis(position.x),
-            css_object_axis(position.y)
-        ),
-    ));
-    declarations.push(("opacity".into(), css_opacity(style.opacity)));
-    declarations.push(("visibility".into(), css_visibility(style.visibility)));
-    declarations.push((
-        "z-index".into(),
-        style
-            .z_index
-            .map(|z| z.to_string())
-            .unwrap_or_else(|| "auto".to_string()),
-    ));
-    declarations.push(("cursor".into(), css_cursor(style.cursor.clone())));
-    declarations.push(("text-align".into(), css_text_align(style.text_align)));
-    if !style.anchor.anchors.is_empty() {
-        declarations.push(("anchor-name".into(), style.anchor.anchors.join(", ")));
-    }
-    if let Some(ref name) = style.anchor.position_anchor {
-        declarations.push(("position-anchor".into(), name.clone()));
-    }
-    if let Some(color) = style.background.color
-        && color.3 > 0
-    {
-        declarations.push(("background-color".into(), css_color(&color)));
-    }
-}
-
-fn css_object_axis(axis: BackgroundPositionAxis) -> String {
-    let (base, sign, offset) = match axis {
-        BackgroundPositionAxis::Start(offset)
-        | BackgroundPositionAxis::StartFromPositioningArea(offset) => (0.0, 1.0, offset),
-        BackgroundPositionAxis::Center => (50.0, 1.0, BackgroundOffset::Zero),
-        BackgroundPositionAxis::End(offset) => (100.0, -1.0, offset),
-    };
-    let (fraction, px) = match offset {
-        BackgroundOffset::Zero => (0.0, 0.0),
-        BackgroundOffset::Percent(f) => (f, 0.0),
-        BackgroundOffset::Length(px) => (0.0, px),
-        BackgroundOffset::Calc { fraction, px } => (fraction, px),
-    };
-    let percent = base + sign * fraction * 100.0;
-    let px = sign * px;
-    if px == 0.0 {
-        format!("{percent}%")
-    } else if percent == 0.0 {
-        css_px(px)
-    } else {
-        let op = if px < 0.0 { "-" } else { "+" };
-        format!("calc({percent}% {op} {}px)", px.abs())
-    }
-}
-
-fn push_text_computed(
-    declarations: &mut Vec<(String, String)>,
-    style: &TextStyle,
-    flow_style: &TextFlowStyle,
-) {
-    declarations.push(("color".into(), css_color(&style.color)));
-    declarations.push(("font-size".into(), css_px(flow_style.font_size)));
-    declarations.push(("font-weight".into(), style.font_weight.0.to_string()));
-    declarations.push(("font-style".into(), css_font_style(style.font_style)));
-    declarations.push(("text-align".into(), css_text_align(flow_style.text_align)));
-    declarations.push((
-        "white-space".into(),
-        css_white_space(flow_style.white_space),
-    ));
-    if !style.font_families.is_empty() {
-        declarations.push(("font-family".into(), style.font_families.join(", ")));
-    }
-    let line_height = match flow_style.line_height {
-        crate::engine::layouter::types::LineHeight::Normal => "normal".to_string(),
-        crate::engine::layouter::types::LineHeight::Number(n) => n.to_string(),
-        crate::engine::layouter::types::LineHeight::Px(px) => css_px(px),
-    };
-    declarations.push(("line-height".into(), line_height));
-}
-
-fn css_display(display: Display) -> String {
-    match display {
-        Display::None => "none".to_string(),
-        Display::Contents => "contents".to_string(),
-        Display::OutsideInner { outer, inner } => match (outer, inner) {
-            (OuterDisplay::Block, InnerDisplay::Flex) => "flex".to_string(),
-            (OuterDisplay::Inline, InnerDisplay::Flex) => "inline-flex".to_string(),
-            (OuterDisplay::Block, InnerDisplay::Grid) => "grid".to_string(),
-            (OuterDisplay::Inline, InnerDisplay::Grid) => "inline-grid".to_string(),
-            (OuterDisplay::Block, InnerDisplay::FlowRoot) => "flow-root".to_string(),
-            (OuterDisplay::Inline, InnerDisplay::FlowRoot) => "inline-block".to_string(),
-            (_, InnerDisplay::Flow) => match outer {
-                OuterDisplay::Inline => "inline".to_string(),
-                OuterDisplay::Block => "block".to_string(),
-            },
-        },
-    }
-}
-
-fn css_position(position: Position) -> String {
-    match position {
-        Position::Static => "static".to_string(),
-        Position::Relative => "relative".to_string(),
-        Position::Absolute => "absolute".to_string(),
-        Position::Fixed => "fixed".to_string(),
-        Position::Sticky => "sticky".to_string(),
-    }
-}
-
-fn css_opacity(opacity: f32) -> String {
-    format!("{opacity}")
-}
-
-fn css_visibility(visibility: Visibility) -> String {
-    match visibility {
-        Visibility::Visible => "visible".to_string(),
-        Visibility::Hidden => "hidden".to_string(),
-        Visibility::Collapse => "collapse".to_string(),
-    }
-}
-
-fn css_cursor(cursor: CursorStyle) -> String {
-    match cursor {
-        CursorStyle::Keyword(kw) => match kw {
-            CursorKeyword::Auto => "auto".to_string(),
-            CursorKeyword::Default => "default".to_string(),
-            CursorKeyword::None => "none".to_string(),
-            CursorKeyword::Pointer => "pointer".to_string(),
-            CursorKeyword::Text => "text".to_string(),
-            CursorKeyword::Move => "move".to_string(),
-            CursorKeyword::NotAllowed => "not-allowed".to_string(),
-            CursorKeyword::Wait => "wait".to_string(),
-            CursorKeyword::Crosshair => "crosshair".to_string(),
-            CursorKeyword::Grab => "grab".to_string(),
-            CursorKeyword::Grabbing => "grabbing".to_string(),
-        },
-        CursorStyle::Custom { images, .. } => {
-            if let Some(img) = images.first() {
-                format!("url(\"{}\")", img.source)
-            } else {
-                "auto".to_string()
-            }
-        }
-    }
-}
-
-fn css_text_align(align: TextAlign) -> String {
-    match align {
-        TextAlign::Left => "left".to_string(),
-        TextAlign::Center => "center".to_string(),
-        TextAlign::Right => "right".to_string(),
-    }
-}
-
-fn css_white_space(white_space: WhiteSpace) -> String {
-    match white_space {
-        WhiteSpace::Normal => "normal".to_string(),
-        WhiteSpace::Nowrap => "nowrap".to_string(),
-        WhiteSpace::Pre => "pre".to_string(),
-        WhiteSpace::PreWrap => "pre-wrap".to_string(),
-        WhiteSpace::PreLine => "pre-line".to_string(),
-        WhiteSpace::BreakSpaces => "break-spaces".to_string(),
-    }
-}
-
-fn css_font_style(font_style: FontStyle) -> String {
-    match font_style {
-        FontStyle::Normal => "normal".to_string(),
-        FontStyle::Italic => "italic".to_string(),
-        FontStyle::Oblique => "oblique".to_string(),
-    }
-}
-
-fn css_color(color: &Color) -> String {
-    if color.3 == 255 {
-        format!("#{:02x}{:02x}{:02x}", color.0, color.1, color.2)
-    } else {
-        format!("rgba({}, {}, {}, {})", color.0, color.1, color.2, color.3)
-    }
-}
-
-fn css_px(value: f32) -> String {
-    format!("{value}px")
-}
-
-/// Records the nonzero scroll offsets of every scrollable node in `info`,
-/// keyed by the node's DOM snapshot id.
-///
-/// The layout builder initializes each node's `scroll_offset` to 0, so a
-/// rebuild would otherwise drop the scroll position (e.g. after a window
-/// resize). `dom_id` stays stable across rebuilds while the DOM is unchanged,
-/// which makes it a reliable key for restoring state onto the new tree.
 fn capture_scroll_offsets(info: &InfoNode, offsets: &mut HashMap<NodeId, (f32, f32)>) {
     let (x, y) = info.kind.scroll_offsets();
     if (x != 0.0 || y != 0.0)
@@ -4191,9 +1013,730 @@ pub fn resolve_url(base_url: &Url, path: &str) -> Result<Url, url::ParseError> {
     base_url.join(path)
 }
 
+impl WebView {
+    pub fn new(system_color_scheme: ColorScheme, js_policy: JsPolicy) -> Self {
+        Self {
+            loader: PageLoader::new(js_policy),
+            resources: ResourcePipeline::new(),
+            layout: LayoutEngine::new(system_color_scheme),
+            script: ScriptRuntime::default(),
+            js_trace_events: Vec::new(),
+            js_trace_active: Vec::new(),
+            js_trace_enabled: crate::engine::js::default_trace_enabled(),
+            js_trace_total: 0,
+            js_trace_dropped: 0,
+            js_console_results: HashMap::new(),
+            inspector_ids: RefCell::new(inspector::DomIdRegistry::default()),
+            selected_dom_id: None,
+            on_navigation: None,
+            on_fetch: None,
+            on_console: None,
+            on_inspect_request: None,
+        }
+    }
+
+    pub fn set_css_strategy(&mut self, strategy: CssApplicationStrategy) {
+        self.loader.css_strategy = strategy;
+    }
+
+    pub fn set_js_policy(&mut self, policy: JsPolicy) {
+        if self.loader.js_policy == policy {
+            return;
+        }
+        self.loader.js_policy = policy;
+        if policy == JsPolicy::Disabled {
+            self.teardown_script_execution();
+        } else if !self.script.has_runtime()
+            && let Some(dom) = self.loader.document().map(|info| Rc::clone(&info.dom))
+        {
+            let document_url = self
+                .loader
+                .document()
+                .map(|info| info.document_url.to_string())
+                .unwrap_or_default();
+            let permissions = self
+                .loader
+                .document()
+                .map(|info| self.loader.page_permissions_for(&info.document_url))
+                .unwrap_or_else(Permissions::none);
+            let (snapshot, dom_ids) = js_snapshot_from_tree(&dom);
+            self.script.start(
+                snapshot,
+                dom_ids,
+                document_url,
+                permissions,
+                self.layout.viewport,
+            );
+            self.layout.geometry.reset();
+            self.reset_js_trace_buffer();
+            self.sync_initial_js_tracing();
+        }
+    }
+
+    fn reset_js_trace_buffer(&mut self) {
+        self.js_trace_events.clear();
+        self.js_trace_active.clear();
+        self.js_trace_total = 0;
+        self.js_trace_dropped = 0;
+    }
+
+    fn sync_initial_js_tracing(&mut self) {
+        if self.js_trace_enabled == crate::engine::js::default_trace_enabled() {
+            return;
+        }
+        self.script.send(JsTask::SetTracing {
+            enabled: self.js_trace_enabled,
+        });
+    }
+
+    pub fn set_js_tracing(&mut self, enabled: bool) {
+        if self.js_trace_enabled == enabled {
+            return;
+        }
+        self.js_trace_enabled = enabled;
+        self.script.send(JsTask::SetTracing { enabled });
+    }
+
+    pub fn clear_js_trace(&mut self) {
+        self.reset_js_trace_buffer();
+        self.script.send(JsTask::ClearTrace);
+    }
+
+    pub fn js_policy(&self) -> JsPolicy {
+        self.loader.js_policy
+    }
+
+    pub fn set_privileged(&mut self, privileged: bool) {
+        self.loader.privileged = privileged;
+    }
+
+    fn teardown_script_execution(&mut self) {
+        self.loader
+            .teardown_script_execution(&mut self.script, &mut self.resources);
+        self.reset_js_trace_buffer();
+        self.inspector_ids.borrow_mut().clear();
+        self.selected_dom_id = None;
+    }
+
+    pub fn tick(&mut self) -> Vec<WebViewTask> {
+        let mut tasks = Vec::new();
+        self.loader.tick_page(
+            &mut self.layout,
+            &mut self.resources,
+            &mut self.script,
+            &mut tasks,
+            self.on_fetch.as_deref(),
+        );
+
+        self.try_apply_js_results();
+        self.resources
+            .collect_module_fetch_requests(&mut self.script);
+        self.resources.schedule_tasks(
+            self.loader.base_url(),
+            self.layout.layout_pending,
+            &mut self.script,
+            self.on_fetch.as_deref(),
+            self.on_navigation.as_deref(),
+            &mut tasks,
+        );
+        self.loader.schedule_css_imports(&mut tasks);
+        self.resources.schedule_pending_images(&mut tasks);
+        let images_need_layout = self.resources.try_apply_decoded_images(&mut self.script);
+        if images_need_layout {
+            let ctx = LayoutContext {
+                document: self.loader.document(),
+                images: &self.resources.images,
+                audio: &self.resources.audio,
+                scripting_mode: self.loader.scripting_mode(),
+            };
+            self.layout.update_layout(ctx);
+        }
+        self.script.run_due_js_timers();
+        let ctx = LayoutContext {
+            document: self.loader.document(),
+            images: &self.resources.images,
+            audio: &self.resources.audio,
+            scripting_mode: self.loader.scripting_mode(),
+        };
+        self.layout.try_apply_layout_results(ctx, &mut self.script);
+        self.layout.dispatch_scroll_events(&mut self.script);
+        if !self.layout.layout_pending {
+            self.script.release_awaiting_scripts();
+            self.resources.finish_decoded_images(&mut self.script);
+        }
+        self.drain_write_backs();
+        self.sync_dom_to_worker();
+        let ctx = LayoutContext {
+            document: self.loader.document(),
+            images: &self.resources.images,
+            audio: &self.resources.audio,
+            scripting_mode: self.loader.scripting_mode(),
+        };
+        self.layout.sample_animation_runtime(ctx);
+        self.loader
+            .maybe_dispatch_window_load(&mut self.script, &self.layout, &self.resources);
+        tasks
+    }
+
+    pub fn on_html_fetched(&mut self, html: String, document_url: Url) {
+        self.loader.load_html(
+            html,
+            document_url,
+            &mut self.resources,
+            &mut self.layout,
+            &mut self.script,
+        );
+        self.reset_js_trace_buffer();
+        self.sync_initial_js_tracing();
+        self.inspector_ids.borrow_mut().clear();
+        self.selected_dom_id = None;
+    }
+
+    pub fn on_css_fetched(&mut self, css: String) {
+        self.loader
+            .on_css_fetched(css, &mut self.resources, &mut self.layout, &mut self.script);
+    }
+
+    pub fn on_css_fetched_from(&mut self, css: String, stylesheet_url: &Url) {
+        self.loader.on_css_fetched_from(
+            css,
+            stylesheet_url,
+            &mut self.resources,
+            &mut self.layout,
+            &mut self.script,
+        );
+    }
+
+    pub fn on_css_import_fetched(&mut self, source: String, url: &Url) {
+        self.loader.on_css_import_fetched(
+            source,
+            url,
+            &mut self.resources,
+            &mut self.layout,
+            &mut self.script,
+        );
+    }
+
+    pub fn on_css_import_fetch_failed(&mut self, url: &Url) {
+        self.loader.on_css_import_fetch_failed(
+            url,
+            &mut self.resources,
+            &mut self.layout,
+            &mut self.script,
+        );
+    }
+
+    pub fn on_image_fetched(&mut self, source: String, bytes: &[u8]) -> anyhow::Result<()> {
+        self.resources.on_image_fetched(source, bytes)
+    }
+
+    pub fn on_audio_fetched(&mut self, source: String, bytes: &[u8]) {
+        if self.resources.on_audio_fetched(source, bytes) {
+            let ctx = LayoutContext {
+                document: self.loader.document(),
+                images: &self.resources.images,
+                audio: &self.resources.audio,
+                scripting_mode: self.loader.scripting_mode(),
+            };
+            self.layout.update_layout(ctx);
+        }
+    }
+
+    pub fn on_script_fetched(&mut self, index: usize, source: String) {
+        self.loader
+            .on_script_fetched(index, source, &self.layout, &mut self.script);
+    }
+
+    pub fn on_script_fetch_failed(&mut self, index: usize) {
+        self.loader.on_script_fetch_failed(index, &mut self.script);
+    }
+
+    pub fn on_dynamic_script_fetched(&mut self, node_id: u64, source: String, url: &Url) {
+        self.loader.on_dynamic_script_fetched(
+            node_id,
+            source,
+            url,
+            &mut self.script,
+            self.layout.layout_pending,
+        );
+    }
+
+    pub fn on_dynamic_script_fetch_failed(&mut self, node_id: u64) {
+        self.script.send(JsTask::DispatchElementEvent {
+            dom_id: node_id,
+            event_type: "error".to_string(),
+        });
+    }
+
+    pub fn on_dynamic_style_fetched(&mut self, node_id: u64, source: String, stylesheet_url: &Url) {
+        self.loader.on_dynamic_style_fetched(
+            node_id,
+            source,
+            stylesheet_url,
+            &mut self.resources,
+            &mut self.layout,
+            &mut self.script,
+        );
+    }
+
+    pub fn on_dynamic_style_fetch_failed(&mut self, node_id: u64) {
+        self.script.send(JsTask::DispatchElementEvent {
+            dom_id: node_id,
+            event_type: "error".to_string(),
+        });
+    }
+
+    pub fn on_js_fetch_succeeded(&mut self, request_id: u64, response: JsFetchResponse) {
+        self.script.send(JsTask::ResolveFetch {
+            id: request_id,
+            response,
+        });
+    }
+
+    pub fn on_js_fetch_failed(&mut self, request_id: u64, reason: String) {
+        self.script.send(JsTask::RejectFetch {
+            id: request_id,
+            reason,
+        });
+    }
+
+    pub fn on_module_fetched(&mut self, request_id: u64, source: String) {
+        self.resources.pending_module_fetch_urls.remove(&request_id);
+        self.script.provide_module_source(request_id, Ok(source));
+    }
+
+    pub fn on_module_fetch_failed(&mut self, request_id: u64, reason: String) {
+        self.resources.pending_module_fetch_urls.remove(&request_id);
+        self.script.provide_module_source(request_id, Err(reason));
+    }
+
+    pub fn on_iframe_fetched(&mut self, dom_id: u64, html: String, final_url: Url) {
+        self.script.send(JsTask::ResolveIframe {
+            dom_id,
+            html,
+            url: final_url.to_string(),
+        });
+    }
+
+    pub fn on_iframe_fetch_failed(&mut self, dom_id: u64) {
+        self.script.send(JsTask::RejectIframe { dom_id });
+    }
+
+    pub fn on_devtools_response(&mut self, id: u64, result: String) {
+        self.script.send(JsTask::ResolveDevTools { id, result });
+    }
+
+    pub fn inspect(&mut self, method: &str, params: &str) -> Result<serde_json::Value, String> {
+        if method == "evaluate" {
+            let parsed: serde_json::Value =
+                serde_json::from_str(params).map_err(|error| error.to_string())?;
+            let id = parsed
+                .get("id")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "params must include an integer id".to_string())?;
+            let source = parsed
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "params must include a source string".to_string())?;
+            if !self.script.has_runtime() {
+                return Err("page JavaScript runtime is not ready".to_string());
+            }
+            self.script.send(JsTask::EvaluateConsole {
+                id,
+                source: source.to_string(),
+            });
+            return Ok(serde_json::json!({"id": id, "pending": true}));
+        }
+        inspector::handle(self, method, params)
+    }
+
+    pub fn update_page(&mut self) {
+        self.loader.mark_document_dirty();
+        self.layout.ensure_text_measurer();
+        let ctx = LayoutContext {
+            document: self.loader.document(),
+            images: &self.resources.images,
+            audio: &self.resources.audio,
+            scripting_mode: self.loader.scripting_mode(),
+        };
+        self.layout.update_layout(ctx);
+        self.script.mark_dom_dirty();
+    }
+
+    pub fn on_js_click(&mut self, dom_id: u32) -> bool {
+        let Some(js_dom_id) = self
+            .script
+            .js_dom_id_for_snapshot(&self.layout.layout_dom_refs, dom_id)
+        else {
+            return false;
+        };
+        self.script.send(JsTask::Click { dom_id: js_dom_id });
+        false
+    }
+
+    pub fn set_text_measurer(&mut self, measurer: Option<Arc<PlatformTextMeasurer>>) {
+        self.layout.set_text_measurer(measurer);
+    }
+
+    pub fn text_measurer(&self) -> Option<&Arc<PlatformTextMeasurer>> {
+        self.layout.text_measurer()
+    }
+
+    pub fn cursor_at(&self, x: f32, y: f32) -> Option<CursorStyle> {
+        self.layout.cursor_at(x, y)
+    }
+
+    pub fn inspect_element_at(&mut self, x: f32, y: f32) -> Option<u64> {
+        let node = {
+            let (layout, info) = self.layout.layout_and_info.as_ref()?;
+            let path = hit_test(layout, info, x, y);
+            let layout_dom_id = hit_dom_id(&path)? as usize;
+            self.layout
+                .snapshot_cache
+                .as_ref()
+                .and_then(|cache| cache.dom_refs.get(layout_dom_id))
+                .and_then(Weak::upgrade)?
+        };
+        let mut registry = self.inspector_ids.borrow_mut();
+        Some(registry.intern(&node))
+    }
+
+    pub fn navigate(&mut self) {
+        self.reset_for_navigation();
+    }
+
+    pub fn load_url(&mut self, url: &Url) {
+        if let Some(cb) = &self.on_navigation {
+            cb(url);
+        } else {
+            self.reset_for_navigation();
+        }
+    }
+
+    pub fn set_on_navigation<F>(&mut self, cb: F)
+    where
+        F: Fn(&Url) + 'static,
+    {
+        self.on_navigation = Some(Box::new(cb));
+    }
+
+    pub fn set_on_fetch<F>(&mut self, cb: F)
+    where
+        F: Fn(&Url, FetchKind) + 'static,
+    {
+        self.on_fetch = Some(Box::new(cb));
+    }
+
+    pub fn set_on_console<F>(&mut self, cb: F)
+    where
+        F: Fn(u32, &str) + 'static,
+    {
+        self.on_console = Some(Box::new(cb));
+    }
+
+    pub fn set_on_inspect_request<F>(&mut self, cb: F)
+    where
+        F: Fn(u64, &str, &str) + 'static,
+    {
+        self.on_inspect_request = Some(Box::new(cb));
+    }
+
+    fn reset_for_navigation(&mut self) {
+        self.loader.reset_for_navigation();
+        self.resources.reset_for_navigation();
+        self.layout.reset();
+        self.script.teardown();
+        self.reset_js_trace_buffer();
+        self.inspector_ids.borrow_mut().clear();
+        self.selected_dom_id = None;
+    }
+
+    pub fn set_system_color_scheme(&mut self, scheme: ColorScheme) {
+        let ctx = LayoutContext {
+            document: self.loader.document(),
+            images: &self.resources.images,
+            audio: &self.resources.audio,
+            scripting_mode: self.loader.scripting_mode(),
+        };
+        self.layout.set_system_color_scheme(scheme, ctx);
+    }
+
+    pub fn title(&self) -> Option<&String> {
+        self.loader.title()
+    }
+
+    pub fn set_interaction_paths(&mut self, hovered_path: Vec<u32>, active_path: Vec<u32>) -> bool {
+        let ctx = LayoutContext {
+            document: self.loader.document(),
+            images: &self.resources.images,
+            audio: &self.resources.audio,
+            scripting_mode: self.loader.scripting_mode(),
+        };
+        self.layout
+            .set_interaction_paths(hovered_path, active_path, ctx)
+    }
+
+    pub fn clear_active_interaction(&mut self) -> bool {
+        let ctx = LayoutContext {
+            document: self.loader.document(),
+            images: &self.resources.images,
+            audio: &self.resources.audio,
+            scripting_mode: self.loader.scripting_mode(),
+        };
+        self.layout.clear_active_interaction(ctx)
+    }
+
+    pub fn relayout(&mut self, viewport: (f32, f32)) {
+        let ctx = LayoutContext {
+            document: self.loader.document(),
+            images: &self.resources.images,
+            audio: &self.resources.audio,
+            scripting_mode: self.loader.scripting_mode(),
+        };
+        self.layout.relayout(viewport, ctx, &mut self.script);
+    }
+
+    pub fn scroll_at(&mut self, px: f32, py: f32, dx: f32, dy: f32, viewport: (f32, f32)) {
+        let ctx = LayoutContext {
+            document: self.loader.document(),
+            images: &self.resources.images,
+            audio: &self.resources.audio,
+            scripting_mode: self.loader.scripting_mode(),
+        };
+        self.layout
+            .scroll_at(px, py, dx, dy, viewport, ctx, &mut self.script);
+    }
+
+    pub fn scroll_to_fragment(&mut self, url: &Url) {
+        if let Some(info) = self.loader.docment_info.as_mut() {
+            info.document_url = url.clone();
+        }
+        self.layout.scroll_to_fragment(url, &mut self.script);
+    }
+
+    pub fn is_ready_for_snapshot(&self) -> bool {
+        self.loader.phase == PagePhase::ScriptApplied
+            && (!self.script.has_runtime() || self.loader.window_load_dispatched)
+            && self.script.is_idle()
+            && !self.resources.has_pending_subresource_work(&self.script)
+            && self.resources.pending_image_decodes == 0
+            && !self.layout.layout_pending
+            && !self.layout.geometry.has_pending_scroll_events()
+            && self.layout.layout_and_info.is_some()
+    }
+
+    pub fn layout_and_info(&self) -> Option<(&LayoutNode, &InfoNode)> {
+        self.layout.layout_and_info()
+    }
+
+    pub fn layout_and_info_mut(&mut self) -> Option<(&LayoutNode, &mut InfoNode)> {
+        self.layout.layout_and_info_mut()
+    }
+
+    pub fn document_info(&self) -> Option<&DocumentInfo> {
+        self.loader.document()
+    }
+
+    pub fn document_url(&self) -> Option<&Url> {
+        self.loader.document_url()
+    }
+
+    pub fn base_url(&self) -> Option<&Url> {
+        self.loader.base_url()
+    }
+
+    pub fn set_animation_visible(&mut self, visible: bool) {
+        self.layout.set_animation_visible(visible);
+    }
+
+    pub fn needs_redraw(&self) -> bool {
+        self.layout.needs_redraw()
+    }
+
+    pub fn clear_redraw_flag(&mut self) {
+        self.layout.clear_redraw_flag();
+    }
+
+    fn try_apply_js_results(&mut self) {
+        let results = self.script.drain_results();
+        if results.is_empty() {
+            return;
+        }
+        for result in results {
+            self.script.accept_result_meta(&result);
+            let from_post_layout = self.layout.geometry.finish_task(result.version);
+            if !from_post_layout && result.dom.is_some() {
+                self.layout.geometry.reset_budget();
+            }
+            self.resources
+                .pending_js_fetches
+                .extend(result.fetch_requests);
+            self.resources
+                .pending_module_fetches
+                .extend(result.module_requests);
+            self.resources
+                .pending_devtools_requests
+                .extend(result.devtools_requests);
+            let trace = result.js_trace;
+            self.js_trace_total = trace.total;
+            self.js_trace_dropped = trace.dropped;
+            self.js_trace_active = trace.active;
+            if !trace.events.is_empty() {
+                self.js_trace_events.extend(trace.events);
+                const MAX_UI_TRACE_EVENTS: usize = 1024;
+                if self.js_trace_events.len() > MAX_UI_TRACE_EVENTS {
+                    let excess = self.js_trace_events.len() - MAX_UI_TRACE_EVENTS;
+                    self.js_trace_events.drain(..excess);
+                }
+            }
+            self.js_console_results.extend(result.console_results);
+            self.resources
+                .pending_dynamic_scripts
+                .extend(result.dynamic_script_requests);
+            self.resources
+                .pending_dynamic_styles
+                .extend(result.dynamic_style_requests);
+            self.resources
+                .pending_dynamic_images
+                .extend(result.dynamic_image_requests);
+            self.resources
+                .pending_iframe_fetches
+                .extend(result.iframe_fetch_requests);
+            self.resources
+                .pending_navigations
+                .extend(result.navigation_requests);
+
+            let Some(snapshot) = result.dom else {
+                continue;
+            };
+            if from_post_layout {
+                self.layout.geometry.consume_post_layout_budget();
+            }
+            let style_sources_changed = {
+                let Some(info) = self.loader.docment_info.as_mut() else {
+                    continue;
+                };
+                let previous_style_signature = inline_style_signature(&info.dom);
+                let previous_dom_version = info.dom.version();
+                let (tree, dom_ids) = snapshot.into_tree();
+                self.layout.iframe_content.clear();
+                for iframe_doc in result.iframe_documents {
+                    self.layout
+                        .iframe_content
+                        .insert(iframe_doc.iframe_dom_id, iframe_doc.content);
+                }
+                info.dom = Rc::new(tree);
+                info.dom.set_version_at_least(previous_dom_version + 1);
+                let style_sources_changed =
+                    previous_style_signature != inline_style_signature(&info.dom);
+                self.script.replace_dom_ids(dom_ids);
+                self.layout.geometry.note_dom_commit();
+                graft_iframe_documents(
+                    &info.dom,
+                    self.script.dom_ids(),
+                    &self.layout.iframe_content,
+                );
+                self.layout.snapshot_cache = None;
+                self.layout.layout_dom_refs.clear();
+                self.layout.interaction_state = Arc::new(InteractionState::default());
+                self.layout.interaction_version = 0;
+                style_sources_changed
+            };
+            if style_sources_changed {
+                self.layout.dirty.mark_style();
+            }
+            let ctx = LayoutContext {
+                document: self.loader.document(),
+                images: &self.resources.images,
+                audio: &self.resources.audio,
+                scripting_mode: self.loader.scripting_mode(),
+            };
+            self.layout
+                .refresh_layout_after_dom_change(ctx, &self.loader.linked_css);
+            self.layout.dirty.mark_paint();
+        }
+    }
+
+    fn sync_dom_to_worker(&mut self) {
+        let Some(doc_info) = self.loader.document() else {
+            return;
+        };
+        self.script.sync_mirror(&doc_info.dom);
+    }
+
+    fn drain_write_backs(&mut self) {
+        let ctx = LayoutContext {
+            document: self.loader.document(),
+            images: &self.resources.images,
+            audio: &self.resources.audio,
+            scripting_mode: self.loader.scripting_mode(),
+        };
+        let (applied, submits) = self.layout.apply_write_backs(ctx);
+        if applied {
+            self.loader.mark_document_dirty();
+            self.script.mark_dom_dirty();
+        }
+        if !submits.is_empty() {
+            self.sync_dom_to_worker();
+            if !self.script.has_runtime() {
+                return;
+            }
+            for node_id in submits {
+                let Some(js_dom_id) = self
+                    .script
+                    .js_dom_id_for_snapshot(&self.layout.layout_dom_refs, node_id)
+                else {
+                    continue;
+                };
+                self.script.send(JsTask::DispatchElementEvent {
+                    dom_id: js_dom_id,
+                    event_type: "submit".to_string(),
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn rebuild_styles_and_layout(&mut self) {
+        let ctx = LayoutContext {
+            document: self.loader.document(),
+            images: &self.resources.images,
+            audio: &self.resources.audio,
+            scripting_mode: self.loader.scripting_mode(),
+        };
+        self.layout
+            .rebuild_styles_and_layout(ctx, &self.loader.linked_css);
+    }
+
+    #[cfg(test)]
+    fn send_script(&mut self, source: &str, label: Option<&str>) {
+        self.loader
+            .send_script(source, label, &mut self.script, self.layout.layout_pending);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_test_script(&mut self, source: &str, label: Option<&str>) -> bool {
+        self.script.send(JsTask::RunScript {
+            source: source.to_string(),
+            label: label.map(str::to_string),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn style_resolution_version(&self) -> u64 {
+        self.layout.resolved_styles_version
+    }
+
+    pub(super) fn finish_image(&mut self, source: String, success: bool) {
+        self.script.send(JsTask::FinishImage { source, success });
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::geometry::{collect_js_layout_metrics, computed_style_declarations};
     use super::*;
+    use crate::engine::js::JsLayoutMetrics;
     use crate::engine::layouter::types::{ContainerRole, ContainerStyle};
     use serde_json::{Value, json};
     use std::time::{Duration, Instant};
@@ -4290,7 +1833,7 @@ mod tests {
         // The heavy tree build runs on the background thread; wait for it.
         pump_until(
             &mut webview,
-            |webview| webview.layout_and_info.is_some(),
+            |webview| webview.layout.layout_and_info.is_some(),
             "the first background layout build",
         );
         webview
@@ -4308,7 +1851,7 @@ mod tests {
     fn img_uses_intrinsic_ratio_after_the_first_layout() {
         let mut webview = WebView::default();
         webview.tick();
-        webview.viewport = (800.0, 600.0);
+        webview.layout.viewport = (800.0, 600.0);
         webview.on_html_fetched(
             r#"<img id="photo" src="photo.png" width="120">
                <img id="fallback" src="photo.png" width="120" style="aspect-ratio:auto 1 / 1">"#
@@ -4318,7 +1861,7 @@ mod tests {
         webview.rebuild_styles_and_layout();
         pump_until(
             &mut webview,
-            |wv| wv.layout_and_info.is_some() && !wv.layout_pending,
+            |wv| wv.layout.layout_and_info.is_some() && !wv.layout.layout_pending,
             "the placeholder layout",
         );
         let fallback = dom_id_for_attribute(&mut webview, "id", "fallback");
@@ -4335,7 +1878,7 @@ mod tests {
             .unwrap();
         pump_until(
             &mut webview,
-            |wv| wv.images.contains_key("photo.png") && !wv.layout_pending,
+            |wv| wv.resources.images.contains_key("photo.png") && !wv.layout.layout_pending,
             "the decoded image layout",
         );
 
@@ -4352,7 +1895,7 @@ mod tests {
     fn computed_image_style_keeps_the_declared_ratio_and_inherited_position() {
         let mut webview = WebView::default();
         webview.tick();
-        webview.viewport = (800.0, 600.0);
+        webview.layout.viewport = (800.0, 600.0);
         webview.on_html_fetched(
             r#"<div style="object-position:right 10px bottom 5%;object-fit:none">
                  <img style="width:120px;aspect-ratio:auto 4/3;object-fit:cover">
@@ -4363,7 +1906,7 @@ mod tests {
         webview.rebuild_styles_and_layout();
         pump_until(
             &mut webview,
-            |wv| wv.layout_and_info.is_some() && !wv.layout_pending,
+            |wv| wv.layout.layout_and_info.is_some() && !wv.layout.layout_pending,
             "the image layout",
         );
         let (layout, info) = webview.layout_and_info().unwrap();
@@ -4416,7 +1959,7 @@ mod tests {
     fn devtools_positions_match_rendered_inline_buttons() {
         let mut webview = WebView::default();
         webview.tick();
-        webview.viewport = (720.0, 2200.0);
+        webview.layout.viewport = (720.0, 2200.0);
         webview.on_html_fetched(
             r#"<html><head><style>
                 body { margin: 0; padding: 32px; }
@@ -4434,7 +1977,7 @@ mod tests {
         webview.rebuild_styles_and_layout();
         pump_until(
             &mut webview,
-            |webview| webview.layout_and_info.is_some(),
+            |webview| webview.layout.layout_and_info.is_some(),
             "the inline button layout",
         );
         webview.relayout((720.0, 2200.0));
@@ -4982,7 +2525,7 @@ mod tests {
         );
         for _ in 0..500 {
             wv.tick();
-            if !wv.layout_pending && wv.layout_and_info().is_some() {
+            if !wv.layout.layout_pending && wv.layout_and_info().is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -5009,7 +2552,7 @@ mod tests {
         );
         for _ in 0..500 {
             wv.tick();
-            if !wv.layout_pending && wv.layout_and_info().is_some() {
+            if !wv.layout.layout_pending && wv.layout_and_info().is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -5036,7 +2579,7 @@ mod tests {
         );
         for _ in 0..500 {
             wv.tick();
-            if !wv.layout_pending && wv.layout_and_info().is_some() {
+            if !wv.layout.layout_pending && wv.layout_and_info().is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -5071,7 +2614,7 @@ mod tests {
         );
         for _ in 0..500 {
             wv.tick();
-            if !wv.layout_pending && wv.layout_and_info().is_some() {
+            if !wv.layout.layout_pending && wv.layout_and_info().is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -5101,7 +2644,7 @@ mod tests {
 
         for _ in 0..500 {
             wv.tick();
-            if !wv.layout_pending && wv.layout_and_info().is_some() {
+            if !wv.layout.layout_pending && wv.layout_and_info().is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -5118,7 +2661,7 @@ mod tests {
 
         for _ in 0..500 {
             wv.tick();
-            if !wv.layout_pending {
+            if !wv.layout.layout_pending {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -5142,7 +2685,7 @@ mod tests {
 
         for _ in 0..500 {
             wv.tick();
-            if !wv.layout_pending && wv.layout_and_info().is_some() {
+            if !wv.layout.layout_pending && wv.layout_and_info().is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -5156,7 +2699,7 @@ mod tests {
 
         for _ in 0..500 {
             wv.tick();
-            if !wv.layout_pending {
+            if !wv.layout.layout_pending {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -5239,7 +2782,7 @@ mod tests {
             Url::parse("https://example.test/").unwrap(),
         );
 
-        assert!(webview.resolved_styles.iter().any(|declaration| {
+        assert!(webview.layout.resolved_styles.iter().any(|declaration| {
             declaration.name == "color"
                 && declaration
                     .selector
@@ -5268,7 +2811,7 @@ mod tests {
         pump_until(
             &mut webview,
             |wv| {
-                wv.resolved_styles.iter().any(|declaration| {
+                wv.layout.resolved_styles.iter().any(|declaration| {
                     declaration.name == "color"
                         && declaration.selector.parts.iter().any(|part| {
                             part.selector.classes.iter().any(|class| class == "dynamic")
@@ -5364,7 +2907,7 @@ mod tests {
         webview.on_html_fetched(html, Url::parse("https://example.test/deep").unwrap());
         pump_until(
             &mut webview,
-            |wv| wv.layout_and_info.is_some() && !wv.layout_pending,
+            |wv| wv.layout.layout_and_info.is_some() && !wv.layout.layout_pending,
             "the deeply nested layout",
         );
         assert!(paint_text(&webview).contains("deep"));
@@ -5389,7 +2932,7 @@ mod tests {
         );
         pump_until(
             &mut webview,
-            |wv| wv.layout_and_info.is_some() && !wv.layout_pending,
+            |wv| wv.layout.layout_and_info.is_some() && !wv.layout.layout_pending,
             "the first settled layout",
         );
 
@@ -5939,7 +3482,7 @@ mod tests {
             .get_element_by_id("result")
             .unwrap();
         assert_eq!(result.borrow().value.get_attr("data-order"), Some("abcd"));
-        assert_eq!(webview.phase, PagePhase::ScriptApplied);
+        assert_eq!(webview.loader.phase, PagePhase::ScriptApplied);
     }
 
     #[test]
@@ -6047,13 +3590,13 @@ mod tests {
             .get_element_by_id("result")
             .unwrap();
         assert_eq!(result.borrow().value.get_attr("data-ready"), Some("yes"));
-        assert_eq!(webview.phase, PagePhase::ScriptApplied);
+        assert_eq!(webview.loader.phase, PagePhase::ScriptApplied);
     }
 
     #[test]
     fn scripts_and_load_handlers_see_the_styled_layout() {
         let mut view = WebView::default();
-        view.viewport = (800.0, 600.0);
+        view.layout.viewport = (800.0, 600.0);
         view.on_html_fetched(r#"<style>#box {width:137px; height:56px}</style>
         <div id="box"></div><script>
             let box = document.getElementById("box");
@@ -6104,7 +3647,7 @@ mod tests {
             .get_element_by_id("result")
             .unwrap();
         assert_eq!(result.borrow().value.get_attr("data-loaded"), Some("yes"));
-        assert_eq!(webview.phase, PagePhase::ScriptApplied);
+        assert_eq!(webview.loader.phase, PagePhase::ScriptApplied);
     }
 
     #[test]
@@ -6146,7 +3689,7 @@ mod tests {
 
         webview.on_script_fetched(2, r#"order = order + " > second";"#.to_string());
         assert!(webview.tick().is_empty());
-        assert_ne!(webview.phase, PagePhase::ScriptApplied);
+        assert_ne!(webview.loader.phase, PagePhase::ScriptApplied);
 
         webview.on_script_fetched(1, r#"order = order + " > first";"#.to_string());
         pump_until(
@@ -6170,7 +3713,7 @@ mod tests {
             result.borrow().value.get_attr("data-order"),
             Some("inline > first > second")
         );
-        assert_eq!(webview.phase, PagePhase::ScriptApplied);
+        assert_eq!(webview.loader.phase, PagePhase::ScriptApplied);
     }
 
     #[test]
@@ -6219,7 +3762,7 @@ mod tests {
             .unwrap();
         assert_eq!(result.borrow().value.get_attr("data-ready"), Some("yes"));
         assert_eq!(result.borrow().value.get_attr("data-async"), None);
-        assert_eq!(webview.phase, PagePhase::ScriptApplied);
+        assert_eq!(webview.loader.phase, PagePhase::ScriptApplied);
 
         webview.on_script_fetched(
             0,
@@ -6521,20 +4064,20 @@ mod tests {
             |wv| {
                 // Author CSS and the page scripts run before `ScriptApplied`;
                 // earlier layouts reflect partial styling.
-                if wv.phase != PagePhase::ScriptApplied {
+                if wv.loader.phase != PagePhase::ScriptApplied {
                     relaid_out = None;
                     return false;
                 }
-                if wv.layout_and_info.is_none() || wv.layout_pending {
+                if wv.layout.layout_and_info.is_none() || wv.layout.layout_pending {
                     relaid_out = None;
                     return false;
                 }
-                if relaid_out != Some(wv.layout_applied_version) {
+                if relaid_out != Some(wv.layout.layout_applied_version) {
                     wv.relayout(viewport);
-                    relaid_out = Some(wv.layout_applied_version);
+                    relaid_out = Some(wv.layout.layout_applied_version);
                     return false;
                 }
-                wv.pending_js_tasks == 0 && wv.in_flight_timer_version.is_none()
+                wv.script.is_idle()
             },
             "a settled page (layout plus JS measurement snapshot)",
         );
@@ -6562,15 +4105,13 @@ mod tests {
     /// Runs the page's `__probe(attribute)` helper and waits for the DOM
     /// commit that carries its result.
     fn run_page_probe(webview: &mut WebView, attribute: &str) {
-        webview
-            .js_processor
-            .as_ref()
-            .expect("the page runs scripts")
-            .send(JsTask::RunScript {
+        assert!(
+            webview.script.send(JsTask::RunScript {
                 source: format!("__probe(\"{attribute}\")"),
                 label: Some("probe".to_string()),
-            });
-        webview.pending_js_tasks += 1;
+            }),
+            "the page runs scripts"
+        );
         pump_until(
             webview,
             |wv| {
@@ -6651,9 +4192,9 @@ mod tests {
         // A frame where nothing changed reuses both maps: nothing is re-sent,
         // and the JS runtime must still answer from the snapshot it holds.
         settle_page(&mut webview, viewport);
-        let layout_version = webview.layout_applied_version;
-        let metrics_key = webview.js_layout_metrics_key;
-        let styles_version = webview.js_computed_styles_layout_version;
+        let layout_version = webview.layout.layout_applied_version;
+        let metrics_key = webview.layout.geometry.layout_metrics_key;
+        let styles_version = webview.layout.geometry.computed_styles_layout_version;
         assert_eq!(
             styles_version,
             Some(layout_version),
@@ -6661,15 +4202,19 @@ mod tests {
         );
         webview.relayout(viewport);
         assert_eq!(
-            webview.layout_applied_version, layout_version,
+            webview.layout.layout_applied_version, layout_version,
             "the memo test frame must not rebuild the layout"
         );
         assert_eq!(
-            webview.pending_js_tasks, 0,
+            webview.script.pending_tasks(),
+            0,
             "an unchanged frame must not re-serialize the layout for JS"
         );
-        assert_eq!(webview.js_layout_metrics_key, metrics_key);
-        assert_eq!(webview.js_computed_styles_layout_version, styles_version);
+        assert_eq!(webview.layout.geometry.layout_metrics_key, metrics_key);
+        assert_eq!(
+            webview.layout.geometry.computed_styles_layout_version,
+            styles_version
+        );
         webview.relayout(viewport);
         run_page_probe(&mut webview, "data-memoized");
         assert_eq!(
@@ -6687,22 +4232,22 @@ mod tests {
             crate::engine::input::scroll_at(layout, info, viewport, 20.0, 60.0, 0.0, 60.0)
         };
         assert!(scrolled.is_some(), "the test page must scroll");
-        let metrics_key = webview.js_layout_metrics_key;
-        let styles_version = webview.js_computed_styles_layout_version;
+        let metrics_key = webview.layout.geometry.layout_metrics_key;
+        let styles_version = webview.layout.geometry.computed_styles_layout_version;
         webview.relayout(viewport);
         // Scroll offsets move boxes without a new layout: geometry is refreshed
         // for JS, computed styles are left in place (and stay correct).
         assert_ne!(
-            webview.js_layout_metrics_key, metrics_key,
+            webview.layout.geometry.layout_metrics_key, metrics_key,
             "a scroll-only frame must hand JS the new geometry"
         );
         assert_eq!(
-            webview.js_computed_styles_layout_version, styles_version,
+            webview.layout.geometry.computed_styles_layout_version, styles_version,
             "a scroll-only frame must not re-serialize computed styles"
         );
         pump_until(
             &mut webview,
-            |wv| wv.pending_js_tasks == 0 && wv.in_flight_timer_version.is_none(),
+            |wv| wv.script.is_idle(),
             "the scrolled geometry snapshot",
         );
         run_page_probe(&mut webview, "data-scrolled");
@@ -6848,7 +4393,7 @@ mod tests {
             &sheet_url,
         );
         // Nothing applied yet: the import is still outstanding.
-        assert!(wv.linked_css.is_empty());
+        assert!(wv.loader.linked_css.is_empty());
 
         let task = pump_for_task(
             &mut wv,
@@ -6881,9 +4426,9 @@ mod tests {
 
         // The parent sheet now lands in linked_css with its import inlined
         // before its own rules.
-        assert_eq!(wv.linked_css.len(), 1);
+        assert_eq!(wv.loader.linked_css.len(), 1);
         assert_eq!(
-            wv.linked_css[0],
+            wv.loader.linked_css[0],
             "div { font-weight: bold; }\nbody { color: red; }"
         );
     }
@@ -6909,8 +4454,8 @@ mod tests {
 
         // B's import back to A is a cycle: it contributes nothing, and both
         // sheets settle immediately instead of deadlocking.
-        assert_eq!(wv.linked_css.len(), 1);
-        assert_eq!(wv.linked_css[0], "b { color: b; }a { color: a; }");
+        assert_eq!(wv.loader.linked_css.len(), 1);
+        assert_eq!(wv.loader.linked_css[0], "b { color: b; }a { color: a; }");
 
         // Only B is ever requested for fetching; the cycle-back to A schedules
         // nothing new.
@@ -6927,7 +4472,7 @@ mod tests {
             }
         }
         assert_eq!(fetched, vec!["https://example.test/css/b.css"]);
-        assert!(wv.pending_css_imports.is_empty());
+        assert!(wv.loader.pending_css_imports.is_empty());
     }
 
     #[test]
@@ -6941,11 +4486,11 @@ mod tests {
             "@import url(\"missing.css\");p { margin: 0; }".to_string(),
             &sheet_url,
         );
-        assert!(wv.linked_css.is_empty());
+        assert!(wv.loader.linked_css.is_empty());
 
         wv.on_css_import_fetch_failed(&Url::parse("https://example.test/css/missing.css").unwrap());
-        assert_eq!(wv.linked_css.len(), 1);
-        assert_eq!(wv.linked_css[0], "p { margin: 0; }");
+        assert_eq!(wv.loader.linked_css.len(), 1);
+        assert_eq!(wv.loader.linked_css[0], "p { margin: 0; }");
     }
 
     #[test]
@@ -6984,7 +4529,7 @@ mod tests {
         assert_eq!(import_tasks.len(), 1, "duplicate import fetch scheduled");
 
         wv.on_css_import_fetched("s { color: s; }".to_string(), &shared);
-        let mut applied = wv.linked_css.clone();
+        let mut applied = wv.loader.linked_css.clone();
         applied.sort();
         assert_eq!(
             applied,
