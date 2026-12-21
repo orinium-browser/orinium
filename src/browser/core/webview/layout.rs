@@ -756,3 +756,219 @@ impl std::fmt::Debug for LayoutEngine {
             .finish()
     }
 }
+
+/// A DOM snapshot paired with the tree mutation version it was built from.
+///
+/// The snapshot and its live references stay valid as long as the DOM has not
+/// mutated (`Tree::version()` unchanged). They are shared with layout tasks via
+/// `Arc` instead of being cloned per task.
+pub(super) struct SnapshotCache {
+    pub(super) dom_version: u64,
+    pub(super) snapshot: Arc<DomSnapshot>,
+    pub(super) dom_refs: Vec<Weak<RefCell<TreeNode<HtmlNodeType>>>>,
+}
+
+impl std::fmt::Debug for SnapshotCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotCache")
+            .field("dom_version", &self.dom_version)
+            .field("snapshot", &self.snapshot)
+            .finish()
+    }
+}
+
+pub(super) fn capture_scroll_offsets(info: &InfoNode, offsets: &mut HashMap<NodeId, (f32, f32)>) {
+    let (x, y) = info.kind.scroll_offsets();
+    if (x != 0.0 || y != 0.0)
+        && let Some(dom_id) = info.dom_id
+    {
+        offsets.insert(dom_id, (x, y));
+    }
+    for child in &info.children {
+        capture_scroll_offsets(child, offsets);
+    }
+}
+
+/// Restores scroll offsets captured by [`capture_scroll_offsets`] onto a newly
+/// built tree.
+///
+/// Offsets are copied verbatim for every matching node regardless of its
+/// `scroll_x`/`scroll_y` flags: the flags describe whether an axis *can*
+/// scroll, not whether a scroll position was captured, so gating on them here
+/// would drop positions (e.g. the viewport/page scroll carried by the root).
+pub(super) fn apply_scroll_offsets(info: &mut InfoNode, offsets: &HashMap<NodeId, (f32, f32)>) {
+    if let Some((x, y)) = info.dom_id.and_then(|id| offsets.get(&id)) {
+        match &mut info.kind {
+            NodeKind::Container {
+                scroll_offset_x,
+                scroll_offset_y,
+                ..
+            }
+            | NodeKind::Custom {
+                scroll_offset_x,
+                scroll_offset_y,
+                ..
+            } => {
+                *scroll_offset_x = *x;
+                *scroll_offset_y = *y;
+            }
+            _ => {}
+        }
+    }
+    for child in &mut info.children {
+        apply_scroll_offsets(child, offsets);
+    }
+}
+
+pub(super) fn fragment_layout_is_ready(ready_version: Option<u64>, applied_version: u64) -> bool {
+    ready_version.is_some_and(|ready_version| applied_version >= ready_version)
+}
+
+pub(super) fn find_fragment_target_dom_id(
+    dom_refs: &[Weak<RefCell<TreeNode<HtmlNodeType>>>],
+    fragment: &str,
+) -> Option<NodeId> {
+    dom_refs.iter().enumerate().find_map(|(index, node)| {
+        let node = node.upgrade()?;
+        (node.borrow().value.get_attr("id") == Some(fragment)).then_some(index as NodeId)
+    })
+}
+
+pub(super) fn apply_fragment_scroll(
+    layout: &LayoutNode,
+    info: &mut InfoNode,
+    target: NodeId,
+    viewport_height: f32,
+) -> bool {
+    scroll_to_fragment_target(layout, info, target, viewport_height).is_some()
+}
+
+/// Scrolls the target element into view inside every scrollable ancestor on
+/// its path. Only containers that actually scroll (their `scroll_x`/`scroll_y`
+/// flags are set, e.g. a scrollable `body` or an `overflow: auto` box) move;
+/// the document root and other un-flagged boxes stay put, so the page is never
+/// force-scrolled as a whole.
+///
+/// Each container scrolls by only what its own view still needs, after the
+/// scroll applied by every scrollable container below it. The target therefore
+/// stays inside every ancestor's clip port instead of being scrolled out of
+/// view by the accumulated displacements.
+///
+/// Returns the target's border-box top in this node's content space after this
+/// node's and its descendants' scroll offsets are applied; `None` when the
+/// target is not part of this subtree.
+pub(super) fn scroll_to_fragment_target(
+    layout: &LayoutNode,
+    info: &mut InfoNode,
+    target: NodeId,
+    viewport_height: f32,
+) -> Option<f32> {
+    let model = layout.layout_box.iter().next();
+    if info.dom_id == Some(target) {
+        return model.map(|model| model.border_box.y - model.content_box.y);
+    }
+
+    let mut found = None;
+    for (layout_child, info_child) in layout.children.iter().zip(&mut info.children) {
+        let LayoutChild::Node(layout_child) = layout_child else {
+            continue;
+        };
+        if let Some(child_pos) =
+            scroll_to_fragment_target(layout_child, info_child, target, viewport_height)
+        {
+            // `child_pos` is measured from the child's content origin; add the
+            // child's box offset to get the target's position in this node's
+            // content space, before this node scrolls.
+            let child_box = layout_child.layout_box.iter().next();
+            found = Some(child_box.map_or(0.0, |b| b.content_box.y) + child_pos);
+            break;
+        }
+    }
+    let mut target_y = found?;
+
+    // Only scrollable ancestors of the target may scroll; a sibling's scroll
+    // container and un-flagged boxes (including the root) must not move.
+    let scrollable = matches!(
+        &info.kind,
+        NodeKind::Container { scroll_y: true, .. } | NodeKind::Custom { scroll_y: true, .. }
+    );
+    if scrollable && let Some(model) = model {
+        let max_scroll =
+            (model.children_box.height - model.content_box.height.min(viewport_height)).max(0.0);
+        let offset = target_y.clamp(0.0, max_scroll);
+        match &mut info.kind {
+            NodeKind::Container {
+                scroll_offset_y, ..
+            }
+            | NodeKind::Custom {
+                scroll_offset_y, ..
+            } => {
+                *scroll_offset_y = offset;
+            }
+            _ => {}
+        }
+        target_y -= offset;
+    }
+
+    Some(target_y)
+}
+
+/// Scrolls the page back to the top (an empty fragment or `#top`).
+///
+/// Every scrollable container on the page resets (most commonly the `body`,
+/// where a real browser puts the viewport scroll); other boxes already sit at
+/// offset 0, so resetting them is a no-op.
+pub(super) fn scroll_page_to_top(info: &mut InfoNode) -> bool {
+    fn reset_y(kind: &mut NodeKind) -> bool {
+        match kind {
+            NodeKind::Container {
+                scroll_offset_y, ..
+            }
+            | NodeKind::Custom {
+                scroll_offset_y, ..
+            } => {
+                *scroll_offset_y = 0.0;
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut reset = reset_y(&mut info.kind);
+    for child in &mut info.children {
+        reset |= scroll_page_to_top(child);
+    }
+    reset
+}
+
+/// Returns whether `pending` still needs an element lookup to be resolved.
+///
+/// An empty fragment (or the legacy `#top` anchor with no matching element)
+/// scrolls straight back to the top; otherwise the decoded fragment is looked
+/// up among the live DOM ids and its element is scrolled into view.
+pub(super) fn fragment_scroll_update(
+    layout: &LayoutNode,
+    info: &mut InfoNode,
+    dom_refs: &[Weak<RefCell<TreeNode<HtmlNodeType>>>],
+    pending: Option<&str>,
+    viewport_height: f32,
+) -> bool {
+    let Some(fragment) = pending else {
+        // No fragment was requested: leave the scroll position untouched.
+        return false;
+    };
+    if fragment.is_empty() {
+        return scroll_page_to_top(info);
+    }
+    let decoded = percent_decode_fragment(fragment);
+    let Some(target) = find_fragment_target_dom_id(dom_refs, &decoded) else {
+        return fragment.eq_ignore_ascii_case("top") && scroll_page_to_top(info);
+    };
+    apply_fragment_scroll(layout, info, target, viewport_height)
+}
+
+/// Percent-decodes a URL fragment before it is matched against element `id`
+/// attributes, so `#my%20id` finds `<div id="my id">`.
+pub(super) fn percent_decode_fragment(fragment: &str) -> String {
+    let out = crate::browser::core::percent_decode_bytes(fragment);
+    String::from_utf8_lossy(&out).into_owned()
+}

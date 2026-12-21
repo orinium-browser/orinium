@@ -4,6 +4,7 @@
 use super::layout::{LayoutContext, LayoutEngine};
 use super::resources::ResourcePipeline;
 use super::*;
+use crate::engine::url::resolve_url;
 use crate::{perf_scope, profile_log};
 
 pub(super) struct PageLoader {
@@ -844,5 +845,458 @@ impl std::fmt::Debug for PageLoader {
             .field("phase", &self.phase)
             .field("document_url", &self.document_url())
             .finish()
+    }
+}
+
+/// Where a top-level stylesheet's rules finally land once its `@import`s have
+/// all resolved.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CssSink {
+    /// A ``<link rel="stylesheet">`` sheet, applied through the CSS processor.
+    External,
+    /// A JS-inserted `<link>`/`stylesheet`, applied by re-resolving styles and
+    /// firing the element's `load` event afterwards.
+    Dynamic(u64),
+}
+
+/// One `@import` statement inside a sheet, paired with the flattened text of
+/// the imported sheet once all of *its* imports have resolved.
+#[derive(Debug)]
+pub(super) struct CssImportEntry {
+    url: Url,
+    text: Option<String>,
+}
+
+/// Processing state of one stylesheet unit (keyed by its URL).
+///
+/// A sheet whose `@import`s are still loading is `Deferred`; as its imports
+/// complete they become `Applied` under their own URLs and the sheet settles
+/// into a single flattened text.
+#[derive(Debug)]
+pub(super) enum CssSheetState {
+    Deferred {
+        /// This sheet's own rules with every `@import` statement removed.
+        source: String,
+        entries: Vec<CssImportEntry>,
+        sink: Option<CssSink>,
+    },
+    Applied {
+        /// The fully flattened rule text (its imports first, then its own).
+        text: String,
+        sink: Option<CssSink>,
+    },
+}
+
+pub(super) fn js_snapshot_from_tree(dom: &DomTree) -> (DomSnapshot, HashMap<usize, u64>) {
+    let mut dom_ids = HashMap::new();
+    let mut next_id = 1u64;
+    dom.traverse(|node| {
+        dom_ids.insert(Rc::as_ptr(node) as usize, next_id);
+        next_id += 1;
+    });
+    (DomSnapshot::from_mirror(&dom.root, &dom_ids), dom_ids)
+}
+
+/// Hash of the document's inline `<style>` sources. A DOM commit compares the
+/// old and new hash so only a real stylesheet source change marks style dirty.
+pub(super) fn inline_style_signature(dom: &DomTree) -> u64 {
+    fn mix(hash: &mut u64, value: u64) {
+        *hash = (*hash ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let styles = dom.get_elements_by_tag_name("style");
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    mix(&mut hash, styles.len() as u64);
+    for style in styles {
+        let source = DomTree::inner_text(&style);
+        mix(&mut hash, source.len() as u64);
+        for byte in source.bytes() {
+            mix(&mut hash, u64::from(byte));
+        }
+        let shadow_root =
+            crate::engine::html::parser::shadow_root_owner_id(&style).unwrap_or(u64::MAX);
+        mix(&mut hash, shadow_root);
+    }
+    hash
+}
+
+/// Grafts each committed iframe's content document into its host `<iframe>`
+/// node so the normal layout/paint pipeline renders the content nested inside
+/// the host box. The JS domain keeps iframe documents in a separate tree, so we
+/// splice their `<html>` subtree under the matching host node here.
+pub(super) fn graft_iframe_documents(
+    dom: &Rc<DomTree>,
+    js_dom_ids: &HashMap<usize, u64>,
+    iframes: &HashMap<u64, DomSnapshot>,
+) {
+    if iframes.is_empty() {
+        return;
+    }
+    // Build a reverse map: js_dom_id -> live node, so host lookups are O(1)
+    // per iframe instead of O(n) DOM traversals.
+    let mut node_by_dom_id: HashMap<u64, NodeRef<HtmlNodeType>> = HashMap::new();
+    dom.traverse(|node| {
+        if let Some(&dom_id) = js_dom_ids.get(&(Rc::as_ptr(node) as usize)) {
+            node_by_dom_id.insert(dom_id, Rc::clone(node));
+        }
+    });
+    for (iframe_dom_id, content) in iframes {
+        let (content_tree, _ids) = content.into_tree();
+        let Some(html) = content_tree.query_selector("html") else {
+            continue;
+        };
+        let Some(host) = node_by_dom_id.get(iframe_dom_id) else {
+            continue;
+        };
+        if host.borrow().value.tag_name() != Some("iframe") {
+            continue;
+        }
+        TreeNode::add_child(host, html);
+    }
+}
+
+/// ParsedDocument holds the result of parsing an HTML document.
+/// It includes the document URL, base URL, DOM tree, title, style links, and inline styles.
+///
+/// - document_url: The URL of the document.
+/// - base_url: The base URL for resolving relative URLs.
+/// - dom: The DOM tree of the document.
+/// - title: The title of the document.
+/// - style_links: A list of URLs for linked stylesheets.
+/// - inline_styles: A list of inline CSS styles.
+/// - scripts: A list of inline script sources.
+pub(super) struct ParsedDocument {
+    pub(super) document_url: Url,
+    pub(super) base_url: Url,
+    pub(super) dom: Rc<DomTree>,
+    pub(super) title: String,
+    pub(super) style_links: Vec<Url>,
+    pub(super) inline_styles: Vec<String>,
+    pub(super) image_sources: Vec<(String, Url)>,
+    pub(super) audio_sources: Vec<(String, Url)>,
+    pub(super) scripts: Vec<ClassicScript>,
+    pub(super) script_elements: Vec<usize>,
+}
+
+/// Splits a stylesheet into the raw URLs of its top-level `@import` statements
+/// and the remaining rule text with those statements removed.
+///
+/// Only real top-level at-rules count: `@import` inside a rule block, comment
+/// or string is left untouched. The import statement itself (up to and
+/// including its terminating `;`) is stripped from the returned body so the
+/// flattening never re-processes it.
+pub(super) fn split_css_imports(css: &str) -> (Vec<String>, String) {
+    let bytes = css.as_bytes();
+    let mut imports = Vec::new();
+    let mut removed: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut depth: i32 = 0;
+    let mut quote: Option<u8> = None;
+    let mut in_comment = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if in_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                in_comment = true;
+                i += 2;
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = (depth - 1).max(0);
+                i += 1;
+            }
+            b'@' if depth == 0 => {
+                let tail = &bytes[i..];
+                if tail.starts_with(b"@import")
+                    && (tail.len() == 7
+                        || !tail[7].is_ascii_alphanumeric() && tail[7] != b'_' && tail[7] != b'-')
+                {
+                    let (start, end) = import_statement_bounds(bytes, i);
+                    if let Some(raw) = css_import_url(&css[start..end]) {
+                        imports.push(raw);
+                        removed.push((start, end));
+                    }
+                    i = end;
+                    continue;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut body = String::with_capacity(css.len());
+    let mut prev = 0;
+    for (start, end) in removed {
+        body.push_str(&css[prev..start]);
+        prev = end;
+    }
+    body.push_str(&css[prev..]);
+    (imports, body)
+}
+
+/// Returns `(start, end)` byte bounds of the `@import` statement beginning at
+/// `at`, including its terminating `;`.
+pub(super) fn import_statement_bounds(bytes: &[u8], at: usize) -> (usize, usize) {
+    let mut j = at;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut parens: i32 = 0;
+    while j < bytes.len() {
+        let c = bytes[j];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            j += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => {
+                quote = Some(c);
+                j += 1;
+            }
+            b'(' => {
+                parens += 1;
+                j += 1;
+            }
+            b')' => {
+                parens = (parens - 1).max(0);
+                j += 1;
+            }
+            b';' if parens <= 0 => return (at, j + 1),
+            _ => j += 1,
+        }
+    }
+    (at, bytes.len())
+}
+
+/// Extracts the URL from an `@import` statement: either a string literal or a
+/// `url(...)` function, each optionally followed by a media query list.
+pub(super) fn css_import_url(stmt: &str) -> Option<String> {
+    let rest = stmt.trim_start();
+    let rest = rest.strip_prefix("@import")?;
+    let rest = rest.trim_start();
+    let bytes = rest.as_bytes();
+    match bytes.first()? {
+        b'"' | b'\'' => {
+            let quote = bytes[0];
+            let mut out = String::new();
+            let mut i = 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if escaped {
+                    out.push(c as char);
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == quote {
+                    return Some(out);
+                } else {
+                    out.push(c as char);
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let paren = rest.find('(')?;
+            let func = rest[..paren].trim_end();
+            if !func.eq_ignore_ascii_case("url") {
+                return None;
+            }
+            let inner_start = paren + 1;
+            let mut i = inner_start;
+            let mut quote: Option<u8> = None;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if let Some(q) = quote {
+                    if escaped {
+                        escaped = false;
+                    } else if c == b'\\' {
+                        escaped = true;
+                    } else if c == q {
+                        quote = None;
+                    }
+                } else {
+                    match c {
+                        b'"' | b'\'' => quote = Some(c),
+                        b')' => {
+                            let inner = rest[inner_start..i]
+                                .trim()
+                                .trim_matches(['"', '\''])
+                                .to_string();
+                            return Some(inner);
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+    }
+}
+
+pub(super) fn parse_html(
+    html: &str,
+    document_url: Url,
+    scripting_mode: ScriptingMode,
+) -> ParsedDocument {
+    // --- DOM パース ---
+    let mut parser = HtmlParser::new(html).with_scripting_mode(scripting_mode);
+    let dom = Rc::new(parser.parse());
+
+    // --- base_url ---
+    let base_url = dom
+        .find_all(|n| n.tag_name() == Some("base"))
+        .iter()
+        .filter_map(|node_ref| {
+            let html_node = &node_ref.borrow().value;
+            let href = html_node.get_attr("href")?;
+            document_url.join(href).ok()
+        })
+        .next()
+        .unwrap_or_else(|| document_url.clone());
+
+    // --- title 抽出 ---
+    let title = dom
+        .collect_text_by_tag("title")
+        .first()
+        .cloned()
+        .unwrap_or("".into());
+
+    // --- Style links ---
+    // <link rel="stylesheet" href="...">
+    let link_nodes = dom.find_all(|n| n.tag_name() == Some("link"));
+    let mut style_links = Vec::new();
+
+    for node in link_nodes {
+        let (rel, href) = {
+            let node_ref = node.borrow();
+            let html_node = &node_ref.value;
+
+            let rel = html_node.get_attr("rel").map(|s| s.to_string());
+            let href = html_node.get_attr("href").map(|s| s.to_string());
+            (rel, href)
+        };
+
+        if let (Some(rel), Some(href)) = (rel, href)
+            && rel
+                .split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+        {
+            let css_url = match resolve_url(&base_url, &href) {
+                Ok(url) => url,
+                Err(_) => continue,
+            };
+            style_links.push(css_url);
+        }
+    }
+
+    // --- Inline styles ---
+    let inline_styles = dom.collect_text_by_tag("style");
+
+    // --- Scripts ---
+    let (scripts, script_elements) = dom
+        .collect_script_descriptors()
+        .into_iter()
+        .filter_map(|item| {
+            let execution = item.script.execution;
+            let script = match (item.kind, item.script.source) {
+                (ScriptKind::Module, source) => ClassicScript::Module { source, execution },
+                (ScriptKind::ImportMap, ClassicScriptSource::Inline(source)) => {
+                    ClassicScript::ImportMap(source)
+                }
+                (ScriptKind::ImportMap, _) => return None,
+                (ScriptKind::Classic, ClassicScriptSource::Inline(source)) => {
+                    ClassicScript::Inline(source)
+                }
+                (ScriptKind::Classic, ClassicScriptSource::External(source)) => {
+                    ClassicScript::External {
+                        url: resolve_url(&base_url, &source).ok()?,
+                        execution,
+                    }
+                }
+            };
+            Some((script, Rc::as_ptr(&item.element) as usize))
+        })
+        .unzip();
+
+    let image_sources = dom
+        .get_elements_by_tag_name("img")
+        .into_iter()
+        .filter_map(|node| {
+            let source = node.borrow().value.get_attr("src")?.to_string();
+            let url = resolve_url(&base_url, &source).ok()?;
+            Some((source, url))
+        })
+        .collect();
+
+    let audio_sources = dom
+        .get_elements_by_tag_name("audio")
+        .into_iter()
+        .filter_map(|node| {
+            let source = {
+                let audio = node.borrow();
+                audio.value.get_attr("src").map(str::to_string).or_else(|| {
+                    audio.children().iter().find_map(|child| {
+                        let child = child.borrow();
+                        (child.value.tag_name() == Some("source"))
+                            .then(|| child.value.get_attr("src").map(str::to_string))
+                            .flatten()
+                    })
+                })
+            }?;
+            let url = resolve_url(&base_url, &source).ok()?;
+            Some((source, url))
+        })
+        .collect();
+
+    ParsedDocument {
+        document_url,
+        base_url,
+        dom,
+        title,
+        style_links,
+        inline_styles,
+        image_sources,
+        audio_sources,
+        scripts,
+        script_elements,
     }
 }

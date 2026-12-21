@@ -2,6 +2,7 @@
 //! network fetch queues owned by the web view.
 
 use super::*;
+use crate::engine::url::resolve_url;
 
 pub(super) struct ResourcePipeline {
     pub(super) pending_images: Vec<(String, Url)>,
@@ -542,4 +543,54 @@ impl ResourcePipeline {
 fn resolve_with_base(base_url: Option<&Url>, url: &str) -> Result<Url, url::ParseError> {
     let base = base_url.ok_or(url::ParseError::RelativeUrlWithoutBase)?;
     resolve_url(base, url)
+}
+
+pub(super) fn collect_css_image_sources(css: &str) -> Vec<String> {
+    fn collect_value(value: &CssValue, sources: &mut Vec<String>) {
+        match value {
+            CssValue::Function(name, arguments) if name.eq_ignore_ascii_case("url") => {
+                if let Some(source) = arguments.iter().find_map(|argument| match argument {
+                    CssValue::String(source) => Some(source.clone()),
+                    CssValue::Keyword(source) => Some(source.to_string()),
+                    _ => None,
+                }) && !source.is_empty()
+                    && !sources.contains(&source)
+                {
+                    sources.push(source);
+                }
+            }
+            CssValue::Function(_, arguments) => {
+                for argument in arguments.iter() {
+                    collect_value(argument, sources);
+                }
+            }
+            CssValue::List(arguments) => {
+                for argument in arguments.iter() {
+                    collect_value(argument, sources);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit(node: &CssNode, sources: &mut Vec<String>) {
+        if let CssNodeType::Declaration { name, value } = node.node()
+            && matches!(
+                name.to_ascii_lowercase().as_str(),
+                "background" | "background-image"
+            )
+        {
+            for item in value.iter() {
+                collect_value(item, sources);
+            }
+        }
+        for child in node.children() {
+            visit(child, sources);
+        }
+    }
+
+    let stylesheet = CssParser::new(css).parse_lossy();
+    let mut sources = Vec::new();
+    visit(&stylesheet, &mut sources);
+    sources
 }
