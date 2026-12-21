@@ -196,6 +196,18 @@ impl Tab {
         self.document_generation
     }
 
+    /// The page view this tab owns, for the headless pipeline test harness.
+    #[cfg(test)]
+    pub(crate) fn webview(&self) -> Option<&WebView> {
+        self.webview.as_ref()
+    }
+
+    /// Mutable page view access for the headless pipeline test harness.
+    #[cfg(test)]
+    pub(crate) fn webview_mut(&mut self) -> Option<&mut WebView> {
+        self.webview.as_mut()
+    }
+
     /// Whether a `fetch()`/`XMLHttpRequest` response may be read by the given
     /// frame.
     ///
@@ -911,19 +923,8 @@ impl Tab {
 
     /// Scrolls the scrollable container under the cursor.
     pub fn scroll_at(&mut self, px: f32, py: f32, dx: f32, dy: f32, viewport: (f32, f32)) {
-        let Some(scrolled_id) = self.layout_and_info_mut().and_then(|(layout, info)| {
-            crate::engine::input::scroll_at(layout, info, viewport, px, py, dx, dy)
-        }) else {
-            return;
-        };
         if let Some(wv) = self.webview.as_mut() {
-            // Scroll offsets are part of the geometry snapshot exposed to
-            // scripts, so refresh JS metrics (and IntersectionObserver state)
-            // before the scroll event reaches page handlers.
-            wv.relayout(viewport);
-            if scrolled_id != crate::engine::input::NO_SCROLL_DOM_ID {
-                wv.on_js_scroll(scrolled_id);
-            }
+            wv.scroll_at(px, py, dx, dy, viewport);
         }
     }
 
@@ -1068,14 +1069,6 @@ impl Tab {
         if let Some(wv) = self.webview.as_mut() {
             wv.relayout(viewport);
         }
-    }
-
-    /// Returns layout_and_info
-    /// Only InfoNode will be mutable.
-    pub(crate) fn layout_and_info_mut(&mut self) -> Option<(&LayoutNode, &mut InfoNode)> {
-        self.webview
-            .as_mut()
-            .and_then(|wv| wv.layout_and_info_mut())
     }
 
     /// Hit-tests the page at page-space `(x, y)` and returns the
