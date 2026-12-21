@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use smol_str::SmolStr;
 
 use crate::engine::css::values::{
-    CssValue, SeparatedCssValue, SeparatedCssValues, Unit, ValueSeparator,
+    CssValue, SeparatedCssValue, SeparatedCssValues, Unit, ValueSeparator, could_be_css_color,
 };
 use crate::engine::layouter::builder::css_resolve::{parse_grid, parse_grid_template};
 use crate::engine::layouter::types::{
@@ -22,15 +22,16 @@ use super::{
     parse_background_clip, parse_background_image, parse_background_origin,
     parse_background_position, parse_background_repeat, parse_background_shorthand,
     parse_background_size, parse_grid_line, parse_grid_line_end, parse_grid_placement,
-    parse_grid_template_areas, parse_grid_tracks, resolve_css_calc_value, resolve_css_color,
-    resolve_css_len, resolve_css_len_auto, resolve_css_len_auto_value, resolve_font_size_px,
+    parse_grid_template_areas, parse_grid_tracks, parse_grid_tracks_with_sizing,
+    resolve_css_calc_value, resolve_css_color, resolve_css_len, resolve_css_len_auto,
+    resolve_css_len_auto_value, resolve_font_size_px,
 };
 use crate::engine::layouter::builder::parse_anchor_spec;
 use crate::engine::layouter::types::{
-    AnchorInsetSide, Background, BackgroundLayer, BorderRadius, BorderStyle, ClipPath, Color,
-    ColorScheme, ContainerStyle, CornerRadius, CssClear, CssFloat, Direction, FontStyle,
+    AnchorInsetSide, Background, BackgroundLayer, BorderRadius, BorderStyle, BoxShadow, ClipPath,
+    Color, ColorScheme, ContainerStyle, CornerRadius, CssClear, CssFloat, Direction, FontStyle,
     FontWeight, LineHeight, Overflow, TextAlign, TextDecoration, TextFlowStyle, TextStyle,
-    TextTransform, VerticalAlign, Visibility, WhiteSpace, WritingMode,
+    TextTransform, TransformOrigin, VerticalAlign, Visibility, WhiteSpace, WritingMode,
 };
 
 macro_rules! apply_property {
@@ -680,6 +681,171 @@ pub fn apply_declaration(
             }
             _ => None,
         }
+    }
+
+    /// Resolve a color token, mapping `currentColor` to the element's
+    /// computed text color when supplied.
+    fn resolve_color_token(
+        name: &str,
+        token: &CssValue,
+        color_scheme: ColorScheme,
+        current_color: Option<Color>,
+    ) -> Option<Color> {
+        if !could_be_css_color(token) {
+            return None;
+        }
+
+        if let CssValue::Keyword(k) = token
+            && k.eq_ignore_ascii_case("currentColor")
+        {
+            return current_color;
+        }
+        resolve_css_color(name, token, color_scheme)
+    }
+
+    /// Resolve one `outline-style` keyword.
+    fn parse_outline_style(keyword: &str) -> Option<BorderStyle> {
+        match keyword.to_ascii_lowercase().as_str() {
+            "none" => Some(BorderStyle::None),
+            "solid" | "auto" => Some(BorderStyle::Solid),
+            "dashed" => Some(BorderStyle::Dashed),
+            "dotted" => Some(BorderStyle::Dotted),
+            _ => None,
+        }
+    }
+
+    /// Parse `transform-origin` (`<position>` with optional ignored z value).
+    fn parse_transform_origin(
+        name: &str,
+        value: &SeparatedCssValues,
+        text_flow_style: &TextFlowStyle,
+    ) -> Option<TransformOrigin> {
+        enum Part {
+            X(Length),
+            Y(Length),
+            Center,
+            Offset(Length),
+        }
+        let part = |cv: &CssValue| -> Option<Part> {
+            if let CssValue::Keyword(k) = cv {
+                match k.to_ascii_lowercase().as_str() {
+                    "left" => return Some(Part::X(Length::Percent(0.0))),
+                    "right" => return Some(Part::X(Length::Percent(100.0))),
+                    "top" => return Some(Part::Y(Length::Percent(0.0))),
+                    "bottom" => return Some(Part::Y(Length::Percent(100.0))),
+                    "center" => return Some(Part::Center),
+                    _ => {}
+                }
+            }
+            let len = resolve_css_len(name, cv, text_flow_style)?;
+            Some(Part::Offset(len))
+        };
+        let axis_x = |p: Part| -> Option<Length> {
+            match p {
+                Part::X(l) | Part::Offset(l) => Some(l),
+                Part::Center => Some(Length::Percent(50.0)),
+                Part::Y(_) => None,
+            }
+        };
+        let axis_y = |p: Part| -> Option<Length> {
+            match p {
+                Part::Y(l) | Part::Offset(l) => Some(l),
+                Part::Center => Some(Length::Percent(50.0)),
+                Part::X(_) => None,
+            }
+        };
+        let items = value.as_separated_slice();
+        if items.is_empty() || items.len() > 3 {
+            return None;
+        }
+        // An optional third value is the z offset, which layout ignores.
+        if let Some(third) = items.get(2) {
+            part(&third.value)?;
+        }
+        let (x, y) = match items {
+            [only] => match part(&only.value)? {
+                Part::Y(y) => (Length::Percent(50.0), y),
+                Part::X(x) => (x, Length::Percent(50.0)),
+                Part::Center => (Length::Percent(50.0), Length::Percent(50.0)),
+                Part::Offset(x) => (x, Length::Percent(50.0)),
+            },
+            [a, b, ..] => {
+                let pa = part(&a.value)?;
+                let pb = part(&b.value)?;
+                match (&pa, &pb) {
+                    (Part::Y(_), _) => (axis_x(pb)?, axis_y(pa)?),
+                    _ => (axis_x(pa)?, axis_y(pb)?),
+                }
+            }
+            _ => return None,
+        };
+        Some(TransformOrigin { x, y })
+    }
+
+    /// Parse a comma-separated `box-shadow` list.
+    fn parse_box_shadows(
+        name: &str,
+        value: &SeparatedCssValues,
+        text_flow_style: &TextFlowStyle,
+        color_scheme: ColorScheme,
+        current_color: Color,
+    ) -> Option<Vec<BoxShadow>> {
+        let mut groups: Vec<Vec<&CssValue>> = Vec::new();
+        let mut current: Vec<&CssValue> = Vec::new();
+        for item in value.as_separated_slice() {
+            current.push(&item.value);
+            if item.separator == ValueSeparator::Comma {
+                groups.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            groups.push(current);
+        }
+        if groups.is_empty() {
+            return None;
+        }
+        let mut shadows = Vec::with_capacity(groups.len());
+        for group in groups {
+            let mut inset = false;
+            let mut color: Option<Color> = None;
+            let mut lengths: Vec<Length> = Vec::new();
+            for cv in group {
+                if let CssValue::Keyword(k) = cv
+                    && k.eq_ignore_ascii_case("inset")
+                    && !inset
+                {
+                    inset = true;
+                    continue;
+                }
+                if color.is_none()
+                    && let Some(c) =
+                        resolve_color_token(name, cv, color_scheme, Some(current_color))
+                {
+                    color = Some(c);
+                    continue;
+                }
+                if lengths.len() < 4
+                    && let Some(l) = resolve_css_len(name, cv, text_flow_style)
+                {
+                    lengths.push(l);
+                    continue;
+                }
+                return None;
+            }
+            if !(2..=4).contains(&lengths.len()) {
+                return None;
+            }
+            let zero = Length::Px(0.0);
+            shadows.push(BoxShadow {
+                offset_x: lengths[0].clone(),
+                offset_y: lengths[1].clone(),
+                blur: lengths.get(2).cloned().unwrap_or_else(|| zero.clone()),
+                spread: lengths.get(3).cloned().unwrap_or(zero),
+                color: color.unwrap_or(current_color),
+                inset,
+            });
+        }
+        Some(shadows)
     }
 
     fn parse_border_shorthand(
@@ -1856,6 +2022,130 @@ pub fn apply_declaration(
             );
         }
 
+        ("transform-origin", _) => {
+            apply_property!(
+                transform_origin,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                parse_transform_origin(name, value, text_flow_style)?
+            );
+        }
+
+        ("outline", _) => {
+            if let separated_css_values_pat![Keyword(k)] = value.as_separated_slice() {
+                match k.to_ascii_lowercase().as_str() {
+                    "inherit" => {
+                        container_style.outline_style = parent_container_style.outline_style;
+                        container_style.outline_width =
+                            parent_container_style.outline_width.clone();
+                        container_style.outline_color = parent_container_style.outline_color;
+                        container_style.outline_offset =
+                            parent_container_style.outline_offset.clone();
+                        return Some(());
+                    }
+                    "initial" | "unset" => {
+                        container_style.outline_style = BorderStyle::None;
+                        container_style.outline_width =
+                            DEFAULT_CONTAINER_STYLE.outline_width.clone();
+                        container_style.outline_color = DEFAULT_CONTAINER_STYLE.outline_color;
+                        container_style.outline_offset =
+                            DEFAULT_CONTAINER_STYLE.outline_offset.clone();
+                        return Some(());
+                    }
+                    _ => {}
+                }
+            }
+            let has_current_color = value.as_separated_slice().iter().any(|item| {
+                matches!(&item.value, CssValue::Keyword(k) if k.eq_ignore_ascii_case("currentColor"))
+            });
+            let (maybe_width, maybe_style, maybe_color) =
+                parse_border_shorthand(name, value, text_flow_style, color_scheme)?;
+            if let Some(w) = maybe_width {
+                container_style.outline_width = w;
+            }
+            if let Some(s) = maybe_style {
+                container_style.outline_style = s;
+            }
+            if let Some(c) = maybe_color {
+                container_style.outline_color = c;
+            } else if has_current_color {
+                container_style.outline_color = text_style.color;
+            }
+        }
+        ("outline-width", _) => {
+            apply_property!(
+                outline_width,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                match value.as_separated_slice() {
+                    separated_css_values_pat![Keyword(v)] => match v.as_str() {
+                        "thin" => Length::Px(1.0),
+                        "medium" => Length::Px(3.0),
+                        "thick" => Length::Px(5.0),
+                        _ => return None,
+                    },
+                    _ => resolve_css_len(name, value.try_as_single()?, text_flow_style)?,
+                }
+            );
+        }
+        ("outline-style", _) => {
+            apply_property!(
+                outline_style,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                separated_css_values_pat![Keyword(v)],
+                parse_outline_style(v)?
+            );
+        }
+        ("outline-color", _) => {
+            apply_property!(
+                outline_color,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                resolve_color_token(
+                    name,
+                    value.try_as_single()?,
+                    color_scheme,
+                    Some(text_style.color)
+                )?
+            );
+        }
+        ("outline-offset", _) => {
+            apply_property!(
+                outline_offset,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                resolve_css_len(name, value.try_as_single()?, text_flow_style)?
+            );
+        }
+        ("box-shadow", _) => {
+            apply_property!(
+                box_shadows,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                if matches!(
+                    value.as_separated_slice(),
+                    separated_css_values_pat![Keyword(k)] if k.eq_ignore_ascii_case("none")
+                ) {
+                    Vec::new()
+                } else {
+                    parse_box_shadows(name, value, text_flow_style, color_scheme, text_style.color)?
+                }
+            );
+        }
+
         ("border-style", _) => {
             expand_box(
                 name,
@@ -2576,7 +2866,9 @@ pub fn apply_declaration(
          * Grid
          * ====================== */
         ("grid-template-columns", _) => {
-            style.grid_template_columns = parse_grid_tracks(name, value, text_flow_style)?;
+            let (tracks, sizing) = parse_grid_tracks_with_sizing(name, value, text_flow_style)?;
+            style.grid_template_columns = tracks;
+            container_style.grid_column_sizing = sizing;
             container_style.grid_column_lines = named_grid_lines(value);
         }
 
@@ -2591,6 +2883,7 @@ pub fn apply_declaration(
 
             style.grid_template_rows = template.rows;
             style.grid_template_columns = template.columns;
+            container_style.grid_column_sizing = template.column_sizing;
             style.grid_template_areas = template.areas;
         }
 
@@ -2600,6 +2893,7 @@ pub fn apply_declaration(
 
             style.grid_template_rows = template.rows;
             style.grid_template_columns = template.columns;
+            container_style.grid_column_sizing = template.column_sizing;
             style.grid_template_areas = template.areas;
         }
 
