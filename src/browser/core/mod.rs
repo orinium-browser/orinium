@@ -37,8 +37,12 @@
 
 mod app;
 mod command;
+#[cfg(test)]
+mod pipeline_tests;
 pub mod resource_loader;
 pub mod tab;
+#[cfg(test)]
+pub(crate) mod test_harness;
 pub mod ui;
 pub mod webview;
 
