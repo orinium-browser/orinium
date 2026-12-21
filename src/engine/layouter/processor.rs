@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ui_layout::LayoutNode;
 
-use super::builder::{InheritedCss, build_layout_and_info_from_snapshot};
+use super::builder::{InheritedCss, build_layout_and_info_from_snapshot_with_viewport};
 use super::css_resolver::{MediaEnvironment, ResolvedStyles};
 use super::dom_snapshot::{DomSnapshot, NodeId};
 use super::match_cache::SelectorMatchCache;
@@ -251,24 +251,26 @@ impl LayoutProcessor {
                         match_cache,
                         ..
                     } = &mut *cache;
-                    let (layout, info, animation_inputs) = build_layout_and_info_from_snapshot(
-                        &task.snapshot,
-                        task.root,
-                        rule_set,
-                        task.measurer,
-                        task.audio_sinks,
-                        task.parent,
-                        task.chain,
-                        task.system_color_scheme,
-                        task.scripting_mode,
-                        &task.images,
-                        &task.audio,
-                        task.write_back_sender,
-                        Some(match_cache),
-                        &task.interaction,
-                        &task.existing_custom_nodes,
-                        &task.animated_overrides,
-                    );
+                    let (layout, info, animation_inputs) =
+                        build_layout_and_info_from_snapshot_with_viewport(
+                            &task.snapshot,
+                            task.root,
+                            rule_set,
+                            task.measurer,
+                            task.audio_sinks,
+                            task.parent,
+                            task.chain,
+                            task.system_color_scheme,
+                            task.scripting_mode,
+                            &task.images,
+                            &task.audio,
+                            task.write_back_sender,
+                            Some(match_cache),
+                            &task.interaction,
+                            &task.existing_custom_nodes,
+                            &task.animated_overrides,
+                            task.media_environment.viewport(),
+                        );
                     let result = LayoutResult {
                         layout,
                         info,
