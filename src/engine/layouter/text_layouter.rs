@@ -15,6 +15,8 @@ use crate::engine::layouter::types::{LineHeight, TextAlign, TextFlowStyle, White
 thread_local! {
     static TEXT_RESULTS: RefCell<HashMap<usize, Arc<TextLayoutResult>>> =
         RefCell::new(HashMap::new());
+    static TEXT_INTRINSIC_WIDTHS: RefCell<HashMap<usize, (f32, f32)>> =
+        RefCell::new(HashMap::new());
 }
 
 static NEXT_TEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -55,12 +57,44 @@ impl TextFlowLayouter {
     pub fn new(text: String, flow_style: TextFlowStyle, mut clusters: Vec<GlyphCluster>) -> Self {
         clusters.sort_by_key(|c| c.byte_offset);
         let id = NEXT_TEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let max_width = clusters
+            .iter()
+            .map(|cluster| cluster.width.max(0.0))
+            .sum::<f32>();
+        let min_width = if matches!(flow_style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+            max_width
+        } else {
+            let mut widest_run = 0.0_f32;
+            let mut run = 0.0_f32;
+            for cluster in &clusters {
+                let whitespace = text
+                    .get(cluster.byte_offset..)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(char::is_whitespace);
+                if !(cluster.break_allowed && whitespace) {
+                    run += cluster.width.max(0.0);
+                }
+                if cluster.break_allowed {
+                    widest_run = widest_run.max(run);
+                    run = 0.0;
+                }
+            }
+            widest_run.max(run)
+        };
+        TEXT_INTRINSIC_WIDTHS.with(|cache| {
+            cache.borrow_mut().insert(id, (min_width, max_width));
+        });
         Self {
             id,
             text,
             flow_style,
             clusters,
         }
+    }
+
+    /// Returns the `(min-content, max-content)` widths recorded for `id`.
+    pub fn intrinsic_widths(id: usize) -> Option<(f32, f32)> {
+        TEXT_INTRINSIC_WIDTHS.with(|cache| cache.borrow().get(&id).copied())
     }
 
     /// Resolved line height in pixels, derived from the flow style.
