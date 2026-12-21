@@ -1,9 +1,9 @@
 use crate::engine::layouter::shift::shift_box;
 use crate::engine::layouter::text_layouter::TextFlowLayouter;
-use crate::engine::layouter::types::{InfoNode, NodeKind, TextAlign, WhiteSpace};
+use crate::engine::layouter::types::{GridColumnSizing, InfoNode, NodeKind, TextAlign, WhiteSpace};
 use ui_layout::{
-    AutoSizeBehavior, Display, GridPlacement, GridTrack, InnerDisplay, LayoutChild, LayoutNode,
-    Length, LengthOrAuto, OuterDisplay,
+    AutoSizeBehavior, Display, GridPlacement, GridPlacementEnd, GridRepeat, GridTrack,
+    InnerDisplay, LayoutChild, LayoutNode, Length, LengthOrAuto, OuterDisplay,
 };
 
 // ---------------------------------------------------------------------------
@@ -667,6 +667,773 @@ fn correct_single_row_grid_inline_alignment(node: &mut LayoutNode) {
         };
         shift_box(&mut child.layout_box, offset, 0.0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Grid content-based column sizing
+// ---------------------------------------------------------------------------
+
+/// Resolve `min-content`, `max-content`, and `fit-content()` column tracks
+/// after the layout tree is built. The measured content widths replace those
+/// tracks with concrete pixel lengths before the first layout pass. Fixed,
+/// `fr`, and `auto` tracks are left unchanged.
+pub fn resolve_grid_content_tracks(
+    layout: &mut LayoutNode,
+    info: &mut InfoNode,
+    viewport: (f32, f32),
+) {
+    let (viewport_width, viewport_height) = viewport;
+    let mut info_children = info.children.iter_mut();
+    for child in &mut layout.children {
+        let child_info = info_children.next();
+        if let LayoutChild::Node(child) = child
+            && let Some(child_info) = child_info
+        {
+            resolve_grid_content_tracks(child, child_info, viewport);
+        }
+    }
+
+    let sizing = match &info.kind {
+        NodeKind::Container { style, .. } => style.grid_column_sizing.clone(),
+        _ => return,
+    };
+    if sizing.is_empty()
+        || !sizing.iter().any(has_content_sizing)
+        || layout.style().grid_template_columns.is_empty()
+    {
+        return;
+    }
+    let columns = layout.style().grid_template_columns.clone();
+    if columns.len() != sizing.len() {
+        return;
+    }
+    let expanded = expand_content_columns(&columns, &sizing);
+    let expanded_tracks: Vec<GridTrack> = expanded.iter().map(|(t, _)| t.clone()).collect();
+    let expanded_sizing: Vec<GridColumnSizing> = expanded.iter().map(|(_, s)| s.clone()).collect();
+    let area_columns = layout
+        .style()
+        .grid_template_areas
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0);
+    let expanded_track_count = expanded_tracks
+        .iter()
+        .map(|track| match track {
+            GridTrack::Repeat(_, pattern) => pattern.len().max(1),
+            _ => 1,
+        })
+        .sum::<usize>();
+    let track_count = expanded_track_count.max(area_columns).max(1);
+    let items =
+        collect_grid_content_items(layout, info, viewport_width, viewport_height, track_count);
+    let mut column_mins = vec![0.0_f32; track_count];
+    let mut column_maxs = vec![0.0_f32; track_count];
+    for item in &items {
+        let span = item.column_span.min(track_count - item.column).max(1);
+        let min_share = item.min_width / span as f32;
+        let max_share = item.max_width / span as f32;
+        for column in item.column..item.column + span {
+            column_mins[column] = column_mins[column].max(min_share);
+            column_maxs[column] = column_maxs[column].max(max_share);
+        }
+    }
+    let available = layout
+        .style()
+        .size
+        .width
+        .resolve_with(None, viewport_width, viewport_height)
+        .unwrap_or(viewport_width);
+    let resolved = resolve_column_sizing(
+        &expanded_tracks,
+        &expanded_sizing,
+        &column_mins,
+        &column_maxs,
+        available,
+        viewport_width,
+        viewport_height,
+    );
+    layout.style_mut().grid_template_columns = resolved;
+}
+
+fn has_content_sizing(sizing: &GridColumnSizing) -> bool {
+    match sizing {
+        GridColumnSizing::Normal => false,
+        GridColumnSizing::MinContent
+        | GridColumnSizing::MaxContent
+        | GridColumnSizing::FitContent(_) => true,
+        GridColumnSizing::MinMax(min, max) => has_content_sizing(min) || has_content_sizing(max),
+        GridColumnSizing::Repeat(_, pattern) => pattern.iter().any(has_content_sizing),
+    }
+}
+
+fn expand_content_columns(
+    tracks: &[GridTrack],
+    sizing: &[GridColumnSizing],
+) -> Vec<(GridTrack, GridColumnSizing)> {
+    let mut result = Vec::new();
+    for (track, kind) in tracks.iter().zip(sizing) {
+        if let (
+            GridTrack::Repeat(GridRepeat::Count(count), pattern_tracks),
+            GridColumnSizing::Repeat(_, pattern_sizing),
+        ) = (track, kind)
+        {
+            for _ in 0..*count {
+                for (pattern_track, pattern_kind) in pattern_tracks.iter().zip(pattern_sizing) {
+                    result.push((pattern_track.clone(), pattern_kind.clone()));
+                }
+            }
+        } else {
+            result.push((track.clone(), kind.clone()));
+        }
+    }
+    result
+}
+
+struct GridContentItem {
+    column: usize,
+    column_span: usize,
+    min_width: f32,
+    max_width: f32,
+}
+
+fn collect_grid_content_items(
+    node: &LayoutNode,
+    info: &InfoNode,
+    viewport_width: f32,
+    viewport_height: f32,
+    track_count: usize,
+) -> Vec<GridContentItem> {
+    let mut placements: Vec<(GridPlacement, GridPlacement, f32, f32)> = Vec::new();
+    for (index, child) in node.children.iter().enumerate() {
+        let child_info = info.children.get(index);
+        match child {
+            LayoutChild::Node(child) => {
+                let style = child.style();
+                if style.display == Display::None || style.position.kind.is_out_of_flow() {
+                    continue;
+                }
+                let widths =
+                    intrinsic_node_width(child, child_info, viewport_width, viewport_height, None);
+                let margin_left = style
+                    .spacing
+                    .margin_left
+                    .resolve_with(None, viewport_width, viewport_height)
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let margin_right = style
+                    .spacing
+                    .margin_right
+                    .resolve_with(None, viewport_width, viewport_height)
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let margins = margin_left + margin_right;
+                placements.push((
+                    style.grid_column,
+                    style.grid_row,
+                    widths.0 + margins,
+                    widths.1 + margins,
+                ));
+            }
+            LayoutChild::Custom(custom) => {
+                let style = custom.style();
+                if style.display == Display::None || style.position.kind.is_out_of_flow() {
+                    continue;
+                }
+                let measured = custom.layouter().measure(&ui_layout::LayoutContext {
+                    viewport_width,
+                    viewport_height,
+                    ..Default::default()
+                });
+                let max_width = measured.width.max(0.0);
+                let min_width = child_info
+                    .and_then(|info| match &info.kind {
+                        NodeKind::Text { text_id, .. } => {
+                            TextFlowLayouter::intrinsic_widths(*text_id).map(|(min, _)| min)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(max_width);
+                placements.push((style.grid_column, style.grid_row, min_width, max_width));
+            }
+            LayoutChild::Fragment(_) => {}
+        }
+    }
+
+    let column_count = track_count.max(1);
+    let mut occupied = vec![false; column_count];
+    let mut cursor = 0usize;
+    let mut items = Vec::with_capacity(placements.len());
+    for (column, row, min_width, max_width) in placements {
+        let column_span = grid_placement_span(column, column_count).min(column_count);
+        let row_span = grid_placement_span(row, 1);
+        let explicit_column = column.start.map(|line| line.saturating_sub(1));
+        let explicit_row = row.start.map(|line| line.saturating_sub(1));
+        let (placed_row, placed_column) = if let (Some(row), Some(column)) =
+            (explicit_row, explicit_column)
+        {
+            (row, column.min(column_count.saturating_sub(column_span)))
+        } else {
+            let mut candidate = explicit_row
+                .map(|row| row * column_count)
+                .or_else(|| {
+                    explicit_column.map(|column| cursor / column_count * column_count + column)
+                })
+                .unwrap_or(cursor);
+            loop {
+                let candidate_row = candidate / column_count;
+                let candidate_column = explicit_column.unwrap_or(candidate % column_count);
+                let row_matches = explicit_row.is_none_or(|row| row == candidate_row);
+                let cell_free = (0..row_span).all(|dr| {
+                    let base = (candidate_row + dr) * column_count;
+                    (candidate_column..candidate_column + column_span)
+                        .all(|col| !occupied.get(base + col).copied().unwrap_or(false))
+                });
+                if row_matches && candidate_column + column_span <= column_count && cell_free {
+                    break (candidate_row, candidate_column);
+                }
+                candidate = if explicit_column.is_some() {
+                    (candidate_row + 1) * column_count + explicit_column.unwrap_or(0)
+                } else {
+                    candidate + 1
+                };
+                if explicit_row.is_some() && candidate / column_count > explicit_row.unwrap_or(0) {
+                    break (
+                        explicit_row.unwrap_or(0),
+                        explicit_column
+                            .unwrap_or(0)
+                            .min(column_count.saturating_sub(column_span)),
+                    );
+                }
+            }
+        };
+        if occupied.len() < (placed_row + row_span) * column_count {
+            occupied.resize((placed_row + row_span) * column_count, false);
+        }
+        for row in placed_row..placed_row + row_span {
+            let base = row * column_count;
+            for column in placed_column..placed_column + column_span {
+                occupied[base + column] = true;
+            }
+        }
+        cursor = cursor.max(placed_row * column_count + placed_column + column_span);
+        items.push(GridContentItem {
+            column: placed_column,
+            column_span,
+            min_width,
+            max_width,
+        });
+    }
+    items
+}
+
+fn grid_placement_span(placement: GridPlacement, line_count: usize) -> usize {
+    match (placement.start, placement.end) {
+        (_, GridPlacementEnd::Span(span)) => span.max(1),
+        (Some(start), GridPlacementEnd::Line(line)) => line.saturating_sub(start).max(1),
+        (Some(start), GridPlacementEnd::NegativeLine(n)) => {
+            let last = line_count.saturating_add(1);
+            let end = last.saturating_sub(n.max(1).saturating_sub(1)).max(1);
+            end.saturating_sub(start).max(1)
+        }
+        (None, _) => 1,
+    }
+}
+
+fn resolve_column_sizing(
+    tracks: &[GridTrack],
+    sizing: &[GridColumnSizing],
+    column_mins: &[f32],
+    column_maxs: &[f32],
+    available: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> Vec<GridTrack> {
+    let mut result = Vec::with_capacity(tracks.len());
+    let mut column = 0usize;
+    for (index, (track, kind)) in tracks.iter().zip(sizing).enumerate() {
+        let min_width = column_mins.get(column).copied().unwrap_or(0.0);
+        let max_width = column_maxs.get(column).copied().unwrap_or(0.0);
+        let resolved = match (track, kind) {
+            (GridTrack::Breadth(_), GridColumnSizing::MinContent) => fixed_track(min_width),
+            (GridTrack::Breadth(_), GridColumnSizing::MaxContent) => fixed_track(max_width),
+            (GridTrack::Breadth(_), GridColumnSizing::FitContent(limit)) => {
+                fixed_track(fit_content_width(
+                    min_width,
+                    max_width,
+                    limit,
+                    available,
+                    viewport_width,
+                    viewport_height,
+                ))
+            }
+            (
+                GridTrack::MinMax(min_track, max_track),
+                GridColumnSizing::MinMax(min_kind, max_kind),
+            ) => {
+                let resolved_min = resolve_minmax_bound(
+                    min_track,
+                    min_kind,
+                    min_width,
+                    max_width,
+                    available,
+                    viewport_width,
+                    viewport_height,
+                );
+                let resolved_max = resolve_minmax_bound(
+                    max_track,
+                    max_kind,
+                    min_width,
+                    max_width,
+                    available,
+                    viewport_width,
+                    viewport_height,
+                );
+                GridTrack::MinMax(Box::new(resolved_min), Box::new(resolved_max))
+            }
+            (GridTrack::Repeat(repeat, pattern), GridColumnSizing::Repeat(_, pattern_sizing)) => {
+                let mut pattern_tracks = Vec::with_capacity(pattern.len());
+                for (pattern_index, (pattern_track, pattern_kind)) in
+                    pattern.iter().zip(pattern_sizing).enumerate()
+                {
+                    let min_width = column_mins
+                        .get(column + pattern_index)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let max_width = column_maxs
+                        .get(column + pattern_index)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let resolved_kind = match pattern_kind {
+                        GridColumnSizing::MinContent => fixed_track(min_width),
+                        GridColumnSizing::MaxContent => fixed_track(max_width),
+                        GridColumnSizing::FitContent(limit) => fixed_track(fit_content_width(
+                            min_width,
+                            max_width,
+                            limit,
+                            available,
+                            viewport_width,
+                            viewport_height,
+                        )),
+                        GridColumnSizing::MinMax(min_kind, max_kind) => match pattern_track {
+                            GridTrack::MinMax(min_track, max_track) => GridTrack::MinMax(
+                                Box::new(resolve_minmax_bound(
+                                    min_track,
+                                    min_kind,
+                                    min_width,
+                                    max_width,
+                                    available,
+                                    viewport_width,
+                                    viewport_height,
+                                )),
+                                Box::new(resolve_minmax_bound(
+                                    max_track,
+                                    max_kind,
+                                    min_width,
+                                    max_width,
+                                    available,
+                                    viewport_width,
+                                    viewport_height,
+                                )),
+                            ),
+                            _ => pattern_track.clone(),
+                        },
+                        _ => pattern_track.clone(),
+                    };
+                    pattern_tracks.push(resolved_kind);
+                }
+                column = column.saturating_add(pattern.len().saturating_sub(1));
+                GridTrack::Repeat(*repeat, pattern_tracks)
+            }
+            _ => track.clone(),
+        };
+        column = column.saturating_add(1).max(index + 1);
+        result.push(resolved);
+    }
+    result
+}
+
+fn resolve_minmax_bound(
+    original: &GridTrack,
+    kind: &GridColumnSizing,
+    min_width: f32,
+    max_width: f32,
+    available: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> GridTrack {
+    match kind {
+        GridColumnSizing::MinContent => fixed_track(min_width),
+        GridColumnSizing::MaxContent => fixed_track(max_width),
+        GridColumnSizing::FitContent(limit) => fixed_track(fit_content_width(
+            min_width,
+            max_width,
+            limit,
+            available,
+            viewport_width,
+            viewport_height,
+        )),
+        _ => original.clone(),
+    }
+}
+
+fn fixed_track(width: f32) -> GridTrack {
+    GridTrack::Breadth(LengthOrAuto::Length(Length::Px(width.max(0.0))))
+}
+
+fn fit_content_width(
+    min_width: f32,
+    max_width: f32,
+    limit: &LengthOrAuto,
+    available: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> f32 {
+    let limit = limit
+        .resolve_with(Some(available), viewport_width, viewport_height)
+        .unwrap_or(max_width)
+        .max(0.0);
+    min_width.max(max_width.min(limit))
+}
+
+fn intrinsic_node_width(
+    node: &LayoutNode,
+    info: Option<&InfoNode>,
+    viewport_width: f32,
+    viewport_height: f32,
+    containing: Option<f32>,
+) -> (f32, f32) {
+    let style = node.style();
+    if style.display == Display::None {
+        return (0.0, 0.0);
+    }
+    let padding_left = style
+        .spacing
+        .padding_left
+        .resolve_with(containing, viewport_width, viewport_height)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let padding_right = style
+        .spacing
+        .padding_right
+        .resolve_with(containing, viewport_width, viewport_height)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let border_left = style
+        .spacing
+        .border_left
+        .resolve_with(containing, viewport_width, viewport_height)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let border_right = style
+        .spacing
+        .border_right
+        .resolve_with(containing, viewport_width, viewport_height)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let pb_w = padding_left + padding_right + border_left + border_right;
+    let mut content =
+        match style
+            .size
+            .width
+            .resolve_with(containing, viewport_width, viewport_height)
+        {
+            Some(width) => {
+                let content_width = match style.box_sizing {
+                    ui_layout::BoxSizing::BorderBox => (width - pb_w).max(0.0),
+                    ui_layout::BoxSizing::ContentBox => width.max(0.0),
+                };
+                (content_width, content_width)
+            }
+            None => match style.display.inner() {
+                Some(InnerDisplay::Flow | InnerDisplay::FlowRoot) => {
+                    intrinsic_flow_width(node, info, viewport_width, viewport_height, containing)
+                }
+                Some(InnerDisplay::Flex) => {
+                    intrinsic_flex_width(node, info, viewport_width, viewport_height, containing)
+                }
+                Some(InnerDisplay::Grid) => {
+                    intrinsic_grid_width(node, info, viewport_width, viewport_height, containing)
+                }
+                None => (0.0, 0.0),
+            },
+        };
+    let constraint = |length_or_auto: &LengthOrAuto| -> Option<f32> {
+        let value = length_or_auto.resolve_with(containing, viewport_width, viewport_height)?;
+        Some(match style.box_sizing {
+            ui_layout::BoxSizing::BorderBox => (value - pb_w).max(0.0),
+            ui_layout::BoxSizing::ContentBox => value.max(0.0),
+        })
+    };
+    if let Some(min_width) = constraint(&style.size.min_width) {
+        content.0 = content.0.max(min_width);
+    }
+    if let Some(max_width) = constraint(&style.size.max_width) {
+        content.0 = content.0.min(max_width);
+        content.1 = content.1.min(max_width);
+    }
+    content.1 = content.1.max(content.0).max(0.0);
+    (content.0 + pb_w, content.1 + pb_w)
+}
+
+fn intrinsic_flow_width(
+    node: &LayoutNode,
+    info: Option<&InfoNode>,
+    viewport_width: f32,
+    viewport_height: f32,
+    containing: Option<f32>,
+) -> (f32, f32) {
+    let mut min = 0.0_f32;
+    let mut max = 0.0_f32;
+    let mut line_min = 0.0_f32;
+    let mut line_max = 0.0_f32;
+    let mut has_line = false;
+    let flush = |min: &mut f32,
+                 max: &mut f32,
+                 line_min: &mut f32,
+                 line_max: &mut f32,
+                 has_line: &mut bool| {
+        if *has_line {
+            *min = min.max(*line_min);
+            *max = max.max(*line_max);
+            *line_min = 0.0;
+            *line_max = 0.0;
+            *has_line = false;
+        }
+    };
+    for (index, child) in node.children.iter().enumerate() {
+        let child_info = info.and_then(|info| info.children.get(index));
+        match child {
+            LayoutChild::Fragment(fragment) => {
+                if fragment.node.is_line_break() {
+                    flush(
+                        &mut min,
+                        &mut max,
+                        &mut line_min,
+                        &mut line_max,
+                        &mut has_line,
+                    );
+                } else {
+                    let width = fragment.node.width().max(0.0);
+                    line_max += width;
+                    line_min = line_min.max(width);
+                    has_line = true;
+                }
+            }
+            LayoutChild::Node(child) => {
+                let style = child.style();
+                if style.display == Display::None || style.position.kind.is_out_of_flow() {
+                    continue;
+                }
+                let widths = intrinsic_node_width(
+                    child,
+                    child_info,
+                    viewport_width,
+                    viewport_height,
+                    containing,
+                );
+                let margins = style
+                    .spacing
+                    .margin_left
+                    .resolve_with(containing, viewport_width, viewport_height)
+                    .unwrap_or(0.0)
+                    .max(0.0)
+                    + style
+                        .spacing
+                        .margin_right
+                        .resolve_with(containing, viewport_width, viewport_height)
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                let outer_min = widths.0 + margins;
+                let outer_max = widths.1 + margins;
+                if style.display.outer() == Some(OuterDisplay::Inline) {
+                    line_max += outer_max;
+                    line_min = line_min.max(outer_min);
+                    has_line = true;
+                } else {
+                    flush(
+                        &mut min,
+                        &mut max,
+                        &mut line_min,
+                        &mut line_max,
+                        &mut has_line,
+                    );
+                    min = min.max(outer_min);
+                    max = max.max(outer_max);
+                }
+            }
+            LayoutChild::Custom(custom) => {
+                let style = custom.style();
+                if style.display == Display::None || style.position.kind.is_out_of_flow() {
+                    continue;
+                }
+                let (inner_min, inner_max) =
+                    custom_intrinsic_width(custom, child_info, viewport_width, viewport_height);
+                if style.display.outer() == Some(OuterDisplay::Inline) {
+                    line_max += inner_max;
+                    line_min = line_min.max(inner_min);
+                    has_line = true;
+                } else {
+                    flush(
+                        &mut min,
+                        &mut max,
+                        &mut line_min,
+                        &mut line_max,
+                        &mut has_line,
+                    );
+                    min = min.max(inner_min);
+                    max = max.max(inner_max);
+                }
+            }
+        }
+    }
+    flush(
+        &mut min,
+        &mut max,
+        &mut line_min,
+        &mut line_max,
+        &mut has_line,
+    );
+    (min, max)
+}
+
+fn intrinsic_flex_width(
+    node: &LayoutNode,
+    info: Option<&InfoNode>,
+    viewport_width: f32,
+    viewport_height: f32,
+    containing: Option<f32>,
+) -> (f32, f32) {
+    let is_row = matches!(
+        node.style().flex_direction,
+        ui_layout::FlexDirection::Row | ui_layout::FlexDirection::RowReverse
+    );
+    let gap = if is_row {
+        node.style().column_gap.clone()
+    } else {
+        node.style().row_gap.clone()
+    }
+    .resolve_with(containing, viewport_width, viewport_height)
+    .unwrap_or(0.0)
+    .max(0.0);
+    let mut min = 0.0_f32;
+    let mut max = 0.0_f32;
+    let mut count = 0usize;
+    for (index, child) in node.children.iter().enumerate() {
+        let child_info = info.and_then(|info| info.children.get(index));
+        let width = match child {
+            LayoutChild::Node(child) => {
+                let style = child.style();
+                if style.display == Display::None || style.position.kind.is_out_of_flow() {
+                    continue;
+                }
+                let widths = intrinsic_node_width(
+                    child,
+                    child_info,
+                    viewport_width,
+                    viewport_height,
+                    containing,
+                );
+                let margins = style
+                    .spacing
+                    .margin_left
+                    .resolve_with(containing, viewport_width, viewport_height)
+                    .unwrap_or(0.0)
+                    .max(0.0)
+                    + style
+                        .spacing
+                        .margin_right
+                        .resolve_with(containing, viewport_width, viewport_height)
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                widths.1 + margins
+            }
+            LayoutChild::Custom(custom) => {
+                let style = custom.style();
+                if style.display == Display::None || style.position.kind.is_out_of_flow() {
+                    continue;
+                }
+                custom_intrinsic_width(custom, child_info, viewport_width, viewport_height).1
+            }
+            LayoutChild::Fragment(fragment) => fragment.node.width().max(0.0),
+        };
+        if is_row {
+            max += width;
+            min = min.max(width);
+            count += 1;
+        } else {
+            min = min.max(width);
+            max = max.max(width);
+        }
+    }
+    if is_row && count > 1 {
+        max += gap * (count - 1) as f32;
+    }
+    (min, max)
+}
+
+fn intrinsic_grid_width(
+    node: &LayoutNode,
+    info: Option<&InfoNode>,
+    viewport_width: f32,
+    viewport_height: f32,
+    containing: Option<f32>,
+) -> (f32, f32) {
+    let mut min = 0.0_f32;
+    let mut max = 0.0_f32;
+    for (index, child) in node.children.iter().enumerate() {
+        let child_info = info.and_then(|info| info.children.get(index));
+        let width = match child {
+            LayoutChild::Node(child) => {
+                let style = child.style();
+                if style.display == Display::None || style.position.kind.is_out_of_flow() {
+                    continue;
+                }
+                intrinsic_node_width(
+                    child,
+                    child_info,
+                    viewport_width,
+                    viewport_height,
+                    containing,
+                )
+                .1
+            }
+            LayoutChild::Custom(custom) => {
+                let style = custom.style();
+                if style.display == Display::None || style.position.kind.is_out_of_flow() {
+                    continue;
+                }
+                custom_intrinsic_width(custom, child_info, viewport_width, viewport_height).1
+            }
+            LayoutChild::Fragment(fragment) => fragment.node.width().max(0.0),
+        };
+        min = min.max(width);
+        max = max.max(width);
+    }
+    (min, max)
+}
+
+fn custom_intrinsic_width(
+    custom: &ui_layout::CustomChild,
+    info: Option<&InfoNode>,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    let measured = custom.layouter().measure(&ui_layout::LayoutContext {
+        viewport_width,
+        viewport_height,
+        ..Default::default()
+    });
+    let max = measured.width.max(0.0);
+    let min = info
+        .and_then(|info| match &info.kind {
+            NodeKind::Text { text_id, .. } => {
+                TextFlowLayouter::intrinsic_widths(*text_id).map(|(min, _)| min)
+            }
+            _ => None,
+        })
+        .unwrap_or(max);
+    (min.min(max), max)
 }
 
 // ---------------------------------------------------------------------------
