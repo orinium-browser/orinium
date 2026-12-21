@@ -1365,7 +1365,10 @@ fn parse_color_stops<'a>(
             // gradient box; they are dropped here and treated as auto stops.
             if matches!(
                 value,
-                CssValue::Length(_, Unit::Px | Unit::Em | Unit::Rem | Unit::Vw | Unit::Vh)
+                CssValue::Length(
+                    _,
+                    Unit::Px | Unit::Em | Unit::Rem | Unit::Vw | Unit::Vh | Unit::Vmin | Unit::Vmax
+                )
             ) {
                 continue;
             }
