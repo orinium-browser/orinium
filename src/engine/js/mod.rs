@@ -340,8 +340,7 @@ pub struct JsHost {
     pub(crate) layout_metrics_by_dom_id: HashMap<u64, JsLayoutMetrics>,
     /// Active `IntersectionObserver` registrations, re-evaluated whenever
     /// layout metrics or the viewport change.
-    pub(crate) intersection_observations:
-        Vec<web_apis::observers::IntersectionObservation>,
+    pub(crate) intersection_observations: Vec<web_apis::observers::IntersectionObservation>,
     /// Serialized computed CSS values (`name: value`) keyed by stable
     /// JS-facing DOM id, rebuilt after each committed layout so
     /// `getComputedStyle` reflects the resolved cascade instead of only the
@@ -594,7 +593,6 @@ impl JsRuntime {
         global.set("outerHeight".to_string(), JSValue::from_number(height));
         drop(global);
         with_host_mut(self.engine.vm(), |host| host.viewport = (width, height));
-        web_apis::observers::evaluate_intersection_observers(self.engine.vm_mut());
         // Notify MediaQueryList objects whose `matches` changed.
         let lists: Vec<Rc<RefCell<JSObject>>> =
             with_host(self.engine.vm(), |host| host.media_query_lists.clone()).unwrap_or_default();
@@ -650,7 +648,6 @@ impl JsRuntime {
     #[cfg(test)]
     pub(crate) fn set_layout_metrics(&mut self, metrics: HashMap<usize, JsLayoutMetrics>) {
         with_host_mut(self.engine.vm(), |host| host.layout_metrics = metrics);
-        web_apis::observers::evaluate_intersection_observers(self.engine.vm_mut());
     }
 
     /// Replaces geometry using stable DOM ids supplied by the browser UI
@@ -659,6 +656,17 @@ impl JsRuntime {
         with_host_mut(self.engine.vm(), |host| {
             host.layout_metrics_by_dom_id = metrics
         });
+    }
+
+    /// Post-layout observer stage: re-evaluates `IntersectionObserver`
+    /// registrations against the geometry that was just applied.
+    ///
+    /// Callbacks are queued as jobs and run when the runtime settles after the
+    /// task, so observer DOM changes are visible before later tasks (such as
+    /// `Scroll`) run. The browser UI reaches this only through the geometry
+    /// publish and viewport tasks, which keeps the post-layout order in one
+    /// place.
+    pub(crate) fn evaluate_post_layout_observers(&mut self) {
         web_apis::observers::evaluate_intersection_observers(self.engine.vm_mut());
     }
 

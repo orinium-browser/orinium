@@ -52,6 +52,10 @@ pub enum JsTask {
     SetLayoutMetrics {
         metrics: Option<HashMap<u64, JsLayoutMetrics>>,
         computed_styles: Option<HashMap<u64, Vec<(String, String)>>>,
+        /// Whether to run the post-layout observer stage after applying the
+        /// snapshot. False for the final geometry publish after the automatic
+        /// re-pass budget is spent.
+        evaluate_observers: bool,
     },
     /// Execute a classic (blocking or deferred) script.
     RunScript {
@@ -411,12 +415,21 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
         JsTask::SetLayoutMetrics {
             metrics,
             computed_styles,
+            evaluate_observers,
         } => {
             if let Some(metrics) = metrics {
                 runtime.set_layout_metrics_by_dom_id(metrics);
             }
             if let Some(computed_styles) = computed_styles {
                 runtime.set_computed_styles_by_dom_id(computed_styles);
+            }
+            // Post-layout observer stage: judge observers against the geometry
+            // that was just applied. Their callbacks run when the runtime
+            // settles jobs after this task, before any queued `Scroll` task
+            // is processed. The final publish after the re-pass budget is
+            // spent skips this stage.
+            if evaluate_observers {
+                runtime.evaluate_post_layout_observers();
             }
             false
         }
