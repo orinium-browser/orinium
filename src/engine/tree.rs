@@ -309,6 +309,17 @@ impl<T: Clone> Tree<T> {
         self.version.set(self.version.get() + 1);
     }
 
+    /// Raises the tree version to at least `version`.
+    ///
+    /// Used when a committed DOM snapshot replaces an existing tree: the new
+    /// tree starts at version 0, but caches keyed by the previous tree's
+    /// version must still observe a change.
+    pub fn set_version_at_least(&self, version: u64) {
+        if self.version.get() < version {
+            self.version.set(version);
+        }
+    }
+
     /// The current mutation version of the tree.
     pub fn version(&self) -> u64 {
         self.version.get()
