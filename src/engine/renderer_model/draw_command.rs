@@ -19,7 +19,7 @@ use crate::engine::renderer_model::path::Path;
 /// The GPU rasterizer currently only uses this to select the winding mode of
 /// the ear-clipping triangulation; a fully correct stencil-based fill for
 /// arbitrary self-intersecting paths is not implemented.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FillRule {
     NonZero,
     EvenOdd,
@@ -41,6 +41,9 @@ pub struct Image {
     width: u32,
     height: u32,
     rgba: Arc<[u8]>,
+    pub(crate) natural_size: (f32, f32),
+    pub(crate) has_natural_ratio: bool,
+    pub(crate) ratio_only: bool,
 }
 
 impl Image {
@@ -60,7 +63,22 @@ impl Image {
     fn decode_svg(bytes: &[u8]) -> Result<Self> {
         let raster = crate::engine::svg::rasterize_from_bytes(bytes, None)
             .map_err(|error| anyhow::anyhow!("invalid SVG image: {error}"))?;
-        Self::from_rgba(raster.width, raster.height, raster.rgba)
+        let mut image = Self::from_rgba(raster.width, raster.height, raster.rgba)?;
+        let (width, height, ratio) = (
+            raster.natural_width,
+            raster.natural_height,
+            raster.natural_ratio,
+        );
+        image.has_natural_ratio = ratio.is_some();
+        image.ratio_only = width.is_none() && height.is_none() && ratio.is_some();
+        image.natural_size = match (width, height, ratio) {
+            (Some(w), None, Some(r)) => (w, w / r),
+            (None, Some(h), Some(r)) => (h * r, h),
+            // Use the default object size when no concrete size was specified.
+            (None, None, Some(r)) => ((150.0 * r).min(300.0), (300.0 / r).min(150.0)),
+            _ => (width.unwrap_or(300.0), height.unwrap_or(150.0)),
+        };
+        Ok(image)
     }
 
     /// Creates an image from decoded RGBA8 pixels.
@@ -84,6 +102,9 @@ impl Image {
             width,
             height,
             rgba: Arc::from(rgba),
+            natural_size: (width as f32, height as f32),
+            has_natural_ratio: true,
+            ratio_only: false,
         })
     }
 
@@ -108,33 +129,46 @@ impl Image {
     }
 }
 
-#[cfg(test)]
-mod image_tests {
-    use super::Image;
+/// An image source that can participate in layout as a replaced element.
+///
+/// `Image` is the software-rasterized pixel buffer (existing path).
+/// `Svg` holds the GPU-path [`DrawCommand::Fill`] instructions produced by
+/// [`crate::engine::svg::svg_to_draw_commands`] so SVG documents render
+/// through the wgpu pipeline without a pixel buffer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageElement {
+    Image(Image),
+    Svg(Vec<DrawCommand>),
+}
 
-    #[test]
-    fn image_decode_rasterizes_svg_assets() {
-        let image = Image::decode(
-            br##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8">
-                <rect width="12" height="8" fill="#ff0000"/>
-            </svg>"##,
-        )
-        .expect("SVG decodes");
-        assert_eq!(image.width(), 12);
-        assert_eq!(image.height(), 8);
-        assert_eq!(&image.rgba()[0..4], &[255, 0, 0, 255]);
+impl ImageElement {
+    /// Returns the intrinsic width, or `None` when unavailable (e.g. SVG whose
+    /// command list does not carry an explicit viewport size).
+    pub fn width(&self) -> Option<f32> {
+        match self {
+            ImageElement::Image(image) => Some(image.width() as f32),
+            ImageElement::Svg(_) => None,
+        }
+    }
+
+    /// Returns the intrinsic height, or `None` when unavailable.
+    pub fn height(&self) -> Option<f32> {
+        match self {
+            ImageElement::Image(image) => Some(image.height() as f32),
+            ImageElement::Svg(_) => None,
+        }
     }
 }
 
 /// How a path is painted: the brush plus an opacity multiplier.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Paint {
     pub brush: Brush,
     pub opacity: f32,
 }
 
 /// A drawing instruction for the GPU renderer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DrawCommand {
     /// Fill a path.
     ///
@@ -179,7 +213,7 @@ pub enum DrawCommand {
 
 /// Discriminator for [`DrawCommand::SystemUi`].
 /// Stub
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SystemUiKind {
     /// Composite an external surface (WebView, iframe, …).
     WebView { surface_id: usize },
@@ -188,4 +222,35 @@ pub enum SystemUiKind {
         value: SmolStr,
         placeholder: SmolStr,
     },
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::Image;
+
+    #[test]
+    fn svg_natural_size_is_independent_of_raster_resolution() {
+        let decode = |svg: &str| Image::decode(svg.as_bytes()).unwrap();
+        let no_size = decode("<svg></svg>");
+        assert!(!no_size.has_natural_ratio);
+        assert_eq!(no_size.natural_size, (300.0, 150.0));
+        let ratio = decode("<svg viewBox='0 0 100 10'></svg>");
+        assert!(ratio.ratio_only);
+        let height = decode("<svg height='20px' viewBox='0 0 100 10'></svg>");
+        assert_eq!(height.natural_size, (200.0, 20.0));
+        assert!(!height.ratio_only);
+    }
+
+    #[test]
+    fn image_decode_rasterizes_svg_assets() {
+        let image = Image::decode(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8">
+                <rect width="12" height="8" fill="#ff0000"/>
+            </svg>"##,
+        )
+        .expect("SVG decodes");
+        assert_eq!(image.width(), 12);
+        assert_eq!(image.height(), 8);
+        assert_eq!(&image.rgba()[0..4], &[255, 0, 0, 255]);
+    }
 }

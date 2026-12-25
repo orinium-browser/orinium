@@ -1,9 +1,15 @@
 //! A CSS resolver that handles selector matching and value resolution.
 
 use super::builder::resolve_css_len;
+use crate::engine::animation::types::KeyframeStop as RuntimeKeyframeStop;
+use crate::engine::animation::types::KeyframesRule as RuntimeKeyframesRule;
+use crate::engine::css::parser::extract_important;
 use crate::engine::css::parser::{AtQuery, ComplexSelector, CssNode, CssNodeType, RangeOperator};
-use crate::engine::css::values::{CssIdent, CssValue};
+use crate::engine::css::values::{
+    CssIdent, CssValue, SeparatedCssValue, SeparatedCssValues, ValueSeparator,
+};
 use crate::engine::layouter::types::ColorScheme;
+use crate::separated_css_values_pat;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,7 +18,7 @@ pub(super) type Properties = HashMap<String, ResolvedDeclaration>;
 
 struct Declaration {
     name: String,
-    value: CssValue,
+    value: SeparatedCssValues,
     important: bool,
 }
 
@@ -68,23 +74,59 @@ impl PseudoElement {
 /// 2. cascade `origin`
 /// 3. `specificity` (higher specificity wins)
 /// 4. `order` (later declarations win)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedDeclaration {
     pub selector: Arc<ComplexSelector>,
     /// The `::before`/`::after` pseudo-element this declaration styles, if any.
     pub pseudo: PseudoElement,
     pub name: String,
-    pub value: CssValue,
+    pub value: SeparatedCssValues,
     pub specificity: (u32, u32, u32),
     pub order: usize,
     pub important: bool,
     pub origin: StyleOrigin,
+    /// The shadow tree that owns the stylesheet this declaration came from.
+    /// `None` for document-level sheets. The cascade only applies a scoped
+    /// declaration inside that tree (plus what its slots project).
+    pub origin_shadow_root: Option<u64>,
     /// Nested `@media`/`@supports` conditions which must all match before this
     /// declaration applies. Shared across declarations of the same rule block.
     pub media_queries: Arc<Vec<AtQuery>>,
 }
 
 pub type ResolvedStyles = Vec<ResolvedDeclaration>;
+
+/// Registry of `@keyframes` rules keyed by animation name.
+pub type KeyframesRegistry = HashMap<String, RuntimeKeyframesRule>;
+
+/// Result of resolving a stylesheet: cascaded declarations plus keyframes.
+#[derive(Debug, Clone, Default)]
+pub struct StylesheetResolution {
+    pub declarations: ResolvedStyles,
+    pub keyframes: KeyframesRegistry,
+}
+
+impl StylesheetResolution {
+    /// Marks every declaration as owned by a `<style>` inside `shadow_root_id`,
+    /// so the cascade applies it only within that shadow tree.
+    pub fn set_shadow_root(&mut self, shadow_root_id: u64) {
+        for declaration in &mut self.declarations {
+            declaration.origin_shadow_root = Some(shadow_root_id);
+        }
+    }
+
+    pub fn append(&mut self, mut other: StylesheetResolution) {
+        append_resolved_styles(
+            &mut self.declarations,
+            std::mem::take(&mut other.declarations),
+        );
+        // Later keyframes with the same name override earlier ones (last wins),
+        // matching common author expectations for MVP.
+        for (name, rule) in other.keyframes {
+            self.keyframes.insert(name, rule);
+        }
+    }
+}
 
 /// Indexed collection of resolved CSS declarations partitioned by selector subject.
 ///
@@ -111,6 +153,20 @@ pub struct RuleSet {
     tag_rules: HashMap<String, Vec<usize>>,
     attribute_rules: HashMap<String, Vec<usize>>,
     universal_rules: Vec<usize>,
+    /// Selectors whose subject carries `::part()`. They cannot be indexed by
+    /// the subject's tag/id/class because the styled element lives inside the
+    /// subject's shadow tree, so they are offered to every element that
+    /// exports a `part` token.
+    part_rules: Vec<usize>,
+}
+
+enum RuleIndex {
+    Universal,
+    Part,
+    Id(String),
+    Class(String),
+    Tag(String),
+    Attribute(String),
 }
 
 /// Declarations whose selectors are structurally identical. Matching
@@ -120,6 +176,8 @@ pub struct RuleSet {
 pub struct SelectorGroup {
     pub selector: Arc<ComplexSelector>,
     pub decls: Vec<usize>,
+    /// Shadow tree that owns the rule's stylesheet, if it is scoped to one.
+    pub origin_shadow_root: Option<u64>,
 }
 
 impl RuleSet {
@@ -132,66 +190,133 @@ impl RuleSet {
         // declarations of one rule block share an identical selector, so each
         // unique selector is matched once per element for all its declarations.
         let mut groups = Vec::<SelectorGroup>::new();
-        let mut group_by_selector: HashMap<Arc<ComplexSelector>, usize> = HashMap::new();
+        // Scoped and unscoped rules can share a selector, so the owning shadow
+        // tree is part of the group key.
+        let mut group_by_selector: HashMap<(Arc<ComplexSelector>, Option<u64>), usize> =
+            HashMap::new();
         for (idx, decl) in declarations.iter().enumerate() {
             // Media query evaluation done ONCE per declaration during RuleSet construction!
             if !decl.matches_media(media_env) {
                 continue;
             }
-            match group_by_selector.get(&decl.selector) {
+            let key = (Arc::clone(&decl.selector), decl.origin_shadow_root);
+            match group_by_selector.get(&key) {
                 Some(&group_idx) => groups[group_idx].decls.push(idx),
                 None => {
                     let group_idx = groups.len();
                     groups.push(SelectorGroup {
                         selector: Arc::clone(&decl.selector),
                         decls: vec![idx],
+                        origin_shadow_root: decl.origin_shadow_root,
                     });
-                    group_by_selector.insert(Arc::clone(&decl.selector), group_idx);
+                    group_by_selector.insert(key, group_idx);
                 }
             }
         }
 
-        let mut id_rules: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut class_rules: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut tag_rules: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut attribute_rules: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut universal_rules = Vec::new();
-
-        for (group_idx, group) in groups.iter().enumerate() {
-            // ComplexSelector parts are stored right-to-left: parts[0] is the subject selector.
-            if let Some(subject_part) = group.selector.parts.first() {
-                let sel = &subject_part.selector;
-                if let Some(id) = &sel.id {
-                    id_rules.entry(id.clone()).or_default().push(group_idx);
-                } else if let Some(first_class) = sel.classes.first() {
-                    // Index by the first class to prevent duplicate indexing
-                    class_rules
-                        .entry(first_class.clone())
-                        .or_default()
-                        .push(group_idx);
-                } else if let Some(tag) = &sel.tag {
-                    tag_rules.entry(tag.clone()).or_default().push(group_idx);
-                } else if let Some(first_attr) = sel.attributes.first() {
-                    attribute_rules
-                        .entry(first_attr.name.clone())
-                        .or_default()
-                        .push(group_idx);
-                } else {
-                    universal_rules.push(group_idx);
-                }
-            } else {
-                universal_rules.push(group_idx);
-            }
-        }
-
-        Self {
+        let mut rule_set = Self {
             declarations: declarations.to_vec(),
             groups,
-            id_rules,
-            class_rules,
-            tag_rules,
-            attribute_rules,
-            universal_rules,
+            ..Self::default()
+        };
+        for group_idx in 0..rule_set.groups.len() {
+            rule_set.index_group(group_idx);
+        }
+        rule_set
+    }
+
+    /// Update the rule set after declarations change. If the old declarations
+    /// are still an unchanged prefix and the media environment is unchanged,
+    /// only the appended declarations are added. Existing selector groups keep
+    /// their `Arc` allocations, so selector match cache entries remain valid.
+    /// Returns `true` when existing selector allocations were preserved.
+    pub fn update_from_declarations(
+        &mut self,
+        declarations: &[ResolvedDeclaration],
+        media_env: &MediaEnvironment,
+        media_environment_changed: bool,
+    ) -> bool {
+        let old_len = self.declarations.len();
+        if media_environment_changed
+            || old_len > declarations.len()
+            || self.declarations.as_slice() != &declarations[..old_len]
+        {
+            *self = Self::from_declarations(declarations, media_env);
+            return false;
+        }
+        if old_len == declarations.len() {
+            return true;
+        }
+
+        let mut group_by_selector: HashMap<(Arc<ComplexSelector>, Option<u64>), usize> = self
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(idx, group)| ((Arc::clone(&group.selector), group.origin_shadow_root), idx))
+            .collect();
+        for (offset, decl) in declarations[old_len..].iter().enumerate() {
+            let decl_idx = old_len + offset;
+            if !decl.matches_media(media_env) {
+                continue;
+            }
+            let key = (Arc::clone(&decl.selector), decl.origin_shadow_root);
+            match group_by_selector.get(&key) {
+                Some(&group_idx) => self.groups[group_idx].decls.push(decl_idx),
+                None => {
+                    let group_idx = self.groups.len();
+                    self.groups.push(SelectorGroup {
+                        selector: Arc::clone(&decl.selector),
+                        decls: vec![decl_idx],
+                        origin_shadow_root: decl.origin_shadow_root,
+                    });
+                    group_by_selector.insert(key, group_idx);
+                    self.index_group(group_idx);
+                }
+            }
+        }
+        self.declarations
+            .extend_from_slice(&declarations[old_len..]);
+        true
+    }
+
+    fn index_group(&mut self, group_idx: usize) {
+        let index = {
+            let group = &self.groups[group_idx];
+            // ComplexSelector parts are stored right-to-left: parts[0] is the subject selector.
+            let Some(subject_part) = group.selector.parts.first() else {
+                return self.universal_rules.push(group_idx);
+            };
+            let sel = &subject_part.selector;
+            // A `::part()` subject styles the part element inside the host's
+            // shadow tree, so the subject's own tag/id/class does not say which
+            // elements can match it.
+            if group.selector.subject_part_name().is_some() {
+                RuleIndex::Part
+            } else if let Some(id) = &sel.id {
+                RuleIndex::Id(id.clone())
+            } else if let Some(first_class) = sel.classes.first() {
+                // Index by the first class to prevent duplicate indexing
+                RuleIndex::Class(first_class.clone())
+            } else if let Some(tag) = &sel.tag {
+                RuleIndex::Tag(tag.clone())
+            } else if let Some(first_attr) = sel.attributes.first() {
+                RuleIndex::Attribute(first_attr.name.clone())
+            } else {
+                RuleIndex::Universal
+            }
+        };
+        let group_idx = group_idx;
+        match index {
+            RuleIndex::Part => self.part_rules.push(group_idx),
+            RuleIndex::Id(id) => self.id_rules.entry(id).or_default().push(group_idx),
+            RuleIndex::Class(class) => self.class_rules.entry(class).or_default().push(group_idx),
+            RuleIndex::Tag(tag) => self.tag_rules.entry(tag).or_default().push(group_idx),
+            RuleIndex::Attribute(name) => self
+                .attribute_rules
+                .entry(name)
+                .or_default()
+                .push(group_idx),
+            RuleIndex::Universal => self.universal_rules.push(group_idx),
         }
     }
 
@@ -206,33 +331,44 @@ impl RuleSet {
         let id = element
             .id
             .as_ref()
-            .and_then(|id_str| self.id_rules.get(id_str))
+            .and_then(|id_str| self.id_rules.get(id_str.as_ref()))
             .into_iter()
             .flat_map(|indices| indices.iter().map(|&g| &self.groups[g]));
 
         let tag = self
             .tag_rules
-            .get(&element.tag_name)
+            .get(element.tag_name.as_ref())
             .into_iter()
             .flat_map(|indices| indices.iter().map(|&g| &self.groups[g]));
 
         let classes = element
             .classes
             .iter()
-            .filter_map(|class_str| self.class_rules.get(class_str))
+            .filter_map(|class_str| self.class_rules.get(class_str.as_ref()))
             .flat_map(|indices| indices.iter().map(|&g| &self.groups[g]));
 
         let attributes = element
             .attributes
             .iter()
-            .filter_map(|(name, _)| self.attribute_rules.get(name))
+            .filter_map(|(name, _)| self.attribute_rules.get(name.as_ref()))
             .flat_map(|indices| indices.iter().map(|&g| &self.groups[g]));
+
+        // An element only needs the `::part()` candidates when it exports a
+        // part; every other element skips them entirely.
+        let parts = element
+            .attributes
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("part"))
+            .then(|| self.part_rules.iter().map(|&g| &self.groups[g]))
+            .into_iter()
+            .flatten();
 
         universal
             .chain(id)
             .chain(tag)
             .chain(classes)
             .chain(attributes)
+            .chain(parts)
     }
 
     pub fn declarations(&self) -> &[ResolvedDeclaration] {
@@ -322,7 +458,7 @@ pub fn append_resolved_styles(target: &mut ResolvedStyles, mut incoming: Resolve
 /// Inline styles participate in the cascade as author-origin declarations with
 /// the highest specificity, so callers should apply them after stylesheet
 /// declarations for the same element.
-pub fn resolve_inline_style(style_attr: &str) -> Vec<(String, CssValue, bool)> {
+pub fn resolve_inline_style(style_attr: &str) -> Vec<(String, SeparatedCssValues, bool)> {
     let mut parser = crate::engine::css::parser::Parser::new(style_attr);
     let Ok(nodes) = parser.parse_declarations() else {
         return Vec::new();
@@ -359,7 +495,7 @@ pub fn resolve_inline_style(style_attr: &str) -> Vec<(String, CssValue, bool)> {
         .collect()
 }
 
-pub fn resolve_inline_value(value: &str) -> Option<CssValue> {
+pub fn resolve_inline_value(value: &str) -> Option<SeparatedCssValues> {
     let mut tokenizer = crate::engine::css::tokenizer::Tokenizer::new(value);
     let mut tokens = Vec::new();
 
@@ -372,11 +508,7 @@ pub fn resolve_inline_value(value: &str) -> Option<CssValue> {
         tokens.push(token);
     }
 
-    let Ok(value) = crate::engine::css::parser::Parser::parse_tokens_to_css_value(tokens) else {
-        return None;
-    };
-
-    Some(value)
+    crate::engine::css::parser::Parser::parse_tokens_to_separated_values(tokens).ok()
 }
 
 /// Adds an inline custom property to an element's inherited property map.
@@ -385,7 +517,7 @@ pub fn resolve_inline_value(value: &str) -> Option<CssValue> {
 pub(super) fn set_inline_custom_property(
     properties: &mut Properties,
     name: String,
-    value: CssValue,
+    value: SeparatedCssValues,
     important: bool,
 ) {
     if properties
@@ -406,6 +538,7 @@ pub(super) fn set_inline_custom_property(
             order: usize::MAX,
             important,
             origin: StyleOrigin::Author,
+            origin_shadow_root: None,
             media_queries: Arc::new(Vec::new()),
         },
     );
@@ -420,22 +553,40 @@ pub struct CssResolver;
 impl CssResolver {
     /// Resolves an author stylesheet into declarations used by layout.
     pub fn resolve(stylesheet: &CssNode) -> ResolvedStyles {
-        Self::resolve_with_origin(stylesheet, StyleOrigin::Author)
+        Self::resolve_stylesheet(stylesheet).declarations
     }
 
     /// Resolves a stylesheet using the supplied cascade origin.
     pub fn resolve_with_origin(stylesheet: &CssNode, origin: StyleOrigin) -> ResolvedStyles {
+        Self::resolve_stylesheet_with_origin(stylesheet, origin).declarations
+    }
+
+    /// Resolves an author stylesheet into declarations and keyframes.
+    pub fn resolve_stylesheet(stylesheet: &CssNode) -> StylesheetResolution {
+        Self::resolve_stylesheet_with_origin(stylesheet, StyleOrigin::Author)
+    }
+
+    /// Resolves a stylesheet using the supplied cascade origin.
+    pub fn resolve_stylesheet_with_origin(
+        stylesheet: &CssNode,
+        origin: StyleOrigin,
+    ) -> StylesheetResolution {
         let mut styles = Vec::new();
+        let mut keyframes = KeyframesRegistry::new();
         let mut order = 0;
         Self::walk(
             stylesheet,
             &mut styles,
+            &mut keyframes,
             &mut order,
             origin,
             &mut Vec::new(),
             &[],
         );
-        styles
+        StylesheetResolution {
+            declarations: styles,
+            keyframes,
+        }
     }
 
     /// Parses declarations from an HTML `style` attribute.
@@ -459,34 +610,52 @@ impl CssResolver {
     fn walk(
         node: &CssNode,
         styles: &mut ResolvedStyles,
+        keyframes: &mut KeyframesRegistry,
         order: &mut usize,
         origin: StyleOrigin,
         media_queries: &mut Vec<AtQuery>,
         parent_selectors: &[ComplexSelector],
     ) {
-        if let CssNodeType::AtRule { name, params } = node.node() {
-            if name.eq_ignore_ascii_case("supports") && !SupportsEvaluator::evaluate(params) {
+        match node.node() {
+            CssNodeType::Keyframes { name, stops } => {
+                if !name.is_empty() {
+                    let runtime_stops = Self::convert_keyframe_stops(stops);
+                    keyframes.insert(
+                        name.clone(),
+                        RuntimeKeyframesRule {
+                            name: name.clone(),
+                            stops: runtime_stops,
+                        },
+                    );
+                }
                 return;
             }
+            CssNodeType::AtRule { name, params } => {
+                if name.eq_ignore_ascii_case("supports") && !SupportsEvaluator::evaluate(params) {
+                    return;
+                }
 
-            let is_media = name.eq_ignore_ascii_case("media");
-            if is_media {
-                media_queries.push(params.clone());
+                let is_media = name.eq_ignore_ascii_case("media");
+                if is_media {
+                    media_queries.push(params.clone());
+                }
+                for child in node.children() {
+                    Self::walk(
+                        child,
+                        styles,
+                        keyframes,
+                        order,
+                        origin,
+                        media_queries,
+                        parent_selectors,
+                    );
+                }
+                if is_media {
+                    media_queries.pop();
+                }
+                return;
             }
-            for child in node.children() {
-                Self::walk(
-                    child,
-                    styles,
-                    order,
-                    origin,
-                    media_queries,
-                    parent_selectors,
-                );
-            }
-            if is_media {
-                media_queries.pop();
-            }
-            return;
+            _ => {}
         }
 
         let resolved_selectors =
@@ -496,11 +665,58 @@ impl CssResolver {
             Self::walk(
                 child,
                 styles,
+                keyframes,
                 order,
                 origin,
                 media_queries,
                 &resolved_selectors,
             );
+        }
+    }
+
+    fn convert_keyframe_stops(
+        stops: &[crate::engine::css::parser::KeyframeStop],
+    ) -> Vec<RuntimeKeyframeStop> {
+        let mut out = Vec::new();
+        for stop in stops {
+            let declarations: Vec<(String, SeparatedCssValues)> = stop
+                .declarations
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            for selector in &stop.selectors {
+                if let Some(offset) = Self::keyframe_selector_offset(&selector.0) {
+                    out.push(RuntimeKeyframeStop {
+                        offset,
+                        declarations: declarations.clone(),
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.offset
+                .partial_cmp(&b.offset)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        out
+    }
+
+    fn keyframe_selector_offset(value: &CssValue) -> Option<f32> {
+        match value {
+            CssValue::Keyword(k) if k.eq_ignore_ascii_case("from") => Some(0.0),
+            CssValue::Keyword(k) if k.eq_ignore_ascii_case("to") => Some(1.0),
+            CssValue::Length(v, crate::engine::css::values::Unit::Percent) => {
+                Some((*v / 100.0).clamp(0.0, 1.0))
+            }
+            CssValue::Number(v) => {
+                // tolerate bare 0/1
+                if *v <= 1.0 {
+                    Some(v.clamp(0.0, 1.0))
+                } else {
+                    Some((v / 100.0).clamp(0.0, 1.0))
+                }
+            }
+            _ => None,
         }
     }
 
@@ -587,18 +803,47 @@ impl CssResolver {
         let media_queries = Arc::new(media_queries.to_vec());
 
         for decl in declarations {
-            styles.push(ResolvedDeclaration {
-                selector: Arc::clone(&selector),
-                pseudo,
-                name: decl.name.clone(),
-                value: decl.value.clone(),
-                specificity,
-                order: *order,
-                important: decl.important,
-                origin,
-                media_queries: Arc::clone(&media_queries),
-            });
-            *order += 1;
+            // Expand box shorthands (`margin`, `padding`) into their
+            // longhands at cascade time so that shorthand vs. longhand
+            // specificity and source order resolve per-longhand, the way
+            // CSS requires. Without this, a lower-specificity shorthand
+            // (e.g. `margin: 0` from a reset) applied later in source order
+            // would clobber a higher-specificity longhand (e.g.
+            // `margin-bottom: 16px`).
+            let expanded: Vec<(String, SeparatedCssValues)> = match decl.name.as_str() {
+                "margin" => expand_box_shorthand_values(&decl.value)
+                    .into_iter()
+                    .zip(["margin-top", "margin-right", "margin-bottom", "margin-left"])
+                    .map(|(v, n)| (n.to_string(), v))
+                    .collect(),
+                "padding" => expand_box_shorthand_values(&decl.value)
+                    .into_iter()
+                    .zip([
+                        "padding-top",
+                        "padding-right",
+                        "padding-bottom",
+                        "padding-left",
+                    ])
+                    .map(|(v, n)| (n.to_string(), v))
+                    .collect(),
+                _ => vec![(decl.name.clone(), decl.value.clone())],
+            };
+
+            for (name, value) in expanded {
+                styles.push(ResolvedDeclaration {
+                    selector: Arc::clone(&selector),
+                    pseudo,
+                    name,
+                    value,
+                    specificity,
+                    order: *order,
+                    important: decl.important,
+                    origin,
+                    origin_shadow_root: None,
+                    media_queries: Arc::clone(&media_queries),
+                });
+                *order += 1;
+            }
         }
     }
 }
@@ -670,9 +915,9 @@ impl MediaEvaluator {
     }
 
     fn evaluate_range(
-        left: Option<&(CssValue, RangeOperator)>,
+        left: Option<&(SeparatedCssValues, RangeOperator)>,
         name: &str,
-        right: Option<&(RangeOperator, CssValue)>,
+        right: Option<&(RangeOperator, SeparatedCssValues)>,
         environment: &MediaEnvironment,
     ) -> bool {
         let name = name.to_ascii_lowercase();
@@ -716,7 +961,11 @@ impl MediaEvaluator {
         }
     }
 
-    fn evaluate_condition(name: &str, value: &CssValue, environment: &MediaEnvironment) -> bool {
+    fn evaluate_condition(
+        name: &str,
+        value: &SeparatedCssValues,
+        environment: &MediaEnvironment,
+    ) -> bool {
         let name = name.to_ascii_lowercase();
         match name.as_str() {
             "width" | "min-width" | "max-width" => {
@@ -725,20 +974,28 @@ impl MediaEvaluator {
             "height" | "min-height" | "max-height" => {
                 Self::compare_length(&name, value, environment.viewport_height, environment)
             }
-            "orientation" => match value {
-                CssValue::Keyword(keyword) if keyword.eq_ignore_ascii_case("portrait") => {
+            "orientation" => match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(keyword)]
+                    if keyword.eq_ignore_ascii_case("portrait") =>
+                {
                     environment.viewport_height >= environment.viewport_width
                 }
-                CssValue::Keyword(keyword) if keyword.eq_ignore_ascii_case("landscape") => {
+                separated_css_values_pat![Keyword(keyword)]
+                    if keyword.eq_ignore_ascii_case("landscape") =>
+                {
                     environment.viewport_width > environment.viewport_height
                 }
                 _ => false,
             },
-            "prefers-color-scheme" => match value {
-                CssValue::Keyword(keyword) if keyword.eq_ignore_ascii_case("dark") => {
+            "prefers-color-scheme" => match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(keyword)]
+                    if keyword.eq_ignore_ascii_case("dark") =>
+                {
                     environment.color_scheme == ColorScheme::Dark
                 }
-                CssValue::Keyword(keyword) if keyword.eq_ignore_ascii_case("light") => {
+                separated_css_values_pat![Keyword(keyword)]
+                    if keyword.eq_ignore_ascii_case("light") =>
+                {
                     environment.color_scheme == ColorScheme::Light
                 }
                 _ => false,
@@ -749,7 +1006,7 @@ impl MediaEvaluator {
 
     fn compare_length(
         name: &str,
-        value: &CssValue,
+        value: &SeparatedCssValues,
         actual: f32,
         environment: &MediaEnvironment,
     ) -> bool {
@@ -765,9 +1022,10 @@ impl MediaEvaluator {
         }
     }
 
-    fn length_px(value: &CssValue, environment: &MediaEnvironment) -> Option<f32> {
+    fn length_px(value: &SeparatedCssValues, environment: &MediaEnvironment) -> Option<f32> {
+        let value = value.try_as_single()?;
         let text_flow = crate::engine::layouter::types::TextFlowStyle::default();
-        let len = resolve_css_len("media", std::slice::from_ref(value), &text_flow)?;
+        let len = resolve_css_len("media", value, &text_flow)?;
         len.resolve_with(
             None,
             environment.viewport_width,
@@ -781,6 +1039,12 @@ impl MediaEvaluator {
 // ============================================================
 
 struct SupportsEvaluator;
+
+/// Query the same declaration parser used by stylesheet `@supports` rules.
+pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
+    resolve_inline_value(value)
+        .is_some_and(|value| SupportsEvaluator::is_supported(property, &value))
+}
 
 impl SupportsEvaluator {
     /// Dispatch on the `AtQuery` AST variant.
@@ -828,7 +1092,7 @@ impl SupportsEvaluator {
         }
     }
 
-    fn is_supported(name: &str, value: &CssValue) -> bool {
+    fn is_supported(name: &str, value: &SeparatedCssValues) -> bool {
         super::builder::apply_declaration(
             name,
             value,
@@ -879,7 +1143,7 @@ impl DeclarationResolver {
                 continue;
             };
 
-            let (value, important) = Self::extract_important(value);
+            let (value, important) = extract_important(value);
 
             result.push(Declaration {
                 name: name.clone(),
@@ -891,93 +1155,136 @@ impl DeclarationResolver {
         result
     }
 
-    /// Extract `!important` from a CSS value.
-    ///
-    /// `border: 1px solid black !important` is parsed as a `List` where the
-    /// last two items are `Keyword("!")` and `Keyword("important")`.
-    fn extract_important(value: &CssValue) -> (CssValue, bool) {
-        match value {
-            CssValue::List(list) if list.len() >= 2 => {
-                let len = list.len();
-                let is_important = matches!(
-                    (&list[len - 2], &list[len - 1]),
-                    (
-                        CssValue::Keyword(bang),
-                        CssValue::Keyword(ident)
-                    )
-                    if bang == "!" && ident.eq_ignore_ascii_case("important")
-                );
-
-                if is_important {
-                    let value = if len - 2 == 1 {
-                        list.iter().next().unwrap().clone()
-                    } else {
-                        CssValue::List(list[..len - 2].to_vec())
-                    };
-                    (value, true)
-                } else {
-                    (value.clone(), false)
-                }
-            }
-            _ => (value.clone(), false),
+    fn append_resolved_values(
+        resolved: &mut Vec<SeparatedCssValue>,
+        mut values: SeparatedCssValues,
+        separator: ValueSeparator,
+    ) {
+        if let Some(last) = values.0.last_mut() {
+            last.separator = separator;
         }
+        resolved.extend(values.0);
     }
 
-    pub fn resolve_var(
+    fn resolve_value(
         value: &CssValue,
         custom_props: &Properties,
         visited: &mut HashSet<CssIdent>,
     ) -> Option<CssValue> {
         match value {
-            // `var(--accent)` / `var(--missing, red)` — resolve the custom property
-            CssValue::Function(name, args) if name == "var" => {
-                let var_name = match args.first().and_then(|argument| argument.first()) {
-                    Some(CssValue::Keyword(name)) => name,
-                    _ => return None,
-                };
-
-                if !visited.insert(var_name.clone()) {
-                    return None;
-                }
-
-                let result = if let Some(v) = custom_props.get(var_name.as_str()) {
-                    Self::resolve_var(&v.value, custom_props, visited)
-                } else if let Some(fallback) = args.get(1).and_then(|argument| argument.first()) {
-                    Self::resolve_var(fallback, custom_props, visited)
-                } else {
-                    None
-                };
-
-                visited.remove(var_name);
-                result
-            }
-
-            // `rgb(var(--r), var(--g), var(--b))` — resolve args independently
-            CssValue::Function(name, args) => {
-                let resolved_args = args
-                    .iter()
-                    .map(|argument| {
-                        argument
-                            .iter()
-                            .map(|v| Self::resolve_var(v, custom_props, &mut visited.clone()))
-                            .collect::<Option<Vec<_>>>()
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                Some(CssValue::Function(name.clone(), resolved_args))
-            }
-
-            // `1px solid var(--color)` — resolve each item independently
-            CssValue::List(list) => {
-                let resolved = list
-                    .iter()
-                    .map(|v| Self::resolve_var(v, custom_props, &mut visited.clone()))
-                    .collect::<Option<Vec<_>>>()?;
-                Some(CssValue::List(resolved))
-            }
-
-            // `10px` / `"hello"` / `#fff` — already concrete, pass through
+            CssValue::Function(name, args) => Some(CssValue::Function(
+                name.clone(),
+                Self::resolve_sequence(args, custom_props, visited)?,
+            )),
+            CssValue::List(list) => Some(CssValue::List(Self::resolve_sequence(
+                list,
+                custom_props,
+                visited,
+            )?)),
             _ => Some(value.clone()),
         }
+    }
+
+    // A substituted variable contributes its component values at the use
+    // site. In particular it does not form a single, nested grid track.
+    fn resolve_sequence(
+        values: &SeparatedCssValues,
+        custom_props: &Properties,
+        visited: &mut HashSet<CssIdent>,
+    ) -> Option<SeparatedCssValues> {
+        let mut resolved: Vec<SeparatedCssValue> = Vec::with_capacity(values.len());
+        for item in values.as_separated_slice() {
+            match &item.value {
+                CssValue::Function(name, args) if name == "var" => {
+                    Self::append_resolved_values(
+                        &mut resolved,
+                        Self::resolve_var_function(args, custom_props, visited)?,
+                        item.separator,
+                    );
+                }
+                CssValue::Function(name, args) if name == "env" => {
+                    Self::append_resolved_values(
+                        &mut resolved,
+                        Self::resolve_env_function(args, custom_props, visited)?,
+                        item.separator,
+                    );
+                }
+                value => resolved.push(SeparatedCssValue {
+                    value: Self::resolve_value(value, custom_props, visited)?,
+                    separator: item.separator,
+                }),
+            }
+        }
+        Some(SeparatedCssValues::new(resolved))
+    }
+
+    fn fallback_tail(args: &SeparatedCssValues) -> Option<SeparatedCssValues> {
+        let comma = args
+            .as_separated_slice()
+            .iter()
+            .position(|item| item.separator == ValueSeparator::Comma)?;
+        Some(args.suffix(comma + 1))
+    }
+
+    fn resolve_var_function(
+        args: &SeparatedCssValues,
+        custom_props: &Properties,
+        visited: &mut HashSet<CssIdent>,
+    ) -> Option<SeparatedCssValues> {
+        let var_name = match args.first() {
+            Some(CssValue::Keyword(name)) => name,
+            _ => return None,
+        };
+
+        if !visited.insert(var_name.clone()) {
+            return None;
+        }
+
+        let result = if let Some(v) = custom_props.get(var_name.as_str()) {
+            Self::resolve_var(&v.value, custom_props, visited)
+        } else if let Some(fallback) = Self::fallback_tail(args) {
+            Self::resolve_sequence(&fallback, custom_props, visited)
+        } else {
+            None
+        };
+
+        visited.remove(var_name);
+        result
+    }
+
+    // `env(safe-area-inset-top, 0px)` — env() substitution
+    // (css-env-1 §3). UA-defined environment variables are not
+    // implemented yet, so every name is unrecognized: substitute
+    // the fallback (with any nested env() substituted as well),
+    // and without one the declaration is invalid at
+    // computed-value time.
+    fn resolve_env_function(
+        args: &SeparatedCssValues,
+        custom_props: &Properties,
+        visited: &mut HashSet<CssIdent>,
+    ) -> Option<SeparatedCssValues> {
+        match args.first() {
+            Some(CssValue::Keyword(_)) => {}
+            _ => return None,
+        }
+        let fallback = Self::fallback_tail(args)?;
+        Self::resolve_sequence(&fallback, custom_props, visited)
+    }
+
+    pub fn resolve_var(
+        value: &SeparatedCssValues,
+        custom_props: &Properties,
+        visited: &mut HashSet<CssIdent>,
+    ) -> Option<SeparatedCssValues> {
+        if let Some(CssValue::Function(name, args)) = value.try_as_single() {
+            if name == "var" {
+                return Self::resolve_var_function(args, custom_props, visited);
+            }
+            if name == "env" {
+                return Self::resolve_env_function(args, custom_props, visited);
+            }
+        }
+        Self::resolve_sequence(value, custom_props, visited)
     }
 }
 
@@ -1039,7 +1346,46 @@ mod tests {
         assert_eq!(decls.len(), 2);
 
         let (_, color_value, _) = decls.iter().find(|(n, _, _)| n == "color").unwrap();
-        assert_eq!(color_value, &CssValue::Keyword("blue".into()));
+        assert_eq!(
+            color_value,
+            &SeparatedCssValues::single(CssValue::Keyword("blue".into()))
+        );
+    }
+
+    #[test]
+    fn custom_properties_splice_all_tracks_into_the_enclosing_list() {
+        let actual = resolve_inline_style(
+            "--left:min-content min-content; --core:var(--left) minmax(30%,1fr) minmax(0,max-content); --last:min-content; grid-template-columns:var(--core) var(--last)",
+        );
+        let expected = resolve_inline_style(
+            "grid-template-columns:min-content min-content minmax(30%,1fr) minmax(0,max-content) min-content",
+        );
+        assert_eq!(actual.last().unwrap(), expected.first().unwrap());
+    }
+
+    #[test]
+    fn substituted_function_arguments_and_fallbacks_keep_all_components() {
+        for (declarations, expected) in [
+            (
+                "--sizes:10px 12px;grid-template-columns:repeat(2,var(--sizes))",
+                "grid-template-columns:repeat(2,10px 12px)",
+            ),
+            (
+                "--bounds:0,1fr;grid-template-columns:minmax(var(--bounds))",
+                "grid-template-columns:minmax(0,1fr)",
+            ),
+            ("padding:var(--missing,4px 8px)", "padding:4px 8px"),
+            (
+                "font-family:var(--missing,Arial,sans-serif)",
+                "font-family:Arial,sans-serif",
+            ),
+        ] {
+            assert_eq!(
+                resolve_inline_style(declarations).last().unwrap(),
+                resolve_inline_style(expected).first().unwrap(),
+                "{declarations}"
+            );
+        }
     }
 
     #[test]
@@ -1069,7 +1415,10 @@ mod tests {
 
         assert_eq!(declarations.len(), 1);
         assert_eq!(declarations[0].name, "width");
-        assert_eq!(declarations[0].value, CssValue::Length(942.0, Unit::Px));
+        assert_eq!(
+            declarations[0].value,
+            SeparatedCssValues::single(CssValue::Length(942.0, Unit::Px))
+        );
     }
 
     #[test]
@@ -1130,14 +1479,14 @@ mod tests {
 
         // Test element 1: <div id="header" class="btn">
         let el1 = crate::engine::css::matcher::ElementInfo {
-            tag_name: "div".to_string(),
-            id: Some("header".to_string()),
-            classes: vec!["btn".to_string()],
+            tag_name: "div".into(),
+            id: Some("header".into()),
+            classes: vec!["btn".into()].into(),
             ..Default::default()
         };
         let candidates1: Vec<_> = rule_set.query_candidates(&el1).flat_map(decls_of).collect();
         // Should match universal (*), id (#header), and class (.btn)
-        assert!(candidates1.iter().any(|d| d.name == "margin"));
+        assert!(candidates1.iter().any(|d| d.name == "margin-top"));
         assert!(candidates1.iter().any(|d| d.name == "color"));
         assert!(candidates1.iter().any(|d| d.name == "display"));
         // Should NOT include span rule
@@ -1145,18 +1494,45 @@ mod tests {
 
         // Test element 2: <span class="other">
         let el2 = crate::engine::css::matcher::ElementInfo {
-            tag_name: "span".to_string(),
+            tag_name: "span".into(),
             id: None,
-            classes: vec!["other".to_string()],
+            classes: vec!["other".into()].into(),
             ..Default::default()
         };
         let candidates2: Vec<_> = rule_set.query_candidates(&el2).flat_map(decls_of).collect();
         // Should match universal (*) and tag (span)
-        assert!(candidates2.iter().any(|d| d.name == "margin"));
+        assert!(candidates2.iter().any(|d| d.name == "margin-top"));
         assert!(candidates2.iter().any(|d| d.name == "font-size"));
         // Should NOT include id (#header) or class (.btn)
         assert!(!candidates2.iter().any(|d| d.name == "color"));
         assert!(!candidates2.iter().any(|d| d.name == "display"));
+    }
+
+    #[test]
+    fn rule_set_incremental_append_preserves_selector_allocations() {
+        let mut styles = resolve("div { color: red; }", StyleOrigin::Author);
+        let env = MediaEnvironment::new((800.0, 600.0), ColorScheme::Light);
+        let mut rule_set = RuleSet::from_declarations(&styles, &env);
+        let original_selector = Arc::clone(&rule_set.groups[0].selector);
+        let original_ptr = Arc::as_ptr(&original_selector);
+
+        let incoming = resolve("p { padding: 1px; }", StyleOrigin::Author);
+        append_resolved_styles(&mut styles, incoming);
+        assert!(rule_set.update_from_declarations(&styles, &env, false));
+        assert_eq!(Arc::as_ptr(&rule_set.groups[0].selector), original_ptr);
+
+        let paragraph = crate::engine::css::matcher::ElementInfo {
+            tag_name: "p".into(),
+            ..Default::default()
+        };
+        assert!(
+            rule_set
+                .query_candidates(&paragraph)
+                .flat_map(|group| group.decls.iter())
+                .any(|&idx| rule_set.declarations()[idx].name == "padding-top")
+        );
+
+        assert!(!rule_set.update_from_declarations(&styles, &env, true));
     }
 
     #[test]
@@ -1176,24 +1552,24 @@ mod tests {
         // The two `div` blocks share an identical selector, so all three
         // declarations merge into a single group.
         let div = crate::engine::css::matcher::ElementInfo {
-            tag_name: "div".to_string(),
+            tag_name: "div".into(),
             ..Default::default()
         };
         let groups: Vec<_> = rule_set.query_candidates(&div).collect();
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].decls.len(), 3);
+        assert_eq!(groups[0].decls.len(), 6);
 
         // Plain `p` only matches the `p` group.
         let p = crate::engine::css::matcher::ElementInfo {
-            tag_name: "p".to_string(),
+            tag_name: "p".into(),
             ..Default::default()
         };
         assert_eq!(rule_set.query_candidates(&p).count(), 1);
 
         // Distinct selectors stay in distinct groups.
         let padded = crate::engine::css::matcher::ElementInfo {
-            tag_name: "p".to_string(),
-            classes: vec!["padded".to_string()],
+            tag_name: "p".into(),
+            classes: vec!["padded".into()].into(),
             ..Default::default()
         };
         assert_eq!(rule_set.query_candidates(&padded).count(), 2);
@@ -1212,8 +1588,8 @@ mod tests {
         let rule_set = RuleSet::from_declarations(&styles, &env);
 
         let hidden = crate::engine::css::matcher::ElementInfo {
-            tag_name: "div".to_string(),
-            attributes: vec![("hidden".to_string(), String::new())],
+            tag_name: "div".into(),
+            attributes: vec![("hidden".into(), "".into())].into(),
             ..Default::default()
         };
         assert_eq!(
@@ -1226,7 +1602,7 @@ mod tests {
         );
 
         let plain = crate::engine::css::matcher::ElementInfo {
-            tag_name: "div".to_string(),
+            tag_name: "div".into(),
             ..Default::default()
         };
         assert_eq!(
@@ -1298,5 +1674,19 @@ mod tests {
         // viewport 300px: min(800, 270) = 270, 300 > 270 => true
         let env4 = MediaEnvironment::new((300.0, 800.0), ColorScheme::Light);
         assert_eq!(filter_media(&styles, &env4).count(), 1);
+    }
+}
+
+/// Split a 1–4 value box shorthand (`margin`/`padding`) into four
+/// per-side values in CSS order: top, right, bottom, left.
+fn expand_box_shorthand_values(value: &SeparatedCssValues) -> Vec<SeparatedCssValues> {
+    let slice = value.as_separated_slice();
+    let single = |item: &SeparatedCssValue| SeparatedCssValues::single(item.value.clone());
+    match slice {
+        [a] => vec![single(a), single(a), single(a), single(a)],
+        [v, h] => vec![single(v), single(h), single(v), single(h)],
+        [t, h, b] => vec![single(t), single(h), single(b), single(h)],
+        [t, r, b, l] => vec![single(t), single(r), single(b), single(l)],
+        _ => vec![value.clone(); 4],
     }
 }

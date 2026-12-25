@@ -62,21 +62,22 @@ fn inspect(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         ));
     };
     let construct = constructor.borrow().get("__construct__");
-    let _ = with_host_mut(vm, |host| host.constructing_devtools_capability = None);
+    let _ = with_host_mut(vm, |host| host.devtools.constructing_capability = None);
     let promise = vm.call(
         construct,
         promise_constructor,
         vec![JSValue::from_native_function(capture_capability)],
     )?;
-    let capability = with_host_mut(vm, |host| host.constructing_devtools_capability.take())
+    let capability = with_host_mut(vm, |host| host.devtools.constructing_capability.take())
         .flatten()
         .ok_or_else(|| JSError::InternalError("Failed to create DevTools Promise".to_string()))?;
 
     let _ = with_host_mut(vm, |host| {
-        host.next_devtools_id = host.next_devtools_id.wrapping_add(1);
-        let id = host.next_devtools_id;
-        host.devtools_capabilities.insert(id, capability);
-        host.devtools_requests
+        host.devtools.next_id = host.devtools.next_id.wrapping_add(1);
+        let id = host.devtools.next_id;
+        host.devtools.capabilities.insert(id, capability);
+        host.devtools
+            .requests
             .push(JsDevToolsRequest { id, method, params });
     });
     Ok(promise)
@@ -85,7 +86,7 @@ fn inspect(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
 fn capture_capability(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let resolve = args.get(1).cloned().unwrap_or(JSValue::undefined());
     let Some(()) = with_host_mut(vm, |host| {
-        host.constructing_devtools_capability = Some(JsDevToolsCapability { resolve });
+        host.devtools.constructing_capability = Some(JsDevToolsCapability { resolve });
     }) else {
         return Err(JSError::InternalError(
             "DevTools host state is unavailable".to_string(),
@@ -99,7 +100,7 @@ impl JsRuntime {
     /// previous call.
     pub(crate) fn take_devtools_requests(&mut self) -> Vec<JsDevToolsRequest> {
         with_host_mut(self.engine.vm(), |host| {
-            std::mem::take(&mut host.devtools_requests)
+            std::mem::take(&mut host.devtools.requests)
         })
         .unwrap_or_default()
     }
@@ -108,7 +109,7 @@ impl JsRuntime {
     /// and runs the microtask checkpoint so `.then` callbacks observe it.
     pub(crate) fn resolve_devtools(&mut self, id: u64, result: String) {
         let Some(capability) = with_host_mut(self.engine.vm(), |host| {
-            host.devtools_capabilities.remove(&id)
+            host.devtools.capabilities.remove(&id)
         })
         .flatten() else {
             return;
@@ -160,6 +161,7 @@ mod tests {
                 });
             "#
             .to_string(),
+            label: None,
         });
 
         let result = wait_for_result(&processor);
@@ -182,6 +184,7 @@ mod tests {
                 document.body.setAttribute("data-ok", "yes");
             "#
             .to_string(),
+            label: None,
         });
         let final_result = wait_for_result(&processor);
         assert!(
@@ -206,6 +209,7 @@ mod tests {
                 }
             "#
             .to_string(),
+            label: None,
         });
 
         let result = wait_for_result(&processor);

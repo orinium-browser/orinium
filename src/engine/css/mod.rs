@@ -3,5 +3,6 @@
 pub mod matcher;
 pub mod parser;
 pub mod processor;
+pub(crate) mod selector_text;
 pub mod tokenizer;
 pub mod values;

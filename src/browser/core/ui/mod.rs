@@ -17,11 +17,14 @@ use std::collections::HashMap;
 
 use url::Url;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::window::CursorIcon;
 
 use crate::browser::Tab;
 use crate::browser::core::resource_loader::{BrowserNetworkError, BrowserResponse};
 use crate::browser::core::tab::{FetchKind, TabTask};
-use crate::engine::layouter::types::ColorScheme;
+use crate::engine::layouter::types::{ColorScheme, CursorKeyword, CursorStyle};
+use crate::engine::origin::Origin;
+use crate::engine::permissions::Permissions;
 use crate::engine::renderer_model::{DrawCommand, Rect};
 use crate::engine::ui::PointerEvent;
 use crate::engine::ui::input_text_types::{InputTextEvent, InputTextKey};
@@ -94,6 +97,8 @@ pub struct FetchRequest {
     pub kind: FetchKind,
     /// The origin of the document that requested this resource.
     pub origin: crate::engine::origin::Origin,
+    /// The effective capabilities of the requesting frame.
+    pub permissions: crate::engine::permissions::Permissions,
     /// Generation of the document that created this request. Stale responses
     /// from older navigations are ignored.
     pub generation: u64,
@@ -128,15 +133,50 @@ pub struct BrowserUi {
     next_tab_id: TabId,
     renderer: BrowserRenderer,
     input: InputState,
+    /// Pending cursor icon to apply to the window on the next frame.
+    pending_cursor: Option<winit::window::CursorIcon>,
 
     /// ToDo: add set color scheme event
     system_color_scheme: ColorScheme,
+
+    /// Reads the system clipboard text when Ctrl+V is pressed.
+    /// Set by the OS shell after the window is created.
+    clipboard_reader: Option<Box<dyn Fn() -> Option<String>>>,
 }
 
 impl Default for BrowserUi {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn cursor_style_to_icon(style: &CursorStyle) -> CursorIcon {
+    match style {
+        CursorStyle::Keyword(kw) => match kw {
+            CursorKeyword::Auto => CursorIcon::Default,
+            CursorKeyword::Default => CursorIcon::Default,
+            CursorKeyword::None => CursorIcon::Default,
+            CursorKeyword::Pointer => CursorIcon::Pointer,
+            CursorKeyword::Text => CursorIcon::Text,
+            CursorKeyword::Move => CursorIcon::Move,
+            CursorKeyword::NotAllowed => CursorIcon::NotAllowed,
+            CursorKeyword::Wait => CursorIcon::Wait,
+            CursorKeyword::Crosshair => CursorIcon::Crosshair,
+            CursorKeyword::Grab => CursorIcon::Grab,
+            CursorKeyword::Grabbing => CursorIcon::Grabbing,
+        },
+        CursorStyle::Custom { .. } => CursorIcon::Default,
+    }
+}
+
+/// Parameters for delivering a fetched resource to a tab.
+pub(crate) struct FetchParams {
+    pub(crate) kind: FetchKind,
+    pub(crate) url: Url,
+    pub(crate) origin: Origin,
+    pub(crate) permissions: Permissions,
+    pub(crate) response: Result<BrowserResponse, BrowserNetworkError>,
+    pub(crate) generation: u64,
 }
 
 impl BrowserUi {
@@ -175,10 +215,10 @@ impl BrowserUi {
                 log::error!("Failed to detect system color scheme, using default: {e}");
                 Default::default()
             }),
+            pending_cursor: None,
+            clipboard_reader: None,
         }
     }
-
-    /// Creates a UI with one tab, a custom chrome and a custom context menu.
     pub fn with_tab_and_menu(
         mut tab: Tab,
         chrome: Box<dyn Chrome>,
@@ -203,6 +243,8 @@ impl BrowserUi {
             renderer: BrowserRenderer::with_chrome_and_menu(chrome, menu),
             input: InputState::default(),
             system_color_scheme,
+            pending_cursor: None,
+            clipboard_reader: None,
         }
     }
 
@@ -250,6 +292,11 @@ impl BrowserUi {
             .set_window(window_size, scale_factor, window_title);
     }
 
+    /// Sets the clipboard reader callback. Invoked when Ctrl+V is pressed.
+    pub fn set_clipboard_reader(&mut self, reader: Box<dyn Fn() -> Option<String>>) {
+        self.clipboard_reader = Some(reader);
+    }
+
     /// Returns the window size in physical pixels.
     pub fn window_size(&self) -> (u32, u32) {
         self.renderer.render_state.window_size
@@ -280,16 +327,30 @@ impl BrowserUi {
         let tab_ids: Vec<_> = self.tabs.keys().copied().collect();
 
         for tab_id in &tab_ids {
+            let is_active = self.active_tab_id().is_some_and(|active| active == *tab_id);
             let Some(tab) = self.tab_mut(tab_id) else {
                 continue;
             };
+            tab.set_animation_visible(is_active);
             for task in tab.tick() {
                 match task {
-                    TabTask::Fetch { url, kind, origin, generation } => {
+                    TabTask::Fetch {
+                        url,
+                        kind,
+                        origin,
+                        permissions,
+                        generation,
+                    } => {
                         log::info!("Fetch requested in BrowserUi: url={}", url);
                         fetches.push(TabFetchRequest {
                             tab_id: *tab_id,
-                            request: FetchRequest { url, kind, origin, generation },
+                            request: FetchRequest {
+                                url,
+                                kind,
+                                origin,
+                                permissions,
+                                generation,
+                            },
                         });
                     }
                     TabTask::NeedsRedraw => {
@@ -343,15 +404,24 @@ impl BrowserUi {
     }
 
     /// Delivers a fetched resource to the target tab.
-    pub(crate) fn deliver_fetch(
-        &mut self,
-        tab_id: &TabId,
-        kind: FetchKind,
-        url: Url,
-        response: Result<BrowserResponse, BrowserNetworkError>,
-    ) {
+    pub(crate) fn deliver_fetch(&mut self, tab_id: &TabId, params: FetchParams) {
+        let FetchParams {
+            kind,
+            url,
+            origin,
+            permissions,
+            response,
+            generation,
+        } = params;
         if tab_id == &TabId(0) {
-            self.renderer.chrome.deliver_fetch(kind, url, response);
+            self.renderer.chrome.deliver_fetch(
+                kind,
+                url,
+                origin,
+                permissions,
+                response,
+                generation,
+            );
             return;
         }
 
@@ -361,7 +431,7 @@ impl BrowserUi {
         };
 
         log::info!("Delivering fetch result in BrowserUi for tab_id={}", tab_id);
-        tab.deliver_fetch(kind, url, response);
+        tab.deliver_fetch(kind, url, origin, permissions, response, generation);
     }
 
     /// Handles a `winit` window event for this window and returns a `BrowserCommand`.
@@ -400,9 +470,15 @@ impl BrowserUi {
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.mouse_position = (position.x, position.y);
                 if self.handle_pointer_move(position.x, position.y) {
-                    BrowserCommand::RequestRedraw
+                    self.pending_cursor
+                        .take()
+                        .map(BrowserCommand::SetCursorIcon)
+                        .unwrap_or(BrowserCommand::RequestRedraw)
                 } else {
-                    BrowserCommand::None
+                    self.pending_cursor
+                        .take()
+                        .map(BrowserCommand::SetCursorIcon)
+                        .unwrap_or(BrowserCommand::None)
                 }
             }
 
@@ -433,6 +509,29 @@ impl BrowserUi {
             return BrowserCommand::None;
         };
 
+        // Ctrl+V: paste from the system clipboard into the focused text field.
+        if ctrl {
+            if let winit::keyboard::Key::Character(ch) = &event.logical_key {
+                if ch == "v" || ch == "V" {
+                    if let Some(text) = self.clipboard_reader.as_ref().and_then(|r| r()) {
+                        if self.renderer.chrome.accepts_text_input() {
+                            return match self.renderer.chrome.paste(&text) {
+                                ChromeAction::Repaint => BrowserCommand::RequestRedraw,
+                                _ => BrowserCommand::None,
+                            };
+                        }
+                        let Some(tab) = self.tab(tab_id) else {
+                            return BrowserCommand::None;
+                        };
+                        if tab.dispatch_text_input(InputTextEvent::Paste(text)) {
+                            return BrowserCommand::RequestRedraw;
+                        }
+                    }
+                    return BrowserCommand::None;
+                }
+            }
+        }
+
         // While the chrome owns text input (e.g. the address bar is focused),
         // keyboard input drives the chrome instead of the page.
         if self.renderer.chrome.accepts_text_input() {
@@ -444,21 +543,13 @@ impl BrowserUi {
             return BrowserCommand::None;
         };
 
-        let special = logical_key_to_special_event(&event.logical_key, ctrl);
-        let key = logical_key_to_text_key(&event.logical_key);
-        let handled = if let Some(special) = special {
-            tab.dispatch_text_input(special)
-        } else if let Some(key) = key {
-            tab.dispatch_text_input(InputTextEvent::Key(key))
-        } else if !ctrl && !tab.is_text_input_composing() {
-            event.text.as_ref().is_some_and(|text| {
-                tab.dispatch_text_input(InputTextEvent::Insert(text.to_string()))
-            })
-        } else {
-            false
-        };
-
-        if handled {
+        let input = key_to_text_event(
+            &event.logical_key,
+            event.text.as_deref(),
+            ctrl,
+            tab.is_text_input_composing(),
+        );
+        if input.is_some_and(|input| tab.dispatch_text_input(input)) {
             BrowserCommand::RequestRedraw
         } else {
             BrowserCommand::None
@@ -522,7 +613,7 @@ impl BrowserUi {
                 .menu
                 .pointer_event(width, height, window_event);
             if result.consumed {
-                return self.dispatch_action(result.action, ActionSource::ContextMenu, x, y);
+                return self.dispatch_action(result.action, ActionSource::ContextMenu);
             }
         } else if button == MouseButton::Right {
             // A right-press over the web content opens the context menu.
@@ -546,7 +637,12 @@ impl BrowserUi {
             .chrome
             .pointer_event(width, height, window_event, state);
         if result.consumed {
-            return self.dispatch_action(result.action, ActionSource::Chrome, x, y);
+            let source = if state == ElementState::Pressed {
+                ActionSource::ChromePress
+            } else {
+                ActionSource::Chrome
+            };
+            return self.dispatch_action(result.action, source);
         }
 
         // Content area: dispatch to the active tab in page coordinates.
@@ -560,16 +656,18 @@ impl BrowserUi {
             (false, false)
         };
 
-        // Clicking the page unfocuses the chrome's text input.
-        self.renderer.chrome.blur();
-
-        if tab_redraw {
-            BrowserCommand::RequestRedraw
-        } else {
+        // Focus changes on press only. SetImeAllowed also requests a redraw,
+        // so a dirty input must not mask the IME update.
+        if state == ElementState::Pressed {
+            self.renderer.chrome.blur();
             BrowserCommand::SetImeAllowed {
                 allowed: input_focused,
                 position: (x, y),
             }
+        } else if tab_redraw {
+            BrowserCommand::RequestRedraw
+        } else {
+            BrowserCommand::None
         }
     }
 
@@ -583,38 +681,17 @@ impl BrowserUi {
         match action {
             ChromeAction::Repaint => BrowserCommand::RequestRedraw,
             ChromeAction::None => BrowserCommand::None,
-            action => {
-                let (x, y) = self.input.mouse_position;
-                self.dispatch_action(action, ActionSource::Chrome, x, y)
-            }
+            action => self.dispatch_action(action, ActionSource::Chrome),
         }
     }
 
     /// Applies a [`ChromeAction`] produced by the chrome or the context menu
     /// to the active tab.
     ///
-    /// `source` decides whose repaint flag is consumed to close the event
-    /// handling; `(x, y)` are window coordinates for the IME request.
-    fn dispatch_action(
-        &mut self,
-        action: ChromeAction,
-        source: ActionSource,
-        x: f64,
-        y: f64,
-    ) -> BrowserCommand {
+    /// Only a press or an explicit IME request transfers focus to the chrome.
+    fn dispatch_action(&mut self, action: ChromeAction, source: ActionSource) -> BrowserCommand {
+        let enable_ime = action == ChromeAction::EnableIme;
         match action {
-            // Pressing the URL bar enables the OS IME so the caret and
-            // input methods work; the platform handler also requests a
-            // redraw.
-            ChromeAction::EnableIme => {
-                if let Some(tab) = self.active_tab() {
-                    tab.defocus_text_input();
-                }
-                return BrowserCommand::SetImeAllowed {
-                    allowed: true,
-                    position: (x, y),
-                };
-            }
             ChromeAction::Back => {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.go_back();
@@ -639,28 +716,46 @@ impl BrowserUi {
             ChromeAction::DevToolsRequest { id, method, params } => {
                 self.handle_devtools_request(id, method, params)
             }
-            ChromeAction::Repaint | ChromeAction::None => {}
+            ChromeAction::InspectElement { dom_id } => {
+                if let Some(tab) = self.active_tab_mut() {
+                    let params = serde_json::json!({ "domId": dom_id }).to_string();
+                    if let Err(e) = tab.inspect("selectElement", &params) {
+                        log::warn!("selectElement (domId {dom_id}) failed: {e}");
+                    }
+                }
+                self.renderer.chrome.open_devtools();
+            }
+            ChromeAction::EnableIme | ChromeAction::Repaint | ChromeAction::None => {}
         }
 
+        if source == ActionSource::ChromePress || enable_ime {
+            if let Some(tab) = self.active_tab() {
+                tab.defocus_text_input();
+            }
+            return BrowserCommand::SetImeAllowed {
+                allowed: enable_ime || self.renderer.chrome.accepts_text_input(),
+                position: self.input.mouse_position,
+            };
+        }
         let needs_repaint = match source {
-            ActionSource::Chrome => self.renderer.chrome.needs_repaint(),
+            ActionSource::Chrome | ActionSource::ChromePress => {
+                self.renderer.chrome.needs_repaint()
+            }
             ActionSource::ContextMenu => self.renderer.menu.needs_repaint(),
         };
         if needs_repaint {
             BrowserCommand::RequestRedraw
         } else {
-            BrowserCommand::SetImeAllowed {
-                allowed: false,
-                position: (x, y),
-            }
+            BrowserCommand::None
         }
     }
 
     /// Opens the context menu for a right-press at window logical `(px, py)`.
     ///
     /// Builds a [`ClickContext`] (positions, link under the cursor, document
-    /// URL) and hands it to the menu. The menu only opens over the inspected
-    /// page pane, never over the chrome or the DevTools pane.
+    /// URL, element under the cursor) and hands it to the menu. The menu only
+    /// opens over the inspected page pane, never over the chrome or the
+    /// DevTools pane.
     fn open_context_menu(&mut self, px: f32, py: f32) -> BrowserCommand {
         let width = self.renderer.render_state.viewport().0;
         let height = self.renderer.render_state.viewport().1;
@@ -677,17 +772,22 @@ impl BrowserUi {
 
         let page_pos = (px - dx, py - dy);
 
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_tab_mut() else {
             return BrowserCommand::None;
         };
         let document_url = tab.document_url().map(|url| url.to_string());
         let link_url = tab.link_at(page_pos.0, page_pos.1);
+
+        // Hit-test the page to find the DOM element under the cursor, so the
+        // menu can offer "Inspect" for it.
+        let dom_id = tab.inspect_element_at(page_pos.0, page_pos.1);
 
         let ctx = ClickContext {
             window_pos: (px, py),
             page_pos,
             link_url,
             document_url,
+            dom_id,
         };
 
         if self.renderer.menu.open(&ctx) {
@@ -737,6 +837,12 @@ impl BrowserUi {
             .active_tab_mut()
             .is_some_and(|tab| tab.handle_pointer_move(px, py).0);
 
+        // Update the pending cursor from the element under the pointer.
+        self.pending_cursor = self
+            .active_tab_mut()
+            .and_then(|tab| tab.cursor_at(px, py))
+            .map(|cs| cursor_style_to_icon(&cs));
+
         tab_repaint || self.renderer.chrome.needs_repaint()
     }
 
@@ -781,6 +887,31 @@ impl BrowserUi {
     }
 
     fn handle_devtools_request(&mut self, id: u64, method: String, params: String) {
+        // getVersion does not strictly require a page tab: when a page is
+        // loaded, return its real version info so the DevTools pane can load
+        // the DOM tree. When no page is loaded yet, return a minimal response
+        // so the DevTools pane can connect and show "connected" status.
+        if method == "getVersion" {
+            if let Some(target_tab) = self.active_tab_mut()
+                && let Ok(data) = target_tab.inspect("getVersion", "{}")
+            {
+                let response = serde_json::json!({ "ok": true, "data": data }).to_string();
+                self.renderer.chrome.on_devtools_response(id, response);
+                return;
+            }
+            let response = serde_json::json!({
+                "ok": true,
+                "data": {
+                    "domVersion": 0,
+                    "layoutVersion": 0,
+                    "url": null,
+                }
+            })
+            .to_string();
+            self.renderer.chrome.on_devtools_response(id, response);
+            return;
+        }
+
         let response = match self.active_tab_mut() {
             Some(target_tab) => match target_tab.inspect(&method, &params) {
                 Ok(data) => serde_json::json!({ "ok": true, "data": data }).to_string(),
@@ -800,45 +931,42 @@ impl BrowserUi {
 /// event handling in [`BrowserUi::dispatch_action`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ActionSource {
+    /// A pointer press on the chrome also transfers keyboard focus.
+    ChromePress,
     /// The action was produced by the chrome.
     Chrome,
     /// The action was produced by the context menu.
     ContextMenu,
 }
 
-/// Maps a logical key to a text-editing navigation key, if any.
-fn logical_key_to_text_key(key: &winit::keyboard::Key) -> Option<InputTextKey> {
-    match key {
-        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace) => {
-            Some(InputTextKey::Backspace)
-        }
-        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Delete) => {
-            Some(InputTextKey::Delete)
-        }
-        winit::keyboard::Key::Named(winit::keyboard::NamedKey::ArrowLeft) => {
-            Some(InputTextKey::Left)
-        }
-        winit::keyboard::Key::Named(winit::keyboard::NamedKey::ArrowRight) => {
-            Some(InputTextKey::Right)
-        }
-        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Home) => Some(InputTextKey::Home),
-        winit::keyboard::Key::Named(winit::keyboard::NamedKey::End) => Some(InputTextKey::End),
-        _ => None,
-    }
-}
+/// While the IME owns a preedit, keys such as Enter and Backspace operate
+/// on the composition. Only IME events should change the field in that case.
+fn key_to_text_event(
+    key: &winit::keyboard::Key,
+    text: Option<&str>,
+    ctrl: bool,
+    composing: bool,
+) -> Option<InputTextEvent> {
+    use winit::keyboard::{Key, NamedKey};
 
-/// Maps a logical key to a text-editing special event (undo/redo/enter).
-fn logical_key_to_special_event(key: &winit::keyboard::Key, ctrl: bool) -> Option<InputTextEvent> {
-    if ctrl && let winit::keyboard::Key::Character(ch) = key {
-        match ch.as_str() {
+    if composing {
+        return None;
+    }
+    match key {
+        Key::Character(ch) if ctrl => match ch.as_str() {
             "z" | "Z" => Some(InputTextEvent::Undo),
             "y" | "Y" => Some(InputTextEvent::Redo),
             _ => None,
-        }
-    } else if let winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter) = key {
-        Some(InputTextEvent::Enter)
-    } else {
-        None
+        },
+        Key::Named(NamedKey::Enter) => Some(InputTextEvent::Enter),
+        Key::Named(NamedKey::Backspace) => Some(InputTextEvent::Key(InputTextKey::Backspace)),
+        Key::Named(NamedKey::Delete) => Some(InputTextEvent::Key(InputTextKey::Delete)),
+        Key::Named(NamedKey::ArrowLeft) => Some(InputTextEvent::Key(InputTextKey::Left)),
+        Key::Named(NamedKey::ArrowRight) => Some(InputTextEvent::Key(InputTextKey::Right)),
+        Key::Named(NamedKey::Home) => Some(InputTextEvent::Key(InputTextKey::Home)),
+        Key::Named(NamedKey::End) => Some(InputTextEvent::Key(InputTextKey::End)),
+        _ if !ctrl => text.map(|text| InputTextEvent::Insert(text.to_owned())),
+        _ => None,
     }
 }
 
@@ -846,12 +974,28 @@ fn logical_key_to_special_event(key: &winit::keyboard::Key, ctrl: bool) -> Optio
 mod tests {
     use super::*;
     use crate::browser::core::webview::JsPolicy;
-    use crate::engine::layouter::types::ColorScheme;
     use crate::engine::renderer_model::DrawCommand;
 
     fn ui_with_one_tab() -> BrowserUi {
         let tab = Tab::new(ColorScheme::default(), JsPolicy::default());
         BrowserUi::with_tab(tab)
+    }
+
+    #[test]
+    fn composition_keys_do_not_submit_or_edit_the_field() {
+        use winit::keyboard::{Key, NamedKey};
+        for key in [
+            Key::Named(NamedKey::Enter),
+            Key::Named(NamedKey::Backspace),
+            Key::Named(NamedKey::ArrowLeft),
+            Key::Character("a".into()),
+        ] {
+            assert_eq!(key_to_text_event(&key, Some("a"), false, true), None);
+        }
+        assert_eq!(
+            key_to_text_event(&Key::Named(NamedKey::Enter), None, false, false),
+            Some(InputTextEvent::Enter)
+        );
     }
 
     /// A sink that records frames instead of presenting them.
@@ -1032,6 +1176,36 @@ mod tests {
                 .iter()
                 .any(|child| child["type"] == "element" && child["tag"] == "html"),
             "document root must expose the <html> element: {doc}"
+        );
+    }
+
+    #[test]
+    fn get_version_reports_document_url() {
+        let mut ui = ui_with_one_tab();
+        ui.active_tab_mut()
+            .unwrap()
+            .navigate("https://example.test/index.html".parse().expect("url"));
+        ui.active_tab_mut()
+            .unwrap()
+            .on_fetch_succeeded_html("<html><body>hi</body></html>".to_string());
+
+        let version = ui
+            .active_tab_mut()
+            .unwrap()
+            .inspect("getVersion", "{}")
+            .expect("version payload");
+        assert_eq!(
+            version["url"].as_str(),
+            Some("https://example.test/index.html"),
+            "getVersion must expose the inspected document URL: {version}"
+        );
+        assert!(
+            version["domVersion"].is_u64(),
+            "domVersion must be a number: {version}"
+        );
+        assert!(
+            version["layoutVersion"].is_u64(),
+            "layoutVersion must be a number: {version}"
         );
     }
 }

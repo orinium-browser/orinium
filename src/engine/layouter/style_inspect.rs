@@ -6,17 +6,19 @@ use std::collections::HashMap;
 
 use super::builder::{
     element_info, element_sibling_infos, is_element_node, is_empty_element, own_lang,
+    shadow_context,
 };
 use super::css_resolver::{ResolvedDeclaration, RuleSet, StyleOrigin, resolve_inline_style};
 use super::dom_snapshot::{DomSnapshot, NodeId};
+use super::types::InteractionState;
 use crate::engine::css::matcher::ElementChain;
-use crate::engine::css::values::CssValue;
+use crate::engine::css::values::SeparatedCssValues;
 
 /// One property declaration as shown in the Styles panel.
 #[derive(Debug, Clone)]
 pub struct InspectedDeclaration {
     pub name: String,
-    pub value: CssValue,
+    pub value: SeparatedCssValues,
     pub important: bool,
     /// Whether this declaration is the cascade winner for its property.
     pub applied: bool,
@@ -127,7 +129,10 @@ pub fn collect_matched_rules(
 
     let mut rule_index: HashMap<(String, StyleOrigin), usize> = HashMap::new();
     for group in rule_set.query_candidates(element) {
-        if !group.selector.matches(&chain) {
+        if !group
+            .selector
+            .matches_in_scope(&chain, group.origin_shadow_root)
+        {
             continue;
         }
         for &decl_idx in &group.decls {
@@ -189,7 +194,7 @@ fn chain_for_node(snapshot: &DomSnapshot, target: NodeId) -> Option<ElementChain
 
     // The nearest `lang` at or above each ancestor is what `:lang()` sees, so
     // walk forward once and carry the value down the path.
-    let mut inherited_lang: Option<String> = None;
+    let mut inherited_lang: Option<std::sync::Arc<str>> = None;
     let mut langs = Vec::with_capacity(path.len());
     for &node_id in path.iter() {
         if let Some(lang) = own_lang(snapshot, node_id) {
@@ -208,13 +213,22 @@ fn chain_for_node(snapshot: &DomSnapshot, target: NodeId) -> Option<ElementChain
                 info.has_parent = false;
                 info.is_empty = is_empty_element(snapshot, node_id);
                 info.lang.clone_from(&langs[0]);
+                // Shadow DOM encapsulation: mark the target as inside a shadow
+                // tree so external selectors are blocked at the boundary.
+                let shadow = shadow_context(snapshot, node_id);
+                info.shadow_root_id = shadow.shadow_root_id;
+                info.slotted_root = shadow.slotted_root;
             }
             info
         } else {
             let siblings = snapshot.children(path[depth - 1]);
             let position = siblings.iter().position(|&sibling| sibling == node_id)?;
-            let mut info = element_sibling_infos(snapshot, siblings, langs[depth - 1].as_deref())
-                [position]
+            let mut info = element_sibling_infos(
+                snapshot,
+                siblings,
+                langs[depth - 1].as_deref(),
+                &InteractionState::default(),
+            )[position]
                 .clone();
             if !is_element_node(snapshot, path[depth - 1])
                 && let Some(info) = info.as_mut()
@@ -342,7 +356,7 @@ mod tests {
 
         // The chain reaches ancestors: first() is the node itself.
         let chain = chain_for_node(&snapshot, lis[1]).unwrap();
-        assert_eq!(chain.first().unwrap().tag_name, "li");
+        assert_eq!(chain.first().unwrap().tag_name.as_ref(), "li");
     }
 
     #[test]

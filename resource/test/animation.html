@@ -1,0 +1,891 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Orinium Animation Runtime Test Suite</title>
+        <style>
+            :root {
+                color-scheme: dark;
+                font-family: system-ui, sans-serif;
+                background: #10131b;
+                color: #e8eaf2;
+                --accent: #8b9cff;
+                --surface: #1b2030;
+                --border: #343c50;
+            }
+
+            * {
+                box-sizing: border-box;
+            }
+
+            body {
+                margin: 0;
+                padding: 32px;
+                max-width: 1200px;
+                margin-inline: auto;
+            }
+
+            h1 {
+                font-size: 2rem;
+            }
+            h2 {
+                font-size: 1.25rem;
+                margin-top: 0;
+            }
+            h3 {
+                font-size: 1rem;
+            }
+
+            p,
+            .description {
+                color: #aab2c5;
+            }
+
+            header {
+                margin-bottom: 32px;
+            }
+
+            header p {
+                max-width: 700px;
+            }
+
+            section {
+                background: var(--surface);
+                border: 1px solid var(--border);
+                border-radius: 14px;
+                padding: 22px;
+                margin-bottom: 20px;
+            }
+
+            .test-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+                gap: 16px;
+            }
+
+            .test-case {
+                background: #141927;
+                border: 1px solid var(--border);
+                border-radius: 10px;
+                padding: 16px;
+                min-width: 0;
+            }
+
+            .stage {
+                height: 110px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                overflow: hidden;
+                background: #0c1019;
+                border-radius: 8px;
+                margin: 12px 0;
+            }
+
+            .demo {
+                width: 48px;
+                height: 48px;
+                border-radius: 10px;
+                background: var(--accent);
+            }
+
+            button {
+                background: #303b60;
+                color: white;
+                border: 1px solid #53638f;
+                border-radius: 7px;
+                padding: 8px 13px;
+                cursor: pointer;
+                margin: 3px;
+            }
+
+            button:hover {
+                background: #465581;
+            }
+
+            button:active {
+                transform: scale(0.96);
+            }
+
+            button:focus-visible {
+                outline: 2px solid white;
+                outline-offset: 3px;
+            }
+
+            .controls {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 5px;
+            }
+
+            .status {
+                font-family: monospace;
+                font-size: 0.8rem;
+                color: #aab2c5;
+                overflow-wrap: anywhere;
+                margin-top: 10px;
+            }
+
+            .code {
+                font-family: monospace;
+                font-size: 0.8rem;
+                color: #a9b9ff;
+                overflow-wrap: anywhere;
+            }
+
+            .track {
+                width: 100%;
+                height: 12px;
+                background: #303749;
+                border-radius: 10px;
+                overflow: hidden;
+            }
+
+            .track > div {
+                width: 0;
+                height: 100%;
+                background: var(--accent);
+            }
+
+            footer {
+                color: #858fa6;
+                text-align: center;
+                padding: 30px;
+            }
+
+            /* =========================================
+   1. CSS Transitions
+   ========================================= */
+
+            .transition-basic {
+                transition:
+                    width 700ms ease,
+                    background-color 700ms ease,
+                    border-radius 700ms ease;
+            }
+
+            .transition-basic.active {
+                width: 110px;
+                background: #ff8d75;
+                border-radius: 50%;
+            }
+
+            .transition-transform {
+                transition: transform 500ms cubic-bezier(0.2, 0.8, 0.2, 1);
+            }
+
+            .transition-transform.active {
+                transform: translateX(75px) rotate(135deg) scale(1.2);
+            }
+
+            .transition-delay {
+                transition:
+                    opacity 500ms ease 300ms,
+                    background-color 500ms ease 300ms;
+            }
+
+            .transition-delay.active {
+                opacity: 0.15;
+                background: #45d6a1;
+            }
+
+            .transition-all {
+                transition: all 600ms ease;
+            }
+
+            .transition-all.active {
+                width: 85px;
+                height: 85px;
+                background: #ffcf66;
+                border-radius: 50%;
+                transform: rotate(90deg);
+            }
+
+            /* =========================================
+   2. Keyframes
+   ========================================= */
+
+            @keyframes basic-move {
+                from {
+                    transform: translateX(-65px);
+                }
+                to {
+                    transform: translateX(65px);
+                }
+            }
+
+            @keyframes color-change {
+                0% {
+                    background: #8b9cff;
+                }
+                50% {
+                    background: #ff8d75;
+                }
+                100% {
+                    background: #45d6a1;
+                }
+            }
+
+            @keyframes multi-step {
+                0% {
+                    transform: translateX(-65px) scale(0.7);
+                    opacity: 0.3;
+                }
+                50% {
+                    transform: translateX(0) scale(1.3);
+                    opacity: 1;
+                }
+                100% {
+                    transform: translateX(65px) scale(0.7);
+                    opacity: 0.3;
+                }
+            }
+
+            @keyframes rotate {
+                from {
+                    transform: rotate(0deg);
+                }
+                to {
+                    transform: rotate(360deg);
+                }
+            }
+
+            @keyframes pulse {
+                0%,
+                100% {
+                    transform: scale(1);
+                }
+                50% {
+                    transform: scale(1.4);
+                }
+            }
+
+            .anim-basic {
+                animation: basic-move 2s linear infinite;
+            }
+
+            .anim-color {
+                animation: color-change 3s linear infinite;
+            }
+
+            .anim-multistep {
+                animation: multi-step 2s ease-in-out infinite;
+            }
+
+            .anim-rotate {
+                animation: rotate 2s linear infinite;
+            }
+
+            .anim-pulse {
+                animation: pulse 1s ease-in-out infinite;
+            }
+
+            /* =========================================
+   3. Direction / Iterations
+   ========================================= */
+
+            .anim-alternate {
+                animation: basic-move 1s linear 4 alternate;
+            }
+
+            .anim-reverse {
+                animation: basic-move 1s linear 4 reverse;
+            }
+
+            .anim-alternate-reverse {
+                animation: basic-move 1s linear 4 alternate-reverse;
+            }
+
+            /* =========================================
+   4. Fill mode
+   ========================================= */
+
+            @keyframes fill-test {
+                from {
+                    transform: translateX(-60px);
+                    background: #8b9cff;
+                }
+                to {
+                    transform: translateX(60px);
+                    background: #ffcf66;
+                }
+            }
+
+            .fill-none {
+                animation: fill-test 1.5s ease 0s 1 normal none;
+            }
+
+            .fill-forwards {
+                animation: fill-test 1.5s ease 0s 1 normal forwards;
+            }
+
+            .fill-backwards {
+                animation: fill-test 1.5s ease 0.8s 1 normal backwards;
+            }
+
+            .fill-both {
+                animation: fill-test 1.5s ease 0.8s 1 normal both;
+            }
+
+            /* =========================================
+   5. Play state
+   ========================================= */
+
+            @keyframes play-test {
+                from {
+                    transform: translateX(-60px);
+                }
+                to {
+                    transform: translateX(60px);
+                }
+            }
+
+            .anim-paused {
+                animation: play-test 3s linear infinite paused;
+            }
+
+            .anim-running {
+                animation: play-test 3s linear infinite running;
+            }
+
+            /* =========================================
+   6. Multiple animations
+   ========================================= */
+
+            @keyframes fade {
+                from {
+                    opacity: 0.2;
+                }
+                to {
+                    opacity: 1;
+                }
+            }
+
+            @keyframes spin {
+                to {
+                    transform: rotate(360deg);
+                }
+            }
+
+            .anim-multiple {
+                animation:
+                    fade 2s ease-in-out infinite alternate,
+                    spin 3s linear infinite;
+            }
+
+            /* =========================================
+   7. System color scheme
+   ========================================= */
+
+            .color-scheme-test {
+                color: CanvasText;
+                background: Canvas;
+                border: 2px solid LinkText;
+                padding: 10px;
+                border-radius: 8px;
+            }
+
+            @media (prefers-color-scheme: light) {
+                .color-scheme-test {
+                    border-color: #2855bb;
+                }
+            }
+
+            @media (prefers-color-scheme: dark) {
+                .color-scheme-test {
+                    border-color: #9eacff;
+                }
+            }
+
+            /* =========================================
+   8. Layout and repaint stress
+   ========================================= */
+
+            @keyframes width-change {
+                from {
+                    width: 10px;
+                }
+                to {
+                    width: 180px;
+                }
+            }
+
+            .anim-layout {
+                animation: width-change 2s ease-in-out infinite alternate;
+            }
+
+            @keyframes opacity-change {
+                from {
+                    opacity: 0.1;
+                }
+                to {
+                    opacity: 1;
+                }
+            }
+
+            .anim-opacity {
+                animation: opacity-change 1s ease-in-out infinite alternate;
+            }
+
+            @media (prefers-reduced-motion: reduce) {
+                /* Intentionally preserve animation for runtime testing. */
+            }
+        </style>
+    </head>
+
+    <body>
+        <header>
+            <h1>Orinium Animation Runtime</h1>
+            <p>
+                CSS Transitions and CSS Animations conformance-oriented visual
+                test suite. Designed to inspect interpolation, timing,
+                lifecycle, visibility and rendering behavior.
+            </p>
+            <div class="code">Runtime Test Suite / MVP / 1.0</div>
+        </header>
+
+        <section>
+            <h2>0. Global Controls</h2>
+            <div class="controls">
+                <button onclick="resetAll()">Reset all</button>
+                <button onclick="replayAll()">Replay animations</button>
+                <button onclick="toggleAllTransitions()">
+                    Toggle transitions
+                </button>
+            </div>
+            <p class="description">
+                Use these controls to reset or restart the test cases.
+            </p>
+            <div id="global-status" class="status">Ready.</div>
+        </section>
+
+        <section>
+            <h2>1. CSS Transitions</h2>
+            <p class="description">
+                Tests property interpolation, easing, delay and
+                transition-property: all.
+            </p>
+
+            <div class="test-grid">
+                <div class="test-case">
+                    <h3>1.1 Basic interpolation</h3>
+                    <div class="stage">
+                        <div class="demo transition-basic" id="tr-basic"></div>
+                    </div>
+                    <button onclick="toggle('tr-basic')">Toggle</button>
+                    <div class="code">
+                        width / background-color / border-radius 700ms ease
+                    </div>
+                </div>
+
+                <div class="test-case">
+                    <h3>1.2 Transform</h3>
+                    <div class="stage">
+                        <div
+                            class="demo transition-transform"
+                            id="tr-transform"
+                        ></div>
+                    </div>
+                    <button onclick="toggle('tr-transform')">Toggle</button>
+                    <div class="code">translateX / rotate / scale</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>1.3 Transition delay</h3>
+                    <div class="stage">
+                        <div class="demo transition-delay" id="tr-delay"></div>
+                    </div>
+                    <button onclick="toggle('tr-delay')">Toggle</button>
+                    <div class="code">opacity 500ms ease 300ms</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>1.4 transition-property: all</h3>
+                    <div class="stage">
+                        <div class="demo transition-all" id="tr-all"></div>
+                    </div>
+                    <button onclick="toggle('tr-all')">Toggle</button>
+                    <div class="code">transition: all 600ms ease</div>
+                </div>
+            </div>
+        </section>
+
+        <section>
+            <h2>2. Keyframes and Interpolation</h2>
+            <p class="description">
+                Tests named keyframes, percentage offsets, interpolation and
+                infinite repetition.
+            </p>
+
+            <div class="test-grid">
+                <div class="test-case">
+                    <h3>2.1 Basic keyframes</h3>
+                    <div class="stage">
+                        <div class="demo anim-basic"></div>
+                    </div>
+                    <div class="code">@keyframes basic-move</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>2.2 Color interpolation</h3>
+                    <div class="stage">
+                        <div class="demo anim-color"></div>
+                    </div>
+                    <div class="code">
+                        background: #8b9cff → #ff8d75 → #45d6a1
+                    </div>
+                </div>
+
+                <div class="test-case">
+                    <h3>2.3 Multiple keyframe stops</h3>
+                    <div class="stage">
+                        <div class="demo anim-multistep"></div>
+                    </div>
+                    <div class="code">0% / 50% / 100%</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>2.4 Rotation</h3>
+                    <div class="stage">
+                        <div class="demo anim-rotate"></div>
+                    </div>
+                    <div class="code">rotate(0deg) → rotate(360deg)</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>2.5 Scale / Pulse</h3>
+                    <div class="stage">
+                        <div class="demo anim-pulse"></div>
+                    </div>
+                    <div class="code">scale(1) → scale(1.4) → scale(1)</div>
+                </div>
+            </div>
+        </section>
+
+        <section>
+            <h2>3. Animation Direction and Iterations</h2>
+
+            <div class="test-grid">
+                <div class="test-case">
+                    <h3>3.1 Alternate</h3>
+                    <div class="stage">
+                        <div class="demo anim-alternate"></div>
+                    </div>
+                    <div class="code">alternate / 4 iterations</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>3.2 Reverse</h3>
+                    <div class="stage">
+                        <div class="demo anim-reverse"></div>
+                    </div>
+                    <div class="code">reverse / 4 iterations</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>3.3 Alternate reverse</h3>
+                    <div class="stage">
+                        <div class="demo anim-alternate-reverse"></div>
+                    </div>
+                    <div class="code">alternate-reverse / 4 iterations</div>
+                </div>
+            </div>
+        </section>
+
+        <section>
+            <h2>4. Animation Fill Mode</h2>
+            <p class="description">
+                Wait until the animation finishes to inspect the final position.
+                Compare none, forwards, backwards and both.
+            </p>
+
+            <div class="test-grid">
+                <div class="test-case">
+                    <h3>4.1 None</h3>
+                    <div class="stage">
+                        <div class="demo fill-none"></div>
+                    </div>
+                    <div class="code">fill-mode: none</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>4.2 Forwards</h3>
+                    <div class="stage">
+                        <div class="demo fill-forwards"></div>
+                    </div>
+                    <div class="code">fill-mode: forwards</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>4.3 Backwards</h3>
+                    <div class="stage">
+                        <div class="demo fill-backwards"></div>
+                    </div>
+                    <div class="code">fill-mode: backwards</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>4.4 Both</h3>
+                    <div class="stage">
+                        <div class="demo fill-both"></div>
+                    </div>
+                    <div class="code">fill-mode: both</div>
+                </div>
+            </div>
+        </section>
+
+        <section>
+            <h2>5. Animation Play State</h2>
+
+            <div class="test-grid">
+                <div class="test-case">
+                    <h3>5.1 Paused</h3>
+                    <div class="stage">
+                        <div class="demo anim-paused" id="paused"></div>
+                    </div>
+                    <button onclick="setPlay('paused', 'running')">Play</button>
+                    <div class="code">animation-play-state: paused</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>5.2 Running</h3>
+                    <div class="stage">
+                        <div class="demo anim-running" id="running"></div>
+                    </div>
+                    <button onclick="setPlay('running', 'paused')">
+                        Pause
+                    </button>
+                    <div class="code">animation-play-state: running</div>
+                </div>
+            </div>
+        </section>
+
+        <section>
+            <h2>6. Multiple Animations</h2>
+
+            <div class="test-grid">
+                <div class="test-case">
+                    <h3>6.1 Simultaneous animations</h3>
+                    <div class="stage">
+                        <div class="demo anim-multiple"></div>
+                    </div>
+                    <div class="code">animation: fade 2s, spin 3s</div>
+                </div>
+            </div>
+        </section>
+
+        <section>
+            <h2>7. System Color Scheme</h2>
+
+            <div class="test-case">
+                <h3>7.1 System colors</h3>
+                <div class="stage">
+                    <div class="color-scheme-test">
+                        Canvas / CanvasText / LinkText
+                    </div>
+                </div>
+                <p class="description">
+                    Tests system_color_scheme propagation. Switch the operating
+                    system or browser color scheme.
+                </p>
+            </div>
+        </section>
+
+        <section>
+            <h2>8. Layout and Repaint</h2>
+
+            <div class="test-grid">
+                <div class="test-case">
+                    <h3>8.1 Layout-affecting property</h3>
+                    <div class="stage">
+                        <div class="track">
+                            <div class="anim-layout"></div>
+                        </div>
+                    </div>
+                    <div class="code">width: 10px → 180px</div>
+                </div>
+
+                <div class="test-case">
+                    <h3>8.2 Opacity-only animation</h3>
+                    <div class="stage">
+                        <div class="demo anim-opacity"></div>
+                    </div>
+                    <div class="code">opacity: .1 → 1</div>
+                </div>
+            </div>
+        </section>
+
+        <section>
+            <h2>9. Runtime Diagnostics</h2>
+            <p class="description">
+                These values are observational diagnostics. Computed-style
+                reporting is not itself a conformance assertion.
+            </p>
+
+            <div class="test-case">
+                <h3>Selected element inspector</h3>
+                <select id="inspect-target" onchange="inspect()">
+                    <option value="tr-basic">Basic transition</option>
+                    <option value="tr-transform">Transform transition</option>
+                    <option value="tr-delay">Delayed transition</option>
+                    <option value="tr-all">All transition</option>
+                    <option value="paused">Paused animation</option>
+                    <option value="running">Running animation</option>
+                </select>
+
+                <pre id="inspector" class="status">
+        Select an element.
+        </pre>
+                <button onclick="inspect()">Refresh</button>
+            </div>
+        </section>
+
+        <section>
+            <h2>10. Visibility / Clock Test</h2>
+
+            <p class="description">
+                This test must be performed using Orinium's actual tab
+                visibility behavior.
+            </p>
+
+            <div class="test-case">
+                <h3>10.1 Continuous animation</h3>
+                <div class="stage">
+                    <div class="demo anim-rotate"></div>
+                </div>
+                <ol>
+                    <li>Open this page in an Orinium tab.</li>
+                    <li>Wait for the animation to start.</li>
+                    <li>Switch to another browser tab.</li>
+                    <li>Wait several seconds.</li>
+                    <li>Return to this tab.</li>
+                    <li>Check that animation time did not jump forward.</li>
+                </ol>
+                <div class="code">
+                    Expected: hidden tab idle / visible tab resumes without
+                    hidden-time accumulation.
+                </div>
+            </div>
+        </section>
+
+        <section>
+            <h2>11. Rapid Retargeting</h2>
+
+            <div class="test-case">
+                <h3>11.1 Transition interruption</h3>
+                <div class="stage">
+                    <div class="demo transition-basic" id="rapid"></div>
+                </div>
+                <button onclick="toggle('rapid')">Toggle</button>
+                <button onclick="toggleRapid()">Rapid toggle × 10</button>
+                <p class="description">
+                    Tests transition retargeting while an existing transition is
+                    still active.
+                </p>
+            </div>
+        </section>
+
+        <footer>Orinium Browser Engine · Animation Runtime Test Suite</footer>
+
+        <script>
+            function toggle(id) {
+                document.getElementById(id).classList.toggle("active");
+                inspect();
+            }
+
+            function setPlay(id, state) {
+                document.getElementById(id).style().animationPlayState = state;
+            }
+
+            function resetAll() {
+                document
+                    .querySelectorAll(
+                        ".transition-basic, .transition-transform, .transition-delay, .transition-all",
+                    )
+                    .forEach((el) => el.classList.remove("active"));
+
+                document.getElementById("rapid").classList.remove("active");
+
+                document.getElementById("paused").style().animationPlayState =
+                    "paused";
+                document.getElementById("running").style().animationPlayState =
+                    "running";
+
+                document.getElementById("global-status").textContent =
+                    "Reset requested.";
+                inspect();
+            }
+
+            function replayAll() {
+                document
+                    .querySelectorAll(
+                        ".anim-basic, .anim-color, .anim-multistep, .anim-rotate, .anim-pulse, .anim-multiple",
+                    )
+                    .forEach((el) => {
+                        el.style().animation = "none";
+                        void el.offsetWidth;
+                        el.style().animation = "";
+                    });
+
+                document.getElementById("global-status").textContent =
+                    "Animation restart requested.";
+            }
+
+            function toggleAllTransitions() {
+                ["tr-basic", "tr-transform", "tr-delay", "tr-all"].forEach(
+                    toggle,
+                );
+            }
+
+            function inspect() {
+                const id = document.getElementById("inspect-target").value;
+                const el = document.getElementById(id);
+
+                if (!el) return;
+
+                const style = getComputedStyle(el);
+
+                document.getElementById("inspector").textContent =
+                    "Element: " +
+                    id +
+                    "\n" +
+                    "Opacity: " +
+                    style.opacity +
+                    "\n" +
+                    "Width: " +
+                    style.width +
+                    "\n" +
+                    "Height: " +
+                    style.height +
+                    "\n" +
+                    "Transform: " +
+                    style.transform +
+                    "\n" +
+                    "Background: " +
+                    style.backgroundColor +
+                    "\n" +
+                    "Transition: " +
+                    style.transition +
+                    "\n" +
+                    "Animation: " +
+                    style.animation +
+                    "\n" +
+                    "Play state: " +
+                    style.animationPlayState;
+            }
+
+            function toggleRapid() {
+                const el = document.getElementById("rapid");
+
+                for (let i = 0; i < 10; i++) {
+                    setTimeout(() => {
+                        el.classList.toggle("active");
+                    }, i * 100);
+                }
+            }
+
+            inspect();
+        </script>
+    </body>
+</html>

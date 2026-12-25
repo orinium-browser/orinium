@@ -22,6 +22,10 @@ pub type NodeId = u32;
 pub struct SnapNode {
     pub kind: HtmlNodeType,
     pub children: Vec<NodeId>,
+    /// Parent node id, or `None` for a snapshot root. Ancestor lookups (for
+    /// example the shadow-tree a node belongs to) are a short walk up this
+    /// link instead of a scan of the whole tree.
+    pub parent: Option<NodeId>,
     /// Stable id the JS runtime attaches to a node when it is first exposed to
     /// scripts. Zero means the node has never been exposed. Layout only builds
     /// snapshots from the real tree and leaves this zero.
@@ -30,6 +34,10 @@ pub struct SnapNode {
     /// was taken: the explicit state if the script set one, otherwise the
     /// `checked` content attribute (i.e. `defaultChecked`).
     pub checked: bool,
+    /// The live value of an input/textarea element, resolved when the snapshot
+    /// was taken: the `value` content attribute or the live property value if
+    /// the user/script mutated it.
+    pub value: Option<String>,
 }
 
 /// An owned snapshot of a DOM subtree.
@@ -40,6 +48,7 @@ pub struct SnapNode {
 pub struct DomSnapshot {
     nodes: Vec<SnapNode>,
     roots: Vec<NodeId>,
+    depth: usize,
 }
 
 impl DomSnapshot {
@@ -51,10 +60,11 @@ impl DomSnapshot {
     pub fn from_tree(
         root: &NodeRef<HtmlNodeType>,
     ) -> (Self, Vec<Weak<RefCell<TreeNode<HtmlNodeType>>>>) {
-        let mut snapshot = DomSnapshot::default();
-        let mut dom_refs: Vec<Weak<RefCell<TreeNode<HtmlNodeType>>>> = Vec::new();
-        let id = snapshot.walk(root, &mut dom_refs);
-        snapshot.roots.push(id);
+        let mut dom_refs = Vec::new();
+        let snapshot = Self::capture(root, |node| {
+            dom_refs.push(Rc::downgrade(node));
+            0
+        });
         (snapshot, dom_refs)
     }
 
@@ -65,34 +75,66 @@ impl DomSnapshot {
     /// round trip. Mirrored nodes that were never exposed to scripts carry
     /// [`SnapNode::dom_id`] zero.
     pub fn from_mirror(root: &NodeRef<HtmlNodeType>, dom_ids: &HashMap<usize, u64>) -> Self {
-        fn walk(
-            snapshot: &mut DomSnapshot,
-            node: &NodeRef<HtmlNodeType>,
-            dom_ids: &HashMap<usize, u64>,
-        ) -> NodeId {
-            let id = snapshot.nodes.len() as NodeId;
-            snapshot.nodes.push(SnapNode {
-                kind: node.borrow().value.clone(),
-                children: Vec::new(),
-                dom_id: dom_ids
-                    .get(&(Rc::as_ptr(node) as usize))
-                    .copied()
-                    .unwrap_or(0),
-                checked: crate::engine::html::parser::checkedness(node),
+        Self::capture(root, |node| {
+            dom_ids
+                .get(&(Rc::as_ptr(node) as usize))
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
+    // Push siblings in reverse to assign pre-order ids without using the
+    // thread stack. Both JS and layout must see the same ordering.
+    fn capture(
+        root: &NodeRef<HtmlNodeType>,
+        mut dom_id: impl FnMut(&NodeRef<HtmlNodeType>) -> u64,
+    ) -> Self {
+        let mut nodes: Vec<SnapNode> = Vec::new();
+        let mut depth = 0;
+        let mut pending = vec![(Rc::clone(root), None::<NodeId>, 1)];
+        while let Some((node, parent, level)) = pending.pop() {
+            depth = depth.max(level);
+            let id = nodes.len() as NodeId;
+            if let Some(parent) = parent {
+                nodes[parent as usize].children.push(id);
+            }
+            let borrowed = node.borrow();
+            nodes.push(SnapNode {
+                kind: borrowed.value.clone(),
+                children: Vec::with_capacity(borrowed.children().len()),
+                parent,
+                dom_id: dom_id(&node),
+                checked: crate::engine::html::parser::checkedness(&node),
+                value: borrowed.value.get_attr("value").map(str::to_owned),
             });
-            let children: Vec<NodeId> = node
-                .borrow()
-                .children()
-                .iter()
-                .map(|child| walk(snapshot, child, dom_ids))
-                .collect();
-            snapshot.nodes[id as usize].children = children;
-            id
+            pending.extend(
+                borrowed
+                    .children()
+                    .iter()
+                    .rev()
+                    .map(|child| (Rc::clone(child), Some(id), level + 1)),
+            );
         }
-        let mut snapshot = DomSnapshot::default();
-        let id = walk(&mut snapshot, root, dom_ids);
-        snapshot.roots.push(id);
-        snapshot
+        Self {
+            nodes,
+            roots: vec![0],
+            depth,
+        }
+    }
+
+    /// The external layout engine and its tree fixups recurse through boxes.
+    /// Only switch stacks for deeply nested pages, on both layout threads.
+    pub(crate) fn with_layout_stack<T>(&self, f: impl FnOnce() -> T) -> T {
+        if self.depth <= 64 {
+            return f();
+        }
+        let bytes_per_level = if cfg!(debug_assertions) {
+            128 * 1024
+        } else {
+            32 * 1024
+        };
+        let stack = self.depth.min(4096) * bytes_per_level;
+        stacker::maybe_grow(stack, stack, f)
     }
 
     /// Rebuilds a live DOM tree from the snapshot.
@@ -101,50 +143,24 @@ impl DomSnapshot {
     /// [`SnapNode::dom_id`] with the freshly built node, so the caller can
     /// re-register the JS runtime's node references after committing.
     pub fn into_tree(&self) -> (DomTree, HashMap<usize, u64>) {
-        fn build(id: NodeId, snapshot: &DomSnapshot) -> NodeRef<HtmlNodeType> {
-            let node = TreeNode::new(snapshot.nodes[id as usize].kind.clone());
-            for &child in &snapshot.nodes[id as usize].children {
-                let child_node = build(child, snapshot);
-                TreeNode::add_child(&node, child_node);
-            }
-            node
-        }
-
-        let root = build(self.roots[0], self);
-        let tree = DomTree::from_root(root);
+        // Parents precede their children, so attach and register each node
+        // during the same pass over the arena.
+        let mut nodes = Vec::with_capacity(self.nodes.len());
         let mut dom_ids = HashMap::new();
-        let mut index = 0usize;
-        tree.traverse(|node| {
-            let dom_id = self.nodes[index].dom_id;
-            if dom_id != 0 {
-                dom_ids.insert(Rc::as_ptr(node) as usize, dom_id);
+        for snap in &self.nodes {
+            let node = TreeNode::new(snap.kind.clone());
+            if let Some(parent) = snap.parent {
+                TreeNode::add_child(&nodes[parent as usize], Rc::clone(&node));
             }
-            index += 1;
-        });
-        (tree, dom_ids)
-    }
-
-    fn walk(
-        &mut self,
-        node: &NodeRef<HtmlNodeType>,
-        dom_refs: &mut Vec<Weak<RefCell<TreeNode<HtmlNodeType>>>>,
-    ) -> NodeId {
-        let id = self.nodes.len() as NodeId;
-        self.nodes.push(SnapNode {
-            kind: node.borrow().value.clone(),
-            children: Vec::new(),
-            dom_id: 0,
-            checked: crate::engine::html::parser::checkedness(node),
-        });
-        dom_refs.push(Rc::downgrade(node));
-        let children: Vec<NodeId> = node
-            .borrow()
-            .children()
-            .iter()
-            .map(|child| self.walk(child, dom_refs))
-            .collect();
-        self.nodes[id as usize].children = children;
-        id
+            if snap.dom_id != 0 {
+                dom_ids.insert(Rc::as_ptr(&node) as usize, snap.dom_id);
+            }
+            nodes.push(node);
+        }
+        (
+            DomTree::from_root(nodes.swap_remove(self.roots[0] as usize)),
+            dom_ids,
+        )
     }
 
     /// Root node ids (always a single root in practice).
@@ -165,6 +181,11 @@ impl DomSnapshot {
     /// Child ids of the node with the given id.
     pub fn children(&self, id: NodeId) -> &[NodeId] {
         &self.nodes[id as usize].children
+    }
+
+    /// Parent id of the node, or `None` for a snapshot root.
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id as usize].parent
     }
 
     /// Concatenated text content of a node, including descendants.
@@ -284,6 +305,25 @@ mod tests {
             Some("body")
         );
         assert_eq!(rebuilt.version(), 0);
+    }
+
+    #[test]
+    fn deep_dom_round_trips_without_recursive_traversal() {
+        let depth = 2048;
+        let dom = tree(&"<div>".repeat(depth));
+        let mirror = DomSnapshot::from_mirror(&dom.root, &HashMap::new());
+        assert!(mirror.depth >= depth);
+        let (rebuilt, _) = mirror.into_tree();
+        let (layout, refs) = DomSnapshot::from_tree(&rebuilt.root);
+        assert_eq!(refs.len(), mirror.nodes().len());
+        assert_eq!(layout.nodes().len(), refs.len());
+        let mut count = 0;
+        rebuilt.traverse(|node| {
+            if node.borrow().value.tag_name() == Some("div") {
+                count += 1;
+            }
+        });
+        assert_eq!(count, depth);
     }
 
     #[test]

@@ -62,9 +62,8 @@ fn vertical_padding_border(style: &Style) -> f32 {
 /// place.
 ///
 /// The content-box resolution itself is delegated to ui_layout's
-/// [`ui_layout::resolve_custom_box_size`]; the effective aspect ratio prefers
-/// the CSS `aspect-ratio` and falls back to the node's intrinsic ratio when
-/// [`CustomNode::preserves_intrinsic_aspect_ratio`] is set.
+/// [`ui_layout::resolve_custom_box_size`] with the preferred CSS ratio or
+/// the node's intrinsic ratio when the element is auto-sized.
 pub(crate) fn resolve_border_box_size(
     node: &dyn CustomNode,
     style: &Style,
@@ -74,27 +73,50 @@ pub(crate) fn resolve_border_box_size(
     viewport_height: f32,
 ) -> ContentSize {
     let intrinsic = node.intrinsic_size();
-    let aspect_ratio = {
-        if node.preserves_intrinsic_aspect_ratio()
-            && intrinsic.width > 0.0
-            && intrinsic.height > 0.0
-        {
-            Some(intrinsic.width / intrinsic.height)
-        } else {
-            None
-        }
+    let aspect_ratio = if let Some(ratio) = style.aspect_ratio {
+        Some(ratio.get())
+    } else if node.preserves_intrinsic_aspect_ratio() {
+        intrinsic.aspect_ratio()
+    } else {
+        None
     };
 
-    let (content_width, content_height) = ui_layout::resolve_custom_box_size(
-        style,
-        intrinsic.width,
-        intrinsic.height,
-        aspect_ratio,
-        containing_width,
-        containing_height,
-        viewport_width,
-        viewport_height,
-    );
+    // ui_layout projects both axes onto a single height interval. CSS 2.1
+    // §10.4 allows that interval to be empty: a minimum wins over a maximum
+    // on the same axis, and opposing axis constraints can break the ratio.
+    let resolve = |length: &ui_layout::LengthOrAuto, basis| {
+        length.resolve_with(basis, viewport_width, viewport_height)
+    };
+    let size = &style.size;
+    let mut conflicting_size = None;
+    if let Some(ratio) = aspect_ratio.filter(|r| r.is_finite() && *r > 0.0)
+        && (resolve(&size.width, containing_width).is_none()
+            || resolve(&size.height, containing_height).is_none())
+    {
+        let min_w = resolve(&size.min_width, containing_width).unwrap_or(0.0);
+        let min_h = resolve(&size.min_height, containing_height).unwrap_or(0.0);
+        let max_w = resolve(&size.max_width, containing_width).unwrap_or(f32::INFINITY);
+        let max_h = resolve(&size.max_height, containing_height).unwrap_or(f32::INFINITY);
+        let lower = min_h.max(min_w / ratio).max(0.0);
+        if lower > max_h.min(max_w / ratio) {
+            conflicting_size = Some((
+                (lower * ratio).min(max_w).max(min_w),
+                lower.min(max_h).max(min_h),
+            ));
+        }
+    }
+    let (content_width, content_height) = conflicting_size.unwrap_or_else(|| {
+        ui_layout::resolve_custom_box_size(
+            style,
+            intrinsic.width,
+            intrinsic.height,
+            aspect_ratio,
+            containing_width,
+            containing_height,
+            viewport_width,
+            viewport_height,
+        )
+    });
 
     ContentSize {
         width: content_width + horizontal_padding_border(style),
@@ -283,6 +305,52 @@ mod tests {
                 border_bottom: Length::Px(2.0),
                 ..Default::default()
             },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve(&node, &style),
+            ContentSize {
+                width: 120.0,
+                height: 60.0
+            }
+        );
+    }
+
+    #[test]
+    fn incompatible_ratio_constraints_respect_both_axes() {
+        let node = TestNode {
+            width: 200.0,
+            height: 100.0,
+            aspect: true,
+        };
+        let px = |v| LengthOrAuto::Length(Length::Px(v));
+        let mut style = Style::default();
+        style.size.min_height = px(30.0);
+        style.size.max_width = px(20.0);
+        assert_eq!(
+            resolve(&node, &style),
+            ContentSize {
+                width: 20.0,
+                height: 30.0
+            }
+        );
+
+        style.size = ui_layout::SizeStyle {
+            min_width: px(120.0),
+            max_height: px(10.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve(&node, &style),
+            ContentSize {
+                width: 120.0,
+                height: 10.0
+            }
+        );
+
+        style.size = ui_layout::SizeStyle {
+            min_width: px(120.0),
+            max_width: px(90.0),
             ..Default::default()
         };
         assert_eq!(

@@ -42,6 +42,8 @@ pub enum ChromeAction {
         method: String,
         params: String,
     },
+    /// Inspect the element at the given inspector-facing DOM id.
+    InspectElement { dom_id: u64 },
 }
 
 /// The outcome of dispatching a pointer event to the chrome.
@@ -90,7 +92,10 @@ pub trait Chrome: std::fmt::Debug {
         &mut self,
         kind: FetchKind,
         url: Url,
+        origin: crate::engine::origin::Origin,
+        permissions: crate::engine::permissions::Permissions,
         response: Result<BrowserResponse, BrowserNetworkError>,
+        generation: u64,
     );
 
     /// Reflects the active tab's URL, if the chrome shows one.
@@ -126,6 +131,9 @@ pub trait Chrome: std::fmt::Debug {
     /// Dispatches a key event while the chrome owns text input.
     fn key_event(&mut self, event: &KeyEvent, ctrl: bool) -> ChromeAction;
 
+    /// Pastes `text` into the chrome's focused text field (e.g. address bar).
+    fn paste(&mut self, text: &str) -> ChromeAction;
+
     /// Dispatches an IME event while the chrome owns text input.
     fn ime_event(&mut self, event: &Ime) -> ChromeAction;
 
@@ -134,6 +142,9 @@ pub trait Chrome: std::fmt::Debug {
     /// Drops any text-input focus held by the chrome (e.g. the user clicked the
     /// page).
     fn blur(&mut self);
+
+    /// Opens the DevTools debug pane so the user can inspect the page.
+    fn open_devtools(&mut self);
 
     /// Whether the chrome changed its visual state since the last check.
     ///

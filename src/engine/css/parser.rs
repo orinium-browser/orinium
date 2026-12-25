@@ -18,10 +18,10 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::engine::css::values::CssIdent;
+use crate::engine::css::values::ValueSeparator;
 
 use super::tokenizer::{Token, Tokenizer};
-use super::values::{CssValue, Unit};
+use super::values::{CssValue, SeparatedCssValues, Unit};
 
 /// Node kinds used in the CSS syntax tree.
 ///
@@ -46,26 +46,42 @@ pub enum CssNodeType {
         params: AtQuery,
     },
 
+    /// `@keyframes` rule with parsed keyframe stops.
+    Keyframes {
+        name: String,
+        stops: Vec<KeyframeStop>,
+    },
+
     /// Declaration inside a rule block (e.g. `color: red`)
     Declaration {
         /// Property name
         name: String,
-
-        value: CssValue,
+        value: SeparatedCssValues,
     },
 }
+
+/// A parsed keyframe stop inside `@keyframes`.
+#[derive(Debug, Clone)]
+pub struct KeyframeStop {
+    pub selectors: Vec<KeyframeSelector>,
+    pub declarations: Vec<(String, SeparatedCssValues)>,
+}
+
+/// A selector/offset for a keyframe stop (e.g. `0%`, `100%`, `from`, `to`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframeSelector(pub CssValue);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AtQuery {
     Keyword(String), // screen, and, not
     Condition {
-        name: String,    // max-width
-        value: CssValue, // 600px
+        name: String,              // max-width
+        value: SeparatedCssValues, // 600px
     },
     Range {
-        left: Option<(CssValue, RangeOperator)>,
+        left: Option<(SeparatedCssValues, RangeOperator)>,
         name: String,
-        right: Option<(RangeOperator, CssValue)>,
+        right: Option<(RangeOperator, SeparatedCssValues)>,
     },
     Group(Vec<AtQuery>), // ( ... )
 }
@@ -341,7 +357,7 @@ impl ComplexSelector {
 }
 
 /// Parse the integer `An+B` grammar used by structural pseudo-classes.
-fn parse_an_plus_b(tokens: &[Token<'_>]) -> Option<(i32, i32)> {
+fn parse_an_plus_b(tokens: &[Token]) -> Option<(i32, i32)> {
     let mut expression = String::new();
     for token in tokens {
         match token {
@@ -386,9 +402,9 @@ fn parse_an_plus_b(tokens: &[Token<'_>]) -> Option<(i32, i32)> {
 
 /// CSS parser consuming tokens and producing syntax structures.
 #[derive(Clone)]
-pub struct Parser<'a> {
+pub struct Parser {
     /// Source of tokens produced by the tokenizer
-    tokenizer: Tokenizer<'a>,
+    tokenizer: Tokenizer,
 
     /// Used to detect the start and end of rule blocks (`{}`).
     brace_depth: usize,
@@ -396,7 +412,7 @@ pub struct Parser<'a> {
     /// Lookahead token (optional)
     ///
     /// Parser may need to peek the next token without consuming it.
-    lookahead: VecDeque<Token<'a>>,
+    lookahead: VecDeque<Token>,
 }
 
 /// Parser error kinds
@@ -458,9 +474,78 @@ impl std::error::Error for ParserError {}
 /// Result type for parser functions
 pub type ParseResult<T> = Result<T, ParserError>;
 
-impl<'a> Parser<'a> {
+/// Accumulates parsed selector parts and builds complex selectors.
+///
+/// Parts are collected left-to-right while parsing and reversed when a
+/// complex selector is finished, because [`ComplexSelector`] stores parts
+/// from right to left.
+#[derive(Default)]
+struct SelectorListBuilder {
+    selectors: Vec<ComplexSelector>,
+    parts: Vec<SelectorPart>,
+    current_selector: Option<Selector>,
+    current_combinator: Option<Combinator>,
+}
+
+impl SelectorListBuilder {
+    fn current_selector_mut(&mut self) -> &mut Selector {
+        self.current_selector.get_or_insert_with(|| Selector {
+            is_nesting: false,
+            tag: None,
+            id: None,
+            classes: Vec::new(),
+            attributes: Vec::new(),
+            pseudo_classes: Vec::new(),
+            pseudo_element: None,
+        })
+    }
+
+    fn flush_current_selector(&mut self) {
+        if let Some(selector) = self.current_selector.take() {
+            self.parts.push(SelectorPart {
+                selector,
+                combinator: self.current_combinator.take(),
+            });
+        }
+    }
+
+    fn push_combinator(&mut self, combinator: Combinator) {
+        self.flush_current_selector();
+        self.current_combinator = Some(combinator);
+    }
+
+    fn consume_whitespace_combinator(&mut self) {
+        self.flush_current_selector();
+        if self.current_combinator.is_none() {
+            self.current_combinator = Some(Combinator::Descendant);
+        }
+    }
+
+    fn finish_complex_selector(&mut self) {
+        self.flush_current_selector();
+        if !self.parts.is_empty() {
+            self.parts.reverse();
+            self.selectors.push(ComplexSelector {
+                parts: std::mem::take(&mut self.parts),
+            });
+        }
+    }
+
+    /// Finish the current item at a comma, including an empty selector when
+    /// the list starts with or repeats a comma.
+    fn finish_comma_item(&mut self) {
+        self.flush_current_selector();
+        self.parts.reverse();
+        self.selectors.push(ComplexSelector {
+            parts: std::mem::take(&mut self.parts),
+        });
+        self.current_combinator = None;
+    }
+}
+
+impl Parser {
     /// Create a new CSS parser from a source string.
-    pub fn new(input: &'a str) -> Self {
+    pub fn new(input: &str) -> Self {
         Self {
             tokenizer: Tokenizer::new(input),
             brace_depth: 0,
@@ -475,13 +560,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn peek_next_token(&mut self, cursor_size: usize) -> &Token<'a> {
+    fn peek_next_token(&mut self, cursor_size: usize) -> &Token {
         self.ensure_lookahead(cursor_size);
         &self.lookahead[cursor_size]
     }
 
     /// Peek at the next token without consuming it.
-    fn peek_token(&mut self) -> &Token<'a> {
+    fn peek_token(&mut self) -> &Token {
         self.peek_next_token(0)
     }
 
@@ -494,7 +579,7 @@ impl<'a> Parser<'a> {
         self.parse_declaration_and_nested_rule_list()
     }
 
-    fn consume_token(&mut self) -> Token<'a> {
+    fn consume_token(&mut self) -> Token {
         if let Some(tok) = self.lookahead.pop_front() {
             tok
         } else {
@@ -634,7 +719,7 @@ impl<'a> Parser<'a> {
     fn parse_at_rule(&mut self) -> ParseResult<CssNode> {
         // 1. consume '@' token
         let at_name = if let Token::AtKeyword(name) = self.consume_token() {
-            name.into_owned()
+            name
         } else {
             return Err(ParserError {
                 kind: ParserErrorKind::UnexpectedToken {
@@ -672,6 +757,37 @@ impl<'a> Parser<'a> {
         })?;
 
         // 4. Block vs semicolon
+        if at_name.eq_ignore_ascii_case("keyframes") {
+            if self.peek_token() != &Token::Delim('{') {
+                // Consume optional semicolon for malformed cases.
+                if self.peek_token() == &Token::Delim(';') {
+                    self.consume_token();
+                }
+                let name = Self::at_rule_name_from_params(&params).unwrap_or_default();
+                return Ok(CssNode {
+                    node: CssNodeType::Keyframes {
+                        name,
+                        stops: vec![],
+                    },
+                    children: vec![],
+                });
+            }
+            self.consume_token(); // '{'
+            self.brace_depth += 1;
+            let stops = self
+                .parse_keyframes_block()
+                .map_err(|e| e.with_context("parse_at_rule: failed to parse @keyframes block"))?;
+            if self.peek_token() == &Token::Delim('}') {
+                self.consume_token();
+                self.brace_depth = self.brace_depth.saturating_sub(1);
+            }
+            let name = Self::at_rule_name_from_params(&params).unwrap_or_default();
+            return Ok(CssNode {
+                node: CssNodeType::Keyframes { name, stops },
+                children: vec![],
+            });
+        }
+
         let children = if self.peek_token() == &Token::Delim('{') {
             self.consume_token();
             self.brace_depth += 1;
@@ -760,13 +876,127 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_at_query(tokens: Vec<Token<'_>>) -> ParseResult<AtQuery> {
+    fn at_rule_name_from_params(params: &AtQuery) -> Option<String> {
+        fn from_query(query: &AtQuery) -> Option<String> {
+            match query {
+                AtQuery::Keyword(name) => Some(name.clone()),
+                AtQuery::Group(items) => items.iter().find_map(from_query),
+                _ => None,
+            }
+        }
+        from_query(params)
+    }
+
+    fn parse_keyframes_block(&mut self) -> ParseResult<Vec<KeyframeStop>> {
+        let mut stops = Vec::new();
+        while self.peek_token() != &Token::Delim('}') {
+            match self.peek_token() {
+                Token::EOF => {
+                    return Err(ParserError {
+                        kind: ParserErrorKind::UnexpectedEOF,
+                        context: vec!["parse_keyframes_block".into()],
+                    });
+                }
+                Token::Whitespace | Token::Comment(_) => {
+                    self.consume_token();
+                }
+                _ => {
+                    // Parse selector list until '{'
+                    let mut selectors: Vec<KeyframeSelector> = Vec::new();
+                    loop {
+                        match self.peek_token() {
+                            Token::Delim('{') | Token::EOF | Token::Delim('}') => break,
+                            Token::Whitespace | Token::Comment(_) => {
+                                self.consume_token();
+                            }
+                            Token::Delim(',') => {
+                                self.consume_token();
+                            }
+                            Token::Ident(name) => {
+                                selectors
+                                    .push(KeyframeSelector(CssValue::Keyword(name.clone().into())));
+                                self.consume_token();
+                            }
+                            Token::Number(n) => {
+                                let n = *n;
+                                self.consume_token();
+                                // accept bare number as percentage-like offset (treat as %)
+                                selectors
+                                    .push(KeyframeSelector(CssValue::Length(n, Unit::Percent)));
+                            }
+                            Token::Dimension(n, unit) => {
+                                let value = if unit == "%" {
+                                    CssValue::Length(*n, Unit::Percent)
+                                } else {
+                                    CssValue::Length(
+                                        *n,
+                                        match unit.as_str() {
+                                            "px" => Unit::Px,
+                                            _ => Unit::Unknown,
+                                        },
+                                    )
+                                };
+                                selectors.push(KeyframeSelector(value));
+                                self.consume_token();
+                            }
+                            _ => {
+                                self.consume_token();
+                            }
+                        }
+                    }
+                    if self.peek_token() != &Token::Delim('{') {
+                        // Recovery: skip unexpected token
+                        if self.peek_token() != &Token::EOF
+                            && self.peek_token() != &Token::Delim('}')
+                        {
+                            self.consume_token();
+                        }
+                        continue;
+                    }
+                    self.consume_token(); // '{'
+                    self.brace_depth += 1;
+                    let declaration_nodes =
+                        self.parse_declaration_and_nested_rule_list().map_err(|e| {
+                            e.with_context(
+                                "parse_keyframes_block: failed to parse stop declarations",
+                            )
+                        })?;
+                    if self.peek_token() == &Token::Delim('}') {
+                        self.consume_token();
+                        self.brace_depth = self.brace_depth.saturating_sub(1);
+                    }
+                    if !selectors.is_empty() {
+                        let mut declarations = Vec::new();
+                        for node in declaration_nodes {
+                            if let CssNodeType::Declaration { name, value } = node.node {
+                                let (value, important) = extract_important(&value);
+
+                                // In accordance with the CSS specification,
+                                // declarations with an `!important` flag
+                                // set within keyframes are ignored.
+                                if !important {
+                                    declarations.push((name, value));
+                                }
+                            }
+                        }
+                        stops.push(KeyframeStop {
+                            selectors,
+                            declarations,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(stops)
+    }
+
+    fn parse_at_query(tokens: Vec<Token>) -> ParseResult<AtQuery> {
         let mut cursor = 0;
         let items = Self::parse_at_query_list(&tokens, &mut cursor)?;
         Ok(AtQuery::Group(items))
     }
 
-    fn parse_at_query_list(tokens: &[Token<'_>], cursor: &mut usize) -> ParseResult<Vec<AtQuery>> {
+    fn parse_at_query_list(tokens: &[Token], cursor: &mut usize) -> ParseResult<Vec<AtQuery>> {
         let mut items = Vec::new();
 
         while *cursor < tokens.len() {
@@ -804,7 +1034,7 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
-    fn parse_at_query_item(tokens: &[Token<'_>], cursor: &mut usize) -> ParseResult<AtQuery> {
+    fn parse_at_query_item(tokens: &[Token], cursor: &mut usize) -> ParseResult<AtQuery> {
         let start = *cursor;
 
         // Try a range beginning with a media feature.
@@ -815,7 +1045,7 @@ impl<'a> Parser<'a> {
         *cursor = start;
 
         let name = match &tokens[*cursor] {
-            Token::Ident(s) => s.clone().into_owned(),
+            Token::Ident(s) => s.clone(),
             _ => {
                 return Err(ParserError {
                     kind: ParserErrorKind::UnexpectedToken {
@@ -844,10 +1074,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_at_query_range(
-        tokens: &[Token<'_>],
-        cursor: &mut usize,
-    ) -> ParseResult<Option<AtQuery>> {
+    fn parse_at_query_range(tokens: &[Token], cursor: &mut usize) -> ParseResult<Option<AtQuery>> {
         let start = *cursor;
 
         // `width <= 1044px`
@@ -861,7 +1088,7 @@ impl<'a> Parser<'a> {
                 if let Some(value) = Self::try_parse_at_query_value(tokens, cursor)? {
                     return Ok(Some(AtQuery::Range {
                         left: None,
-                        name: name.into_owned(),
+                        name,
                         right: Some((operator, value)),
                     }));
                 }
@@ -885,7 +1112,7 @@ impl<'a> Parser<'a> {
         Self::skip_at_query_whitespace(tokens, cursor);
 
         let name = match tokens.get(*cursor) {
-            Some(Token::Ident(name)) => name.clone().into_owned(),
+            Some(Token::Ident(name)) => name.clone(),
             _ => {
                 *cursor = start;
                 return Ok(None);
@@ -916,7 +1143,7 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn parse_range_operator(tokens: &[Token<'_>], cursor: &mut usize) -> Option<RangeOperator> {
+    fn parse_range_operator(tokens: &[Token], cursor: &mut usize) -> Option<RangeOperator> {
         match tokens.get(*cursor) {
             Some(Token::Delim('<')) => {
                 if matches!(tokens.get(*cursor + 1), Some(Token::Delim('='))) {
@@ -947,7 +1174,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn skip_at_query_whitespace(tokens: &[Token<'_>], cursor: &mut usize) {
+    fn skip_at_query_whitespace(tokens: &[Token], cursor: &mut usize) {
         while matches!(
             tokens.get(*cursor),
             Some(Token::Whitespace | Token::Comment(_))
@@ -957,9 +1184,9 @@ impl<'a> Parser<'a> {
     }
 
     fn try_parse_at_query_value(
-        tokens: &[Token<'_>],
+        tokens: &[Token],
         cursor: &mut usize,
-    ) -> ParseResult<Option<CssValue>> {
+    ) -> ParseResult<Option<SeparatedCssValues>> {
         let start = *cursor;
 
         match tokens.get(*cursor) {
@@ -977,7 +1204,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_at_query_value(tokens: &[Token<'_>], cursor: &mut usize) -> ParseResult<CssValue> {
+    fn parse_at_query_value(
+        tokens: &[Token],
+        cursor: &mut usize,
+    ) -> ParseResult<SeparatedCssValues> {
         let mut buf = Vec::new();
         let mut paren_depth = 0;
 
@@ -1001,7 +1231,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Self::parse_tokens_to_css_value(buf)
+        Self::parse_tokens_to_separated_values(buf)
     }
 
     /// Parse a qualified rule (e.g., `div { color: red; }`).
@@ -1073,363 +1303,73 @@ impl<'a> Parser<'a> {
     /// Parse a selector list up to a rule block or a functional pseudo-class
     /// closing delimiter.
     fn parse_selector_list_until(&mut self, terminator: Option<char>) -> Vec<ComplexSelector> {
-        let mut selectors = vec![];
-        let mut parts = vec![];
-
-        let mut current_selector: Option<Selector> = None;
-        let mut current_combinator: Option<Combinator> = None;
+        let mut builder = SelectorListBuilder::default();
 
         loop {
             let token = self.peek_token().clone();
             match token {
                 Token::Ident(name) => {
-                    let sel = current_selector.get_or_insert_with(|| Selector {
-                        is_nesting: false,
-                        tag: None,
-                        id: None,
-                        classes: vec![],
-                        attributes: vec![],
-                        pseudo_classes: vec![],
-                        pseudo_element: None,
-                    });
-
-                    if sel.tag.is_none() {
-                        sel.tag = Some(name.into_owned());
+                    let selector = builder.current_selector_mut();
+                    if selector.tag.is_none() {
+                        selector.tag = Some(name);
                     }
-
                     self.consume_token();
                 }
 
                 Token::Hash(id) => {
-                    let sel = current_selector.get_or_insert_with(|| Selector {
-                        is_nesting: false,
-                        tag: None,
-                        id: None,
-                        classes: vec![],
-                        attributes: vec![],
-                        pseudo_classes: vec![],
-                        pseudo_element: None,
-                    });
-                    sel.id = Some(id.into_owned());
+                    builder.current_selector_mut().id = Some(id);
                     self.consume_token();
                 }
 
-                Token::Delim('.') => {
-                    self.consume_token();
-                    if let Token::Ident(class) = self.consume_token() {
-                        let sel = current_selector.get_or_insert_with(|| Selector {
-                            is_nesting: false,
-                            tag: None,
-                            id: None,
-                            classes: vec![],
-                            attributes: vec![],
-                            pseudo_classes: vec![],
-                            pseudo_element: None,
-                        });
-                        sel.classes.push(class.into_owned());
-                    }
-                }
+                Token::Delim('.') => self.parse_class_selector(&mut builder),
 
-                Token::Delim(':') => {
-                    self.consume_token();
-                    if self.peek_token() == &Token::Delim(':') {
-                        // pseudo-element
-                        self.consume_token();
-                        if let Token::Ident(name) = self.consume_token() {
-                            let sel = current_selector.get_or_insert_with(|| Selector {
-                                is_nesting: false,
-                                tag: None,
-                                id: None,
-                                classes: vec![],
-                                attributes: vec![],
-                                pseudo_classes: vec![],
-                                pseudo_element: None,
-                            });
-                            sel.pseudo_element = Some(name.into_owned());
-                        }
-                    } else {
-                        let pseudo_class = match self.consume_token() {
-                            Token::Ident(name)
-                                // Legacy single-colon pseudo-element syntax
-                                // (`:before`, `:after`) — normalized to the
-                                // pseudo-element field.
-                                if matches!(
-                                    name.to_ascii_lowercase().as_str(),
-                                    "before" | "after" | "first-line" | "first-letter"
-                                ) =>
-                            {
-                                let sel = current_selector.get_or_insert_with(|| Selector {
-                                    is_nesting: false,
-                                    tag: None,
-                                    id: None,
-                                    classes: vec![],
-                                    attributes: vec![],
-                                    pseudo_classes: vec![],
-                                    pseudo_element: None,
-                                });
-                                sel.pseudo_element = Some(name.into_owned());
-                                continue;
-                            }
-                            Token::Ident(name) => Some(PseudoClass::Simple(name.into_owned())),
-                            Token::Function(name) => {
-                                if self.peek_token() == &Token::Delim('(') {
-                                    self.consume_token();
-                                }
-                                let lower_name = name.to_ascii_lowercase();
-                                let pseudo = match lower_name.as_str() {
-                                    "is" | "where" | "not" => PseudoClass::SelectorList {
-                                        name: lower_name,
-                                        selectors: self.parse_selector_list_until(Some(')')),
-                                    },
-                                    "lang" => {
-                                        let mut language = String::new();
-                                        // A language tag is a single ident, but
-                                        // tolerate whitespace so
-                                        // `:lang( en )` still parses.
-                                        while let Token::Ident(part) = self.peek_token().clone() {
-                                            self.consume_token();
-                                            if !language.is_empty() {
-                                                language.push('-');
-                                            }
-                                            language.push_str(&part);
-                                        }
-                                        PseudoClass::Lang(language)
-                                    }
-                                    "nth-child" | "nth-last-child" | "nth-of-type"
-                                    | "nth-last-of-type" => {
-                                        let tokens = self.consume_until_closing_parenthesis();
-                                        let (a, b) =
-                                            parse_an_plus_b(&tokens).unwrap_or((0, i32::MIN));
-                                        PseudoClass::Nth {
-                                            name: lower_name,
-                                            a,
-                                            b,
-                                        }
-                                    }
-                                    _ => {
-                                        self.consume_until_closing_parenthesis();
-                                        PseudoClass::SelectorList {
-                                            name: lower_name,
-                                            selectors: Vec::new(),
-                                        }
-                                    }
-                                };
-                                if self.peek_token() == &Token::Delim(')') {
-                                    self.consume_token();
-                                }
-                                Some(pseudo)
-                            }
-                            _ => None,
-                        };
-                        if let Some(pseudo_class) = pseudo_class {
-                            let sel = current_selector.get_or_insert_with(|| Selector {
-                                is_nesting: false,
-                                tag: None,
-                                id: None,
-                                classes: vec![],
-                                attributes: vec![],
-                                pseudo_classes: vec![],
-                                pseudo_element: None,
-                            });
-                            sel.pseudo_classes.push(pseudo_class);
-                        }
-                    }
-                }
+                Token::Delim(':') => self.parse_pseudo_selector(&mut builder),
 
-                Token::Delim('[') => {
-                    self.consume_token();
-                    while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
-                        self.consume_token();
-                    }
-
-                    let name = match self.consume_token() {
-                        Token::Ident(name) => name.into_owned(),
-                        _ => continue,
-                    };
-
-                    while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
-                        self.consume_token();
-                    }
-
-                    let operator = match self.peek_token() {
-                        Token::Delim('=') => {
-                            self.consume_token();
-                            AttributeSelectorOperator::Equals
-                        }
-                        Token::Delim('~')
-                        | Token::Delim('|')
-                        | Token::Delim('^')
-                        | Token::Delim('$')
-                        | Token::Delim('*') => {
-                            let operator = match self.consume_token() {
-                                Token::Delim(c) => c,
-                                _ => unreachable!(),
-                            };
-
-                            if self.peek_token() != &Token::Delim('=') {
-                                continue;
-                            }
-                            self.consume_token();
-
-                            match operator {
-                                '~' => AttributeSelectorOperator::Includes,
-                                '|' => AttributeSelectorOperator::DashMatch,
-                                '^' => AttributeSelectorOperator::Prefix,
-                                '$' => AttributeSelectorOperator::Suffix,
-                                '*' => AttributeSelectorOperator::Substring,
-                                _ => unreachable!(),
-                            }
-                        }
-                        _ => AttributeSelectorOperator::Exists,
-                    };
-
-                    let value = if operator == AttributeSelectorOperator::Exists {
-                        None
-                    } else {
-                        while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
-                            self.consume_token();
-                        }
-
-                        match self.consume_token() {
-                            Token::Ident(value) | Token::String(value) => Some(value.into_owned()),
-                            _ => continue,
-                        }
-                    };
-
-                    while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
-                        self.consume_token();
-                    }
-                    if self.peek_token() == &Token::Delim(']') {
-                        self.consume_token();
-                        let sel = current_selector.get_or_insert_with(|| Selector {
-                            is_nesting: false,
-                            tag: None,
-                            id: None,
-                            classes: vec![],
-                            attributes: vec![],
-                            pseudo_classes: vec![],
-                            pseudo_element: None,
-                        });
-                        sel.attributes.push(AttributeSelector {
-                            name,
-                            operator,
-                            value,
-                        });
-                    }
-                }
+                Token::Delim('[') => self.parse_attribute_selector(&mut builder),
 
                 Token::Whitespace | Token::Comment(_) => {
-                    // descendant combinator
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    if current_combinator.is_none() {
-                        current_combinator = Some(Combinator::Descendant);
-                    }
+                    builder.consume_whitespace_combinator();
                     self.consume_token();
                 }
 
                 Token::Delim('>') => {
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    current_combinator = Some(Combinator::Child);
+                    builder.push_combinator(Combinator::Child);
                     self.consume_token();
                 }
 
                 Token::Delim('+') | Token::Delim('~') => {
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    current_combinator = Some(if token == Token::Delim('+') {
+                    let combinator = if token == Token::Delim('+') {
                         Combinator::NextSibling
                     } else {
                         Combinator::SubsequentSibling
-                    });
+                    };
+                    builder.push_combinator(combinator);
                     self.consume_token();
                 }
 
                 Token::Delim('*') => {
-                    current_selector.get_or_insert_with(|| Selector {
-                        is_nesting: false,
-                        tag: None,
-                        id: None,
-                        classes: vec![],
-                        attributes: vec![],
-                        pseudo_classes: vec![],
-                        pseudo_element: None,
-                    });
+                    builder.current_selector_mut();
                     self.consume_token();
                 }
 
                 Token::Delim('&') => {
-                    let sel = current_selector.get_or_insert_with(|| Selector {
-                        is_nesting: false,
-                        tag: None,
-                        id: None,
-                        classes: vec![],
-                        attributes: vec![],
-                        pseudo_classes: vec![],
-                        pseudo_element: None,
-                    });
-                    sel.is_nesting = true;
+                    builder.current_selector_mut().is_nesting = true;
                     self.consume_token();
                 }
 
                 Token::Delim(',') => {
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    parts.reverse();
-                    selectors.push(ComplexSelector {
-                        parts: parts.clone(),
-                    });
-                    parts.clear();
-                    current_combinator = None;
+                    builder.finish_comma_item();
                     self.consume_token();
-
-                    while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
-                        self.consume_token();
-                    }
+                    self.skip_whitespace_and_comments();
                 }
 
                 Token::Delim(')') if terminator == Some(')') => {
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    if !parts.is_empty() {
-                        parts.reverse();
-                        selectors.push(ComplexSelector { parts });
-                    }
+                    builder.finish_complex_selector();
                     break;
                 }
 
                 Token::Delim('{') | Token::EOF => {
-                    if let Some(sel) = current_selector.take() {
-                        parts.push(SelectorPart {
-                            selector: sel,
-                            combinator: current_combinator.take(),
-                        });
-                    }
-                    if !parts.is_empty() {
-                        parts.reverse();
-                        selectors.push(ComplexSelector { parts });
-                    }
+                    builder.finish_complex_selector();
                     break;
                 }
 
@@ -1444,11 +1384,247 @@ impl<'a> Parser<'a> {
             }
         }
 
-        selectors
+        builder.selectors
+    }
+
+    fn parse_class_selector(&mut self, builder: &mut SelectorListBuilder) {
+        self.consume_token(); // '.'
+        if let Token::Ident(class) = self.consume_token() {
+            builder.current_selector_mut().classes.push(class);
+        }
+    }
+
+    fn parse_pseudo_selector(&mut self, builder: &mut SelectorListBuilder) {
+        self.consume_token(); // first ':'
+        if self.peek_token() == &Token::Delim(':') {
+            self.parse_pseudo_element_selector(builder);
+        } else {
+            self.parse_pseudo_class_selector(builder);
+        }
+    }
+
+    /// Parse a pseudo-element selector after the first `:`.
+    fn parse_pseudo_element_selector(&mut self, builder: &mut SelectorListBuilder) {
+        self.consume_token(); // second ':'
+        let name_token = self.consume_token();
+        let is_function = matches!(name_token, Token::Function(_));
+        let name = match name_token {
+            Token::Ident(name) | Token::Function(name) => name,
+            _ => return,
+        };
+
+        // Function tokens leave their opening '(' in the stream. A plain
+        // pseudo-element can also carry optional parenthesized arguments.
+        let pseudo_element = if is_function || self.peek_token() == &Token::Delim('(') {
+            if self.peek_token() == &Token::Delim('(') {
+                self.consume_token();
+            }
+            let arguments = self.consume_parenthesized_text();
+            format!("{name}({})", arguments.trim())
+        } else {
+            name
+        };
+
+        builder.current_selector_mut().pseudo_element = Some(pseudo_element);
+    }
+
+    fn parse_pseudo_class_selector(&mut self, builder: &mut SelectorListBuilder) {
+        let pseudo_class = match self.consume_token() {
+            Token::Ident(name)
+                // Legacy single-colon pseudo-element syntax
+                // (`:before`, `:after`) — normalized to the
+                // pseudo-element field.
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "before" | "after" | "first-line" | "first-letter"
+                ) =>
+            {
+                builder.current_selector_mut().pseudo_element = Some(name);
+                return;
+            }
+            Token::Ident(name) => Some(PseudoClass::Simple(name)),
+            Token::Function(name) => Some(self.parse_functional_pseudo_class(name)),
+            _ => None,
+        };
+
+        if let Some(pseudo_class) = pseudo_class {
+            builder
+                .current_selector_mut()
+                .pseudo_classes
+                .push(pseudo_class);
+        }
+    }
+
+    fn parse_functional_pseudo_class(&mut self, name: String) -> PseudoClass {
+        if self.peek_token() == &Token::Delim('(') {
+            self.consume_token();
+        }
+
+        let lower_name = name.to_ascii_lowercase();
+        let pseudo_class = match lower_name.as_str() {
+            "is" | "where" | "not" => PseudoClass::SelectorList {
+                name: lower_name,
+                selectors: self.parse_selector_list_until(Some(')')),
+            },
+            "lang" => {
+                let mut language = String::new();
+                // A language tag is a single ident, but tolerate whitespace
+                // so `:lang( en )` still parses.
+                while let Token::Ident(part) = self.peek_token().clone() {
+                    self.consume_token();
+                    if !language.is_empty() {
+                        language.push('-');
+                    }
+                    language.push_str(&part);
+                }
+                PseudoClass::Lang(language)
+            }
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                let tokens = self.consume_until_closing_parenthesis();
+                let (a, b) = parse_an_plus_b(&tokens).unwrap_or((0, i32::MIN));
+                PseudoClass::Nth {
+                    name: lower_name,
+                    a,
+                    b,
+                }
+            }
+            _ => {
+                self.consume_until_closing_parenthesis();
+                PseudoClass::SelectorList {
+                    name: lower_name,
+                    selectors: Vec::new(),
+                }
+            }
+        };
+
+        if self.peek_token() == &Token::Delim(')') {
+            self.consume_token();
+        }
+
+        pseudo_class
+    }
+
+    fn parse_attribute_selector(&mut self, builder: &mut SelectorListBuilder) {
+        self.consume_token(); // '['
+        self.skip_whitespace_and_comments();
+
+        let name = match self.consume_token() {
+            Token::Ident(name) => name,
+            _ => return,
+        };
+
+        self.skip_whitespace_and_comments();
+
+        let operator = match self.peek_token() {
+            Token::Delim('=') => {
+                self.consume_token();
+                AttributeSelectorOperator::Equals
+            }
+            Token::Delim('~' | '|' | '^' | '$' | '*') => {
+                let operator = match self.consume_token() {
+                    Token::Delim(c) => c,
+                    _ => unreachable!(),
+                };
+
+                if self.peek_token() != &Token::Delim('=') {
+                    return;
+                }
+                self.consume_token();
+
+                match operator {
+                    '~' => AttributeSelectorOperator::Includes,
+                    '|' => AttributeSelectorOperator::DashMatch,
+                    '^' => AttributeSelectorOperator::Prefix,
+                    '$' => AttributeSelectorOperator::Suffix,
+                    '*' => AttributeSelectorOperator::Substring,
+                    _ => unreachable!(),
+                }
+            }
+            _ => AttributeSelectorOperator::Exists,
+        };
+
+        let value = if operator == AttributeSelectorOperator::Exists {
+            None
+        } else {
+            self.skip_whitespace_and_comments();
+            match self.consume_token() {
+                Token::Ident(value) | Token::String(value) => Some(value),
+                _ => return,
+            }
+        };
+
+        self.skip_whitespace_and_comments();
+        if self.peek_token() == &Token::Delim(']') {
+            self.consume_token();
+            builder
+                .current_selector_mut()
+                .attributes
+                .push(AttributeSelector {
+                    name,
+                    operator,
+                    value,
+                });
+        }
+    }
+
+    /// Consume parenthesized text up to the matching closing delimiter.
+    fn consume_parenthesized_text(&mut self) -> String {
+        let mut text = String::new();
+        let mut depth = 1u32;
+        while depth > 0 {
+            match self.peek_token().clone() {
+                Token::EOF => break,
+                Token::Delim('(') => {
+                    depth += 1;
+                    text.push('(');
+                    self.consume_token();
+                }
+                Token::Delim(')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.consume_token();
+                        break;
+                    }
+                    text.push(')');
+                    self.consume_token();
+                }
+                Token::Ident(s) => {
+                    text.push_str(&s);
+                    self.consume_token();
+                }
+                Token::String(s) => {
+                    text.push_str(&s);
+                    self.consume_token();
+                }
+                Token::Delim(c) => {
+                    text.push(c);
+                    self.consume_token();
+                }
+                Token::Whitespace => {
+                    text.push(' ');
+                    self.consume_token();
+                }
+                Token::Comment(s) => {
+                    text.push_str(&s);
+                    self.consume_token();
+                }
+                token => {
+                    text.push_str(&format!("{:?}", token));
+                    self.consume_token();
+                }
+            }
+        }
+        text
+    }
+
+    fn skip_whitespace_and_comments(&mut self) {
+        while matches!(self.peek_token(), Token::Whitespace | Token::Comment(_)) {
+            self.consume_token();
+        }
     }
 
     /// Consume tokens through the matching `)` of a functional pseudo-class.
-    fn consume_until_closing_parenthesis(&mut self) -> Vec<Token<'a>> {
+    fn consume_until_closing_parenthesis(&mut self) -> Vec<Token> {
         let mut tokens = Vec::new();
         let mut depth = 0;
         loop {
@@ -1503,7 +1679,7 @@ impl<'a> Parser<'a> {
                         children.push(CssNode {
                             node: CssNodeType::Declaration {
                                 name: std::mem::take(&mut name),
-                                value: Self::parse_tokens_to_css_value(std::mem::take(
+                                value: Self::parse_tokens_to_separated_values(std::mem::take(
                                     &mut value_tokens,
                                 ))
                                 .map_err(|e| {
@@ -1531,7 +1707,7 @@ impl<'a> Parser<'a> {
                             children.push(CssNode {
                                 node: CssNodeType::Declaration {
                                     name: std::mem::take(&mut name),
-                                    value: Self::parse_tokens_to_css_value(std::mem::take(
+                                    value: Self::parse_tokens_to_separated_values(std::mem::take(
                                         &mut value_tokens,
                                     ))?,
                                 },
@@ -1569,84 +1745,12 @@ impl<'a> Parser<'a> {
         Ok(children)
     }
 
-    /// Parses the contents of a `(...)` functional group (excluding the outer
-    /// parentheses) into a list of comma-separated arguments.
-    ///
-    /// The outer `Vec` holds comma-separated arguments and each inner `Vec`
-    /// holds the whitespace-separated components of that argument. Keeping
-    /// both boundaries preserves the syntactic structure so that, for example,
-    /// `minmax(100px, 1fr)` yields two arguments while `circle(50% at 50%)`
-    /// yields a single argument with several components.
-    fn parse_function_arguments(tokens: Vec<Token<'_>>) -> ParseResult<Vec<Vec<CssValue>>> {
-        // Split into comma-separated argument groups, respecting nesting.
-        let mut arguments: Vec<Vec<Token<'_>>> = Vec::new();
-        let mut current: Vec<Token<'_>> = Vec::new();
-        let mut depth = 0usize;
-
-        for token in tokens {
-            match token {
-                Token::Delim('(') => {
-                    depth += 1;
-                    current.push(token);
-                }
-                Token::Delim(')') => {
-                    depth = depth.saturating_sub(1);
-                    current.push(token);
-                }
-                Token::Delim(',') if depth == 0 => {
-                    arguments.push(std::mem::take(&mut current));
-                }
-                _ => current.push(token),
-            }
-        }
-        if !current.is_empty() || arguments.is_empty() {
-            arguments.push(current);
-        }
-
-        // Within each argument, split on top-level whitespace into components.
-        let mut result = Vec::new();
-        for argument in arguments {
-            let mut components = Vec::new();
-            let mut component_tokens: Vec<Token<'_>> = Vec::new();
-            let mut component_depth = 0usize;
-
-            for token in argument {
-                match token {
-                    Token::Whitespace if component_depth == 0 => {
-                        if !component_tokens.is_empty() {
-                            let value = Self::parse_tokens_to_css_value(std::mem::take(
-                                &mut component_tokens,
-                            ))?;
-                            components.push(value);
-                        }
-                    }
-                    Token::Delim('(') => {
-                        component_depth += 1;
-                        component_tokens.push(token);
-                    }
-                    Token::Delim(')') => {
-                        component_depth = component_depth.saturating_sub(1);
-                        component_tokens.push(token);
-                    }
-                    _ => component_tokens.push(token),
-                }
-            }
-            if !component_tokens.is_empty() {
-                let value = Self::parse_tokens_to_css_value(component_tokens)?;
-                components.push(value);
-            }
-            result.push(components);
-        }
-
-        Ok(result)
-    }
-
     /// Tokenizes a standalone media query list (e.g. `screen and
     /// (max-width: 600px)`) into the same [`AtQuery`] shape `@media` preludes
     /// produce, so it can be evaluated against a [`MediaEnvironment`].
     pub fn parse_media_query(query: &str) -> Option<AtQuery> {
         let mut tokenizer = crate::engine::css::tokenizer::Tokenizer::new(query);
-        let tokens: Vec<Token<'_>> = std::iter::from_fn(|| {
+        let tokens: Vec<Token> = std::iter::from_fn(|| {
             let token = tokenizer.next_token();
             (token != Token::EOF).then_some(token)
         })
@@ -1654,20 +1758,20 @@ impl<'a> Parser<'a> {
         Self::parse_at_query(tokens).ok()
     }
 
-    pub fn parse_tokens_to_css_value(tokens: Vec<Token<'_>>) -> ParseResult<CssValue> {
-        let mut values = vec![];
+    /// Parse tokens into a flat list of CSS values.
+    ///
+    /// Parenthesized groups and functions keep their nested structure. The
+    /// caller decides whether to wrap the returned values into a
+    /// `CssValue::List` or keep a single value.
+    pub fn parse_tokens_to_separated_values(tokens: Vec<Token>) -> ParseResult<SeparatedCssValues> {
+        let mut values = SeparatedCssValues::empty();
         let mut iter = tokens.into_iter().peekable();
 
         while let Some(token) = iter.next() {
-            log::debug!(target: "CssParser", "parse_tokens_to_css_value: token={:?}", token);
+            log::debug!(target: "CssParser", "parse_tokens_to_separated_values: token={:?}", token);
 
-            match token {
-                Token::Ident(s) => values.push(CssValue::Keyword(s.into_owned().into())),
-
-                Token::Delim(',') => {
-                    // List separator
-                    continue;
-                }
+            let value = match token {
+                Token::Ident(s) => CssValue::Keyword(s.into()),
 
                 Token::Delim('(') => {
                     // 括弧で囲まれたグループを入れ子の `CssValue::List` として
@@ -1693,11 +1797,7 @@ impl<'a> Parser<'a> {
                         }
                     }
 
-                    let inner = Self::parse_tokens_to_css_value(group_tokens)?;
-                    values.push(match inner {
-                        CssValue::List(values) => CssValue::List(values),
-                        other => CssValue::List(vec![other]),
-                    });
+                    CssValue::List(Self::parse_tokens_to_separated_values(group_tokens)?)
                 }
 
                 Token::Delim(')') => {
@@ -1709,20 +1809,20 @@ impl<'a> Parser<'a> {
                     let mut s = [0_u8; 4];
                     let s = c.encode_utf8(&mut s);
 
-                    values.push(CssValue::Keyword(s.into()));
+                    CssValue::Keyword(s.into())
                 }
 
-                Token::Number(n) => values.push(CssValue::Number(n)),
+                Token::Number(n) => CssValue::Number(n),
 
-                Token::String(s) => values.push(CssValue::String(s.into_owned())),
+                Token::String(s) => CssValue::String(s),
 
-                Token::Url(raw) => values.push(CssValue::Function(
+                Token::Url(raw) => CssValue::Function(
                     "url".to_string(),
-                    vec![vec![CssValue::String(raw.into_owned())]],
-                )),
+                    SeparatedCssValues::single(CssValue::String(raw)),
+                ),
 
                 Token::Dimension(value, unit) => {
-                    let unit = match unit.as_ref() {
+                    let unit = match unit.as_str() {
                         "px" => Unit::Px,
                         "cm" => Unit::Cm,
                         "mm" => Unit::Mm,
@@ -1737,13 +1837,18 @@ impl<'a> Parser<'a> {
                         "vmin" => Unit::Vmin,
                         "vmax" => Unit::Vmax,
                         "deg" => Unit::Deg,
+                        "rad" => Unit::Rad,
+                        "grad" => Unit::Grad,
+                        "turn" => Unit::Turn,
+                        "s" => Unit::S,
+                        "ms" => Unit::Ms,
                         "fr" => Unit::Fr,
                         _ => Unit::Unknown,
                     };
-                    values.push(CssValue::Length(value, unit));
+                    CssValue::Length(value, unit)
                 }
 
-                Token::Hash(s) => values.push(CssValue::Color(s.into_owned())),
+                Token::Hash(s) => CssValue::Color(s),
 
                 Token::Function(name) => {
                     // () の中を、外側の括弧を除いて集める
@@ -1769,22 +1874,66 @@ impl<'a> Parser<'a> {
                         }
                     }
 
-                    let args = Self::parse_function_arguments(func_tokens)
+                    let args = Self::parse_tokens_to_separated_values(func_tokens)
                         .map_err(|e| e.with_context("parse function args"))?;
 
-                    values.push(CssValue::Function(name.into_owned(), args));
+                    CssValue::Function(name, args)
                 }
 
+                Token::Whitespace => continue,
+
                 _ => continue,
-            }
+            };
+
+            let separator = match iter.peek() {
+                Some(Token::Delim(',')) => {
+                    iter.next();
+                    ValueSeparator::Comma
+                }
+                Some(Token::Whitespace) => {
+                    while matches!(iter.peek(), Some(Token::Whitespace)) {
+                        iter.next();
+                    }
+                    match iter.peek() {
+                        Some(Token::Delim(',')) => {
+                            iter.next();
+                            ValueSeparator::Comma
+                        }
+                        None | Some(Token::Delim(')')) => ValueSeparator::None,
+                        _ => ValueSeparator::Space,
+                    }
+                }
+
+                _ => ValueSeparator::None,
+            };
+
+            values.push(value, separator);
         }
 
-        // 複数値なら List、単数ならそのまま
-        Ok(match values.len() {
-            0 => CssValue::Keyword(CssIdent::new_static("")),
-            1 => values.remove(0),
-            _ => CssValue::List(values),
-        })
+        Ok(values)
+    }
+}
+
+/// Extract `!important` from a CSS value.
+///
+/// `border: 1px solid black !important` is parsed as a `List` where the
+/// last two items are `Keyword("!")` and `Keyword("important")`.
+pub fn extract_important(value: &SeparatedCssValues) -> (SeparatedCssValues, bool) {
+    match value {
+        value if value.len() >= 2 => {
+            let len = value.len();
+            let is_important = matches!(
+                (value.get(len - 2), value.get(len - 1)),
+                (Some(CssValue::Keyword(bang)), Some(CssValue::Keyword(ident)))
+                if bang == "!" && ident.eq_ignore_ascii_case("important")
+            );
+            if is_important {
+                (value.prefix(len - 2), true)
+            } else {
+                (value.clone(), false)
+            }
+        }
+        _ => (value.clone(), false),
     }
 }
 
@@ -1955,6 +2104,8 @@ impl std::fmt::Display for ComplexSelector {
 mod tests {
     use super::*;
 
+    use crate::{engine::css::values::SeparatedCssValue, separated_css_values};
+
     #[test]
     fn complex_selector_display_renders_combinators_and_compounds() {
         let stylesheet = Parser::new("div.a > p#x + span:hover { color: red; }")
@@ -1972,6 +2123,28 @@ mod tests {
             panic!("expected a rule");
         };
         assert_eq!(selectors[0].to_string(), "ul li ~ a[rel=\"tag\"]");
+    }
+
+    #[test]
+    fn parses_keyframes_rule() {
+        let css = "@keyframes fade { from { opacity: 0; } 50% { opacity: 0.5; } to { opacity: 1 !important; } }";
+        let sheet = Parser::new(css).parse().unwrap();
+        assert_eq!(sheet.children().len(), 1);
+        let CssNodeType::Keyframes { name, stops } = sheet.children()[0].node() else {
+            panic!("expected keyframes node");
+        };
+        assert_eq!(name, "fade");
+        assert_eq!(stops.len(), 3);
+
+        assert_eq!(stops[0].selectors.len(), 1);
+        assert_eq!(stops[0].declarations.len(), 1);
+        assert_eq!(stops[0].declarations[0].0, "opacity");
+
+        assert_eq!(stops[1].selectors.len(), 1);
+        assert_eq!(stops[1].declarations[0].0, "opacity");
+
+        assert_eq!(stops[2].selectors.len(), 1);
+        assert_eq!(stops[2].declarations.len(), 0);
     }
 
     #[test]
@@ -2017,11 +2190,11 @@ mod tests {
         };
         assert_eq!(
             value,
-            &CssValue::List(vec![
-                CssValue::Length(100.0, Unit::Px),
-                CssValue::Length(2.0, Unit::Fr),
-                CssValue::Keyword("auto".into()),
-            ])
+            &separated_css_values!(
+                Length(100.0, Unit::Px)
+                Length(2.0, Unit::Fr)
+                Keyword("auto")
+            )
         );
     }
 
@@ -2041,29 +2214,26 @@ mod tests {
         };
         assert_eq!(
             value,
-            &CssValue::Function(
+            &SeparatedCssValues::single(CssValue::Function(
                 "repeat".into(),
-                vec![
-                    vec![CssValue::Keyword("auto-fit".into())],
-                    vec![CssValue::Function(
+                separated_css_values!(
+                    Keyword("auto-fit"),
+                    Function(
                         "minmax".into(),
-                        vec![
-                            vec![CssValue::Length(100.0, Unit::Px)],
-                            vec![CssValue::Length(1.0, Unit::Fr)],
-                        ],
-                    )],
-                ],
-            )
+                        separated_css_values!(Length(100.0, Unit::Px), Length(1.0, Unit::Fr))
+                    )
+                )
+            ))
         );
         let CssNodeType::Declaration { value, .. } = declarations[1].node() else {
             panic!("expected declaration");
         };
         assert_eq!(
             value,
-            &CssValue::List(vec![
-                CssValue::String("header header".into()),
-                CssValue::String("sidebar main".into()),
-            ])
+            &separated_css_values!(
+                String("header header")
+                String("sidebar main")
+            )
         );
     }
 
@@ -2078,23 +2248,17 @@ mod tests {
         };
         assert_eq!(
             value,
-            &CssValue::Function(
+            &SeparatedCssValues::single(CssValue::Function(
                 "foo".into(),
-                vec![
-                    vec![
-                        CssValue::Keyword("a".into()),
-                        CssValue::Keyword("+".into()),
-                        CssValue::Keyword("b".into()),
-                    ],
-                    vec![CssValue::Keyword("c".into())],
-                    vec![CssValue::Keyword("d".into())],
-                ],
-            )
+                separated_css_values!(
+                    Keyword("a") Keyword("+") Keyword("b"), Keyword("c"), Keyword("d")
+                )
+            ))
         );
     }
 
     #[test]
-    fn github_calc_with_nested_parentheses_preserves_grouping() {
+    fn calc_preserves_nested_parentheses_and_value_separators() {
         let css =
             r#"main { font-size: calc( 8px + (12 - 8) * ( (100vw - 400px) / ( 800 - 400) ) ); }"#;
         let stylesheet = Parser::new(css).parse().unwrap();
@@ -2102,35 +2266,35 @@ mod tests {
         let CssNodeType::Declaration { value, .. } = declaration else {
             panic!("expected declaration");
         };
-        // 括弧グループは入れ子の List として保持され、演算の結合が失われない。
+
         assert_eq!(
             value,
-            &CssValue::Function(
+            &SeparatedCssValues::single(CssValue::Function(
                 "calc".into(),
-                vec![vec![
-                    CssValue::Length(8.0, Unit::Px),
-                    CssValue::Keyword("+".into()),
-                    CssValue::List(vec![
-                        CssValue::Number(12.0),
-                        CssValue::Keyword("-".into()),
-                        CssValue::Number(8.0),
-                    ]),
-                    CssValue::Keyword("*".into()),
-                    CssValue::List(vec![
-                        CssValue::List(vec![
-                            CssValue::Length(100.0, Unit::Vw),
-                            CssValue::Keyword("-".into()),
-                            CssValue::Length(400.0, Unit::Px),
-                        ]),
-                        CssValue::Keyword("/".into()),
-                        CssValue::List(vec![
-                            CssValue::Number(800.0),
-                            CssValue::Keyword("-".into()),
-                            CssValue::Number(400.0),
-                        ]),
-                    ]),
-                ]],
-            )
+                separated_css_values!(
+                    Length(8.0, Unit::Px)
+                    Keyword("+")
+                    List[
+                        Number(12.0)
+                        Keyword("-")
+                        Number(8.0)
+                    ]
+                    Keyword("*")
+                    List[
+                        List[
+                            Length(100.0, Unit::Vw)
+                            Keyword("-")
+                            Length(400.0, Unit::Px)
+                        ]
+                        Keyword("/")
+                        List[
+                            Number(800.0)
+                            Keyword("-")
+                            Number(400.0)
+                        ]
+                    ]
+                ),
+            )),
         );
     }
 

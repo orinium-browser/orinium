@@ -14,7 +14,6 @@ html {
 body {
     display: block;
     margin: 8px;
-    background-color: #fff;
     font-family:
         system-ui,
         -apple-system,
@@ -262,11 +261,61 @@ button {
     display: inline-block;
     font: inherit;
     background-color: #f0f0f0;
+    align-self: start;
+}
+
+input:not([type]),
+input[type="text"],
+input[type="search"],
+input[type="password"],
+input[type="email"],
+input[type="url"],
+input[type="tel"],
+input[type="number"] {
+    background-color: #ffffff;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+    display: inline-block;
+    box-sizing: border-box;
+    width: 13px;
+    height: 13px;
+    background-color: #ffffff;
+}
+
+input[type="range"] {
+    display: inline-block;
+    box-sizing: border-box;
+    width: 160px;
+    height: 16px;
+    background-color: transparent;
 }
 
 button,
 select {
     box-sizing: border-box;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #767676;
+}
+
+button:hover,
+select:hover,
+input[type="button"]:hover,
+input[type="submit"]:hover,
+input[type="reset"]:hover {
+    background-color: #e8e8e8;
+    border-color: #4f4f4f;
+}
+
+button:active,
+select:active,
+input[type="button"]:active,
+input[type="submit"]:active,
+input[type="reset"]:active {
+    background-color: #dcdcdc;
+    border-color: #3c3c3c;
 }
 
 input[type="hidden"] {

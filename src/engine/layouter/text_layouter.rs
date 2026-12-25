@@ -15,6 +15,8 @@ use crate::engine::layouter::types::{LineHeight, TextAlign, TextFlowStyle, White
 thread_local! {
     static TEXT_RESULTS: RefCell<HashMap<usize, Arc<TextLayoutResult>>> =
         RefCell::new(HashMap::new());
+    static TEXT_INTRINSIC_WIDTHS: RefCell<HashMap<usize, (f32, f32)>> =
+        RefCell::new(HashMap::new());
 }
 
 static NEXT_TEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -55,12 +57,44 @@ impl TextFlowLayouter {
     pub fn new(text: String, flow_style: TextFlowStyle, mut clusters: Vec<GlyphCluster>) -> Self {
         clusters.sort_by_key(|c| c.byte_offset);
         let id = NEXT_TEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let max_width = clusters
+            .iter()
+            .map(|cluster| cluster.width.max(0.0))
+            .sum::<f32>();
+        let min_width = if matches!(flow_style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+            max_width
+        } else {
+            let mut widest_run = 0.0_f32;
+            let mut run = 0.0_f32;
+            for cluster in &clusters {
+                let whitespace = text
+                    .get(cluster.byte_offset..)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(char::is_whitespace);
+                if !(cluster.break_allowed && whitespace) {
+                    run += cluster.width.max(0.0);
+                }
+                if cluster.break_allowed {
+                    widest_run = widest_run.max(run);
+                    run = 0.0;
+                }
+            }
+            widest_run.max(run)
+        };
+        TEXT_INTRINSIC_WIDTHS.with(|cache| {
+            cache.borrow_mut().insert(id, (min_width, max_width));
+        });
         Self {
             id,
             text,
             flow_style,
             clusters,
         }
+    }
+
+    /// Returns the `(min-content, max-content)` widths recorded for `id`.
+    pub fn intrinsic_widths(id: usize) -> Option<(f32, f32)> {
+        TEXT_INTRINSIC_WIDTHS.with(|cache| cache.borrow().get(&id).copied())
     }
 
     /// Resolved line height in pixels, derived from the flow style.
@@ -1304,6 +1338,37 @@ mod tests {
             .find(|s| s.line_index >= 2)
             .expect("a line past the float");
         assert!(reclaimed.width() > 300.0);
+    }
+
+    #[test]
+    fn pre_mode_preserves_single_newline_as_one_break() {
+        // "a\nb" has one newline -> 2 lines.
+        let clusters = vec![cluster(0, 10.0, false), cluster(2, 10.0, false)];
+        let result = layout_with("a\nb", clusters, 100.0, WhiteSpace::Pre);
+        assert_eq!(result.spans.len(), 2, "one newline must yield 2 lines");
+        assert_eq!(result.line_texts.len(), 2);
+    }
+
+    #[test]
+    fn pre_mode_preserves_blank_line_from_double_newline() {
+        // "a\n\nb" has two newlines -> 3 lines (one blank).
+        let clusters = vec![cluster(0, 10.0, false), cluster(3, 10.0, false)];
+        let result = layout_with("a\n\nb", clusters, 100.0, WhiteSpace::Pre);
+        assert_eq!(result.spans.len(), 3, "two newlines must yield 3 lines");
+    }
+
+    #[test]
+    fn pre_mode_newline_only_text_yields_n_plus_one_lines() {
+        // A text node consisting only of newlines: N newlines -> N+1 lines.
+        let result = layout_with("\n\n\n", Vec::new(), 100.0, WhiteSpace::Pre);
+        assert_eq!(result.spans.len(), 4, "3 newlines must yield 4 lines");
+    }
+
+    #[test]
+    fn pre_mode_no_newline_yields_one_line() {
+        let clusters = vec![cluster(0, 10.0, false), cluster(1, 10.0, false)];
+        let result = layout_with("ab", clusters, 100.0, WhiteSpace::Pre);
+        assert_eq!(result.spans.len(), 1, "no newline must yield 1 line");
     }
 
     #[test]

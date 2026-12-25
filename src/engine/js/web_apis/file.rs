@@ -8,7 +8,7 @@
 //! task-based timing that scripts setting handlers synchronously after calling
 //! `readAs*` do not notice).
 
-use crate::engine::js::common::{is_callable, resolved_promise};
+use crate::engine::js::common::{interface_object, is_callable, resolved_promise};
 use pixi_byte::value::jsobject::{JSObject, Property};
 use pixi_byte::vm::VM;
 use pixi_byte::{JSError, JSResult, JSValue};
@@ -27,6 +27,14 @@ const FILE_READER_MARKER: &str = "__orinium_file_reader";
 /// Installs `Blob` and `FileReader` on the global object.
 pub(crate) fn install_blob_apis(engine: &mut pixi_byte::JSEngine) {
     let mut blob = JSObject::new();
+    let prototype = Rc::new(RefCell::new(JSObject::with_prototype(Some(Rc::clone(
+        &engine.vm().object_prototype,
+    )))));
+    attach_blob_methods(&prototype);
+    blob.define_property(
+        "prototype".into(),
+        Property::read_only(JSValue::from_object(prototype)),
+    );
     blob.set(
         "__construct__".to_string(),
         JSValue::from_native_function(blob_constructor),
@@ -70,32 +78,27 @@ fn blob_parts_to_data(parts: Option<&JSValue>) -> String {
 
 /// `new Blob(parts?, options?)` — builds a blob from string/blob parts with an
 /// optional `type` option for the MIME type.
-fn blob_constructor(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn blob_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let data = blob_parts_to_data(args.get(1));
     let mime = args
         .get(2)
         .and_then(JSValue::as_object)
         .map(|options| options.borrow().get("type").to_string())
         .unwrap_or_default();
-    let blob = make_blob(data, mime);
-    attach_blob_methods(&blob);
-    Ok(JSValue::from_object(blob))
+    Ok(JSValue::from_object(make_blob(vm, data, mime)))
 }
 
-/// Builds a blob object carrying `data` and `mime` with methods attached.
-pub(crate) fn make_blob(data: String, mime: String) -> Rc<RefCell<JSObject>> {
-    let mut blob = JSObject::new();
+pub(super) fn make_blob(vm: &VM, data: String, mime: String) -> Rc<RefCell<JSObject>> {
+    let mut blob = interface_object(vm, "Blob");
     blob.set(BLOB_MARKER.to_string(), JSValue::from_bool(true));
     blob.set(BLOB_DATA.to_string(), JSValue::from_string(data));
     blob.set(BLOB_TYPE.to_string(), JSValue::from_string(mime));
-    let blob = Rc::new(RefCell::new(blob));
-    attach_blob_methods(&blob);
-    blob
+    Rc::new(RefCell::new(blob))
 }
 
-/// Installs the instance methods shared by all blobs (the VM uses the
-/// constructor's returned object verbatim, so methods live on the instance).
 fn attach_blob_methods(blob: &Rc<RefCell<JSObject>>) {
+    blob.borrow_mut()
+        .set("bytes".into(), JSValue::from_native_function(blob_bytes));
     blob.borrow_mut()
         .set("text".to_string(), JSValue::from_native_function(blob_text));
     blob.borrow_mut().set(
@@ -164,22 +167,22 @@ fn blob_text(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     resolved_promise(vm, JSValue::from_string(data))
 }
 
+fn blob_bytes(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let data = blob_receiver(&args)?.borrow().get(BLOB_DATA);
+    let bytes = super::encoding::make_uint8_array(vm, &data);
+    resolved_promise(vm, bytes)
+}
+
 /// `blob.arrayBuffer()` — a promise resolving to an ArrayBuffer of the bytes.
 fn blob_array_buffer(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let blob = blob_receiver(&args)?;
-    let data = blob.borrow().get(BLOB_DATA).to_string();
-    let bytes: Vec<JSValue> = data
-        .into_bytes()
-        .into_iter()
-        .map(|byte| JSValue::from_number(byte as f64))
-        .collect();
-    let array = vm.array_from_values(bytes);
-    let buffer = crate::engine::js::web_apis::encoding::make_array_buffer_from_value(&array);
+    let data = blob.borrow().get(BLOB_DATA);
+    let buffer = super::encoding::make_array_buffer_from_value(&data);
     resolved_promise(vm, buffer)
 }
 
 /// `blob.slice(start?, end?, contentType?)` — a new blob over a sub-range.
-fn blob_slice(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+fn blob_slice(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let blob = blob_receiver(&args)?;
     let data = blob.borrow().get(BLOB_DATA).to_string();
     let mime = blob.borrow().get(BLOB_TYPE).to_string();
@@ -203,7 +206,7 @@ fn blob_slice(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         String::new()
     };
     let slice_mime = args.get(3).map(JSValue::to_console_string).unwrap_or(mime);
-    Ok(JSValue::from_object(make_blob(sliced, slice_mime)))
+    Ok(JSValue::from_object(make_blob(vm, sliced, slice_mime)))
 }
 
 fn blob_unsupported(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {

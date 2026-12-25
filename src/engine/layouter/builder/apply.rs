@@ -2,56 +2,67 @@ use std::sync::LazyLock;
 
 use smol_str::SmolStr;
 
-use crate::engine::css::values::{CssValue, Unit};
-use crate::engine::layouter::types::CursorStyle;
+use crate::engine::css::values::{
+    CssValue, SeparatedCssValue, SeparatedCssValues, Unit, ValueSeparator, could_be_css_color,
+};
+use crate::engine::layouter::builder::css_resolve::{parse_grid, parse_grid_template};
+use crate::engine::layouter::types::{
+    CssAspectRatio, CursorKeyword, CursorStyle, CustomCursor, ObjectFit,
+};
+use crate::engine::renderer_model::AffineTransform;
+use crate::separated_css_values_pat;
 
 use ui_layout::{
-    AlignContent, AlignItems, BoxSizing, Display, FlexDirection, FlexWrap, JustifyContent,
-    JustifyItems, Length, LengthOrAuto, OuterDisplay, Position, Style,
-};
-
-use crate::engine::layouter::types::{
-    Background, BorderRadius, BorderStyle, ClipPath, Color, ColorScheme, ContainerStyle,
-    CornerRadius, CssClear, CssFloat, FontStyle, FontWeight, LineHeight, Overflow, TextAlign,
-    TextDecoration, TextFlowStyle, TextStyle, TextTransform, VerticalAlign, Visibility, WhiteSpace,
+    AlignContent, AlignItems, BoxSizing, Display, FlexDirection, FlexWrap, GridPlacement,
+    JustifyContent, JustifyItems, Length, LengthOrAuto, OuterDisplay, Position, Style,
 };
 
 use super::{
-    CalcValue, apply_background_shorthand_geometry, extract_font_families, length_to_px,
-    one_or_two_values, parse_background_position, parse_background_repeat,
-    parse_background_shorthand, parse_background_size, parse_grid_line, parse_grid_line_end,
-    parse_grid_placement, parse_grid_template_areas, parse_grid_tracks, resolve_calc_value,
-    resolve_css_color, resolve_css_len, resolve_css_len_auto, resolve_font_size_px,
+    CalcValue, extract_font_families, length_to_px, one_or_two_values, parse_background_attachment,
+    parse_background_clip, parse_background_image, parse_background_origin,
+    parse_background_position, parse_background_repeat, parse_background_shorthand,
+    parse_background_size, parse_grid_line, parse_grid_line_end, parse_grid_placement,
+    parse_grid_template_areas, parse_grid_tracks, parse_grid_tracks_with_sizing,
+    resolve_css_calc_value, resolve_css_color, resolve_css_len, resolve_css_len_auto,
+    resolve_css_len_auto_value, resolve_font_size_px,
+};
+use crate::engine::layouter::builder::parse_anchor_spec;
+use crate::engine::layouter::types::{
+    AnchorInsetSide, Background, BackgroundLayer, BorderRadius, BorderStyle, BoxShadow, ClipPath,
+    Color, ColorScheme, ContainerStyle, CornerRadius, CssClear, CssFloat, Direction, FontStyle,
+    FontWeight, LineHeight, Overflow, TextAlign, TextDecoration, TextFlowStyle, TextStyle,
+    TextTransform, TransformOrigin, VerticalAlign, Visibility, WhiteSpace, WritingMode,
 };
 
 macro_rules! apply_property {
     ($field:ident, $target:ident, $parent:ident, $default:expr, $value:expr, $parse:expr) => {
-        $target.$field = if let CssValue::Keyword(v) = $value
-            && v == "initial"
-        {
-            $default.$field.clone()
-        } else if let CssValue::Keyword(v) = $value
-            && v == "inherit"
-        {
-            $parent.$field.clone()
-        } else {
-            $parse
+        $target.$field = match $value.as_separated_slice() {
+            $crate::separated_css_values_pat![Keyword(v)] if v == "initial" => {
+                $default.$field.clone()
+            }
+            $crate::separated_css_values_pat![Keyword(v)] if v == "inherit" => {
+                $parent.$field.clone()
+            }
+            $crate::separated_css_values_pat![Keyword(v)] if v == "unset" => {
+                $default.$field.clone()
+            }
+            _ => $parse,
         };
     };
 
     ($field:ident, $target:ident, $parent:ident, $default:expr, $value:expr, $pattern:pat, $parse:expr) => {
-        $target.$field = if let CssValue::Keyword(v) = $value
-            && v == "initial"
-        {
-            $default.$field.clone()
-        } else if let CssValue::Keyword(v) = $value
-            && v == "inherit"
-        {
-            $parent.$field.clone()
-        } else if let $pattern = $value {
-            $parse
-        } else {
-            return None;
+        $target.$field = match $value.as_separated_slice() {
+            $crate::separated_css_values_pat![Keyword(v)] if v == "initial" => {
+                $default.$field.clone()
+            }
+            $crate::separated_css_values_pat![Keyword(v)] if v == "inherit" => {
+                $parent.$field.clone()
+            }
+            $crate::separated_css_values_pat![Keyword(v)] if v == "unset" => {
+                $default.$field.clone()
+            }
+            $pattern => $parse,
+            _ => return None,
         };
     };
 }
@@ -60,6 +71,48 @@ static DEFAULT_STYLE: LazyLock<Style> = LazyLock::new(Style::default);
 static DEFAULT_CONTAINER_STYLE: LazyLock<ContainerStyle> = LazyLock::new(ContainerStyle::default);
 static DEFAULT_TEXT_STYLE: LazyLock<TextStyle> = LazyLock::new(TextStyle::default);
 static DEFAULT_TEXT_FLOW_STYLE: LazyLock<TextFlowStyle> = LazyLock::new(TextFlowStyle::default);
+
+/// Parses the ratio and optional leading or trailing `auto` in `aspect-ratio`.
+fn parse_aspect_ratio(value: &SeparatedCssValues, flow: &TextFlowStyle) -> Option<CssAspectRatio> {
+    let (auto, ratio) = if matches!(
+        value.first(),
+        Some(CssValue::Keyword(key)) if key.eq_ignore_ascii_case("auto")
+    ) {
+        (true, value.suffix(1))
+    } else if matches!(
+        value.last(),
+        Some(CssValue::Keyword(key)) if key.eq_ignore_ascii_case("auto")
+    ) {
+        (true, value.prefix(value.len() - 1))
+    } else {
+        (false, value.clone())
+    };
+
+    let number = |v: &CssValue| {
+        if !matches!(v, CssValue::Number(_) | CssValue::Function(..)) {
+            return None;
+        }
+        match resolve_css_calc_value("aspect-ratio", v, flow)? {
+            CalcValue::Number(n) if n.is_finite() && n >= 0.0 => Some(n),
+            _ => None,
+        }
+    };
+    let (numerator, denominator) = match ratio.as_separated_slice() {
+        [w] => (number(&w.value)?, 1.0),
+        [w, slash, h]
+            if matches!(&slash.value, CssValue::Keyword(keyword) if keyword == "/")
+                && slash.separator != ValueSeparator::Comma =>
+        {
+            (number(&w.value)?, number(&h.value)?)
+        }
+        _ => return None,
+    };
+    Some(CssAspectRatio {
+        auto,
+        numerator,
+        denominator,
+    })
+}
 
 pub fn blockify_out_of_flow_positioned(style: &mut Style) {
     if style.position.kind.is_out_of_flow()
@@ -74,47 +127,53 @@ pub fn blockify_out_of_flow_positioned(style: &mut Style) {
 }
 
 fn resolve_flex_shorthand(
-    value: &CssValue,
+    value: &SeparatedCssValues,
     text_flow_style: &TextFlowStyle,
 ) -> Option<(f32, f32, LengthOrAuto)> {
     let zero_basis = LengthOrAuto::Length(Length::Percent(0.0));
 
-    match value {
-        CssValue::Keyword(keyword) => match keyword.as_str() {
-            "none" => Some((0.0, 0.0, LengthOrAuto::Auto)),
-            "auto" => Some((1.0, 1.0, LengthOrAuto::Auto)),
-            "initial" => Some((0.0, 1.0, LengthOrAuto::Auto)),
+    if let Some(value) = value.try_as_single() {
+        match value {
+            CssValue::Keyword(keyword) => match keyword.as_str() {
+                "none" => Some((0.0, 0.0, LengthOrAuto::Auto)),
+                "auto" => Some((1.0, 1.0, LengthOrAuto::Auto)),
+                "initial" => Some((0.0, 1.0, LengthOrAuto::Auto)),
+                "unset" => Some((0.0, 1.0, LengthOrAuto::Auto)),
+                _ => None,
+            },
+            CssValue::Number(grow) if *grow >= 0.0 => Some((*grow, 1.0, zero_basis)),
+            CssValue::Length(_, _) => Some((
+                1.0,
+                1.0,
+                resolve_css_len_auto_value("flex", value, text_flow_style)?,
+            )),
             _ => None,
-        },
-        CssValue::Number(grow) if *grow >= 0.0 => Some((*grow, 1.0, zero_basis)),
-        CssValue::Length(_, _) => Some((
-            1.0,
-            1.0,
-            resolve_css_len_auto("flex", value, text_flow_style)?,
-        )),
-        CssValue::List(values) => match values.as_slice() {
-            [CssValue::Number(grow), CssValue::Number(shrink)]
+        }
+    } else {
+        match value.as_separated_slice() {
+            separated_css_values_pat![Number(grow) Number(shrink)]
                 if *grow >= 0.0 && *shrink >= 0.0 =>
             {
                 Some((*grow, *shrink, zero_basis))
             }
-            [CssValue::Number(grow), basis] if *grow >= 0.0 => Some((
+
+            separated_css_values_pat![Number(grow) basis] if *grow >= 0.0 => Some((
                 *grow,
                 1.0,
-                resolve_css_len_auto("flex", basis, text_flow_style)?,
+                resolve_css_len_auto_value("flex", basis, text_flow_style)?,
             )),
-            [CssValue::Number(grow), CssValue::Number(shrink), basis]
+
+            separated_css_values_pat![Number(grow) Number(shrink) basis]
                 if *grow >= 0.0 && *shrink >= 0.0 =>
             {
                 Some((
                     *grow,
                     *shrink,
-                    resolve_css_len_auto("flex", basis, text_flow_style)?,
+                    resolve_css_len_auto_value("flex", basis, text_flow_style)?,
                 ))
             }
             _ => None,
-        },
-        _ => None,
+        }
     }
 }
 
@@ -137,19 +196,19 @@ fn flex_wrap_keyword(keyword: &str) -> Option<FlexWrap> {
     }
 }
 
-fn resolve_flex_flow(value: &CssValue) -> Option<(FlexDirection, FlexWrap)> {
-    let values = match value {
-        CssValue::Keyword(keyword) if keyword == "initial" => {
+/// ToDo: Supports the `[ wrap | wrap-reverse ] || balance` <flex-wrap> syntax.
+fn resolve_flex_flow(value: &SeparatedCssValues) -> Option<(FlexDirection, FlexWrap)> {
+    let values = match value.try_as_single() {
+        Some(CssValue::Keyword(keyword)) if keyword == "initial" => {
             return Some((FlexDirection::Row, FlexWrap::NoWrap));
         }
-        CssValue::Keyword(_) => std::slice::from_ref(value),
-        CssValue::List(values) if (1..=2).contains(&values.len()) => values.as_slice(),
+        _ if (1..=2).contains(&value.len()) => value.as_separated_slice(),
         _ => return None,
     };
     let mut direction = None;
     let mut wrap = None;
-    for value in values {
-        let CssValue::Keyword(keyword) = value else {
+    for item in values {
+        let CssValue::Keyword(keyword) = &item.value else {
             return None;
         };
         if let Some(parsed) = flex_direction_keyword(keyword) {
@@ -190,10 +249,263 @@ fn resolve_align_items(keyword: &str) -> Option<AlignItems> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn apply_declaration(
+/// Convert an angle-valued `CssValue` to radians.
+fn transform_angle_radians(value: &CssValue) -> Option<f32> {
+    match value {
+        CssValue::Length(v, Unit::Deg) => Some(v.to_radians()),
+        CssValue::Length(v, Unit::Rad) => Some(*v),
+        CssValue::Length(v, Unit::Grad) => Some(v * std::f32::consts::PI / 200.0),
+        CssValue::Length(v, Unit::Turn) => Some(v * 2.0 * std::f32::consts::PI),
+        CssValue::Number(n) => Some(n.to_radians()),
+        _ => None,
+    }
+}
+
+/// Resolve a length-ish transform argument to pixels, falling back to the raw
+/// value for unitless numbers.
+///
+/// `element_size` is the element's resolved (width, height) in pixels when
+/// known. Per CSS Transforms, `translate` percentages resolve against the
+/// element's own box dimensions on the appropriate axis, not against font-size.
+/// When `element_size` is `None`, fall back to `font_size` for compatibility.
+fn transform_length_px(
     name: &str,
     value: &CssValue,
+    text_flow_style: &TextFlowStyle,
+    element_size: Option<(f32, f32)>,
+    is_x: bool,
+) -> Option<f32> {
+    match value {
+        CssValue::Number(n) => Some(*n),
+        _ => {
+            let len = resolve_css_len(name, value, text_flow_style)?;
+            match len {
+                Length::Px(v) => Some(v),
+                Length::Percent(p) => {
+                    let base = if is_x {
+                        element_size
+                            .map(|(w, _)| w)
+                            .unwrap_or(text_flow_style.font_size)
+                    } else {
+                        element_size
+                            .map(|(_, h)| h)
+                            .unwrap_or(text_flow_style.font_size)
+                    };
+                    Some(base * p / 100.0)
+                }
+                _ => Some(length_to_px(&len, text_flow_style.font_size)),
+            }
+        }
+    }
+}
+
+/// Parse a single CSS `transform()` function into an [`AffineTransform`].
+///
+/// CSS composes transform functions left-to-right (the first listed function is
+/// applied first), so callers compose results with
+/// `accumulated.then(&next)`.
+///
+/// `style` provides the element's resolved width/height so that `translate`
+/// percentages can resolve against the element's own box dimensions per CSS
+/// Transforms.
+fn parse_transform_function(
+    name: &str,
+    func: &CssValue,
+    style: &Style,
+    text_flow_style: &TextFlowStyle,
+) -> Option<AffineTransform> {
+    let CssValue::Function(fn_name, args) = func else {
+        return None;
+    };
+
+    let element_width = match style.size.width {
+        LengthOrAuto::Length(Length::Px(v)) => Some(v),
+        _ => None,
+    };
+    let element_height = match style.size.height {
+        LengthOrAuto::Length(Length::Px(v)) => Some(v),
+        _ => None,
+    };
+    let element_size = match (element_width, element_height) {
+        (Some(w), Some(h)) => Some((w, h)),
+        _ => None,
+    };
+
+    match fn_name.to_ascii_lowercase().as_str() {
+        "none" => Some(AffineTransform::identity()),
+
+        "rotate" => {
+            let angle = transform_angle_radians(args.first()?)?;
+            Some(AffineTransform::rotate(angle))
+        }
+
+        "scale" => {
+            let sx = transform_length_px(name, args.first()?, text_flow_style, element_size, true)?;
+            let sy = args
+                .get(1)
+                .and_then(|v| transform_length_px(name, v, text_flow_style, element_size, true))
+                .unwrap_or(sx);
+            Some(AffineTransform::scale(sx, sy))
+        }
+
+        "translate" => {
+            let tx = transform_length_px(name, args.first()?, text_flow_style, element_size, true)?;
+            let ty = args
+                .get(1)
+                .and_then(|v| transform_length_px(name, v, text_flow_style, element_size, false))
+                .unwrap_or(0.0);
+            Some(AffineTransform::translate(tx, ty))
+        }
+
+        "translatex" => {
+            let tx = transform_length_px(name, args.first()?, text_flow_style, element_size, true)?;
+            Some(AffineTransform::translate(tx, 0.0))
+        }
+
+        "translatey" => {
+            let ty =
+                transform_length_px(name, args.first()?, text_flow_style, element_size, false)?;
+            Some(AffineTransform::translate(0.0, ty))
+        }
+
+        _ => None,
+    }
+}
+
+/// Parse the full `transform` property value into a single composed
+/// [`AffineTransform`]. Returns `None` for `none` (identity, no transform) or
+/// when the value cannot be parsed.
+fn parse_transform(
+    name: &str,
+    value: &SeparatedCssValues,
+    style: &Style,
+    text_flow_style: &TextFlowStyle,
+) -> Option<AffineTransform> {
+    if matches!(
+        value.as_separated_slice(),
+        separated_css_values_pat![Keyword(k)] if k.eq_ignore_ascii_case("none")
+    ) {
+        return None;
+    }
+    let mut accumulated = AffineTransform::identity();
+    for func in value.iter() {
+        let t = parse_transform_function(name, func, style, text_flow_style)?;
+        accumulated = accumulated.then(&t);
+    }
+    (!accumulated.eq(&AffineTransform::identity())).then_some(accumulated)
+}
+
+/// Apply `background-color` without touching image/gradient layers. The
+/// solid color is stored as the independent bottom color of `Background`.
+fn set_background_color(container_style: &mut ContainerStyle, color: Color) {
+    container_style.background.color = Some(color);
+}
+
+/// Preserve the line names from `grid-template-columns` alongside the track
+/// list. The layout backend stores track sizes, but does not carry CSS line
+/// names through to placement.
+fn named_grid_lines(value: &SeparatedCssValues) -> Vec<(String, Vec<usize>)> {
+    let mut lines: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut line = 1usize;
+    let mut in_names = false;
+
+    for value in value.iter() {
+        match value {
+            CssValue::Keyword(token) if token == "[" => in_names = true,
+            CssValue::Keyword(token) if token == "]" => in_names = false,
+            CssValue::Keyword(name) if in_names => {
+                if let Some((_, positions)) = lines.iter_mut().find(|(key, _)| key == name) {
+                    positions.push(line);
+                } else {
+                    lines.push((name.to_string(), vec![line]));
+                }
+            }
+            CssValue::Keyword(token) if token == "/" => {}
+            _ => line += 1,
+        }
+    }
+    lines
+}
+
+/// The font declaration a block may apply before the rest of it.
+///
+/// `em` lengths resolve against the element's own `font-size` (CSS 2.1
+/// §4.3.2), wherever the declaration that sets it sits in the block, so that
+/// declaration moves first. Hoisting it past another declaration of the same
+/// property would flip their precedence, so it only happens when neither
+/// `font-size` nor `line-height` — the two properties that decide `em` and
+/// line box heights, and that the `font` shorthand sets — precedes it.
+pub fn hoisted_font_declaration<'a>(
+    declarations: impl Iterator<Item = (&'a str, usize)>,
+) -> Option<String> {
+    let orders: Vec<(&str, usize)> = declarations
+        .filter(|(name, _)| matches!(*name, "font" | "font-size" | "line-height"))
+        .collect();
+    let order_of = |name: &str| {
+        orders
+            .iter()
+            .find(|(other, _)| *other == name)
+            .map(|(_, order)| *order)
+    };
+
+    let font = order_of("font");
+    let font_size = order_of("font-size");
+    let line_height = order_of("line-height");
+
+    if font.is_some_and(|font| {
+        [font_size, line_height]
+            .iter()
+            .flatten()
+            .all(|other| *other > font)
+    }) {
+        return Some("font".to_string());
+    }
+    match font_size {
+        Some(size) if font.is_none_or(|font| font > size) => Some("font-size".to_string()),
+        _ => None,
+    }
+}
+
+/// Resolve writing mode before logical sides, then the hoisted font and
+/// the remaining declarations in source order.
+pub fn declaration_apply_key(name: &str, order: usize, hoisted: Option<&str>) -> (u8, usize) {
+    let priority = if name == "writing-mode" {
+        0
+    } else if hoisted == Some(name) {
+        1
+    } else {
+        2
+    };
+    (priority, order)
+}
+
+fn block_edges<T>(mode: WritingMode, [top, right, bottom, left]: [T; 4]) -> (T, T) {
+    match mode {
+        WritingMode::HorizontalTb => (top, bottom),
+        WritingMode::VerticalRl => (right, left),
+        WritingMode::VerticalLr => (left, right),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Apply a comma-separated list to background layers, repeating values when
+/// the list is shorter than the layer count.
+fn repeat_over_layers<T: Copy>(
+    values: &[T],
+    layers: &mut [BackgroundLayer],
+    mut apply: impl FnMut(&mut BackgroundLayer, T),
+) {
+    if values.is_empty() {
+        return;
+    }
+    for (i, layer) in layers.iter_mut().enumerate() {
+        apply(layer, values[i % values.len()]);
+    }
+}
+
+pub fn apply_declaration(
+    name: &str,
+    value: &SeparatedCssValues,
     style: &mut Style,
     container_style: &mut ContainerStyle,
     text_style: &mut TextStyle,
@@ -207,7 +519,7 @@ pub fn apply_declaration(
 ) -> Option<()> {
     fn expand_box<T: Clone, F>(
         name: &str,
-        value: &CssValue,
+        value: &SeparatedCssValues,
         text_flow_style: &TextFlowStyle,
         resolve: &impl Fn(&str, &CssValue, &TextFlowStyle) -> Option<T>,
         mut set: F,
@@ -215,55 +527,50 @@ pub fn apply_declaration(
     where
         F: FnMut(T, T, T, T),
     {
-        let resolve = |v: &CssValue| -> Option<T> { resolve(name, v, text_flow_style) };
+        let eval = |item: &SeparatedCssValue| resolve(name, &item.value, text_flow_style);
 
-        match value {
-            CssValue::List(values) => {
-                let vals: Vec<T> = values.iter().map(resolve).collect::<Option<_>>()?;
-
-                match vals.as_slice() {
-                    [a] => set(a.clone(), a.clone(), a.clone(), a.clone()),
-                    [v, h] => set(v.clone(), h.clone(), v.clone(), h.clone()),
-                    [t, h, b] => set(t.clone(), h.clone(), b.clone(), h.clone()),
-                    [t, r, b, l] => set(t.clone(), r.clone(), b.clone(), l.clone()),
-                    _ => return None,
-                }
+        match value.as_separated_slice() {
+            [a] => {
+                let a = eval(a)?;
+                set(a.clone(), a.clone(), a.clone(), a);
             }
-
-            _ => {
-                let v = resolve(value)?;
-                set(v.clone(), v.clone(), v.clone(), v);
+            [v, h] => {
+                let v = eval(v)?;
+                let h = eval(h)?;
+                set(v.clone(), h.clone(), v.clone(), h);
             }
+            [t, h, b] => {
+                let t = eval(t)?;
+                let h = eval(h)?;
+                let b = eval(b)?;
+                set(t.clone(), h.clone(), b.clone(), h);
+            }
+            [t, r, b, l] => {
+                let t = eval(t)?;
+                let r = eval(r)?;
+                let b = eval(b)?;
+                let l = eval(l)?;
+                set(t, r, b, l);
+            }
+            _ => return None,
         }
 
         Some(())
     }
 
-    /// Split a border-radius value list on the `Keyword("/")` separator into
+    /// Split a border-radius value list on the `Keyword("/")` token into
     /// its horizontal and vertical components. Without a slash the vertical
     /// list is empty (meaning "use the horizontal value").
-    fn split_radius_lists<'a>(value: &'a CssValue) -> (Vec<&'a CssValue>, Vec<&'a CssValue>) {
-        match value {
-            CssValue::List(vals) => {
-                let mut horiz: Vec<&'a CssValue> = Vec::new();
-                let mut vert: Vec<&'a CssValue> = Vec::new();
-                let mut after_slash = false;
-                for v in vals {
-                    if let CssValue::Keyword(k) = v
-                        && k == "/"
-                    {
-                        after_slash = true;
-                        continue;
-                    }
-                    if after_slash {
-                        vert.push(v);
-                    } else {
-                        horiz.push(v);
-                    }
-                }
-                (horiz, vert)
-            }
-            _ => (vec![value], Vec::new()),
+    fn split_radius_lists(
+        value: &SeparatedCssValues,
+    ) -> (&[SeparatedCssValue], &[SeparatedCssValue]) {
+        let items = value.as_separated_slice();
+        match items
+            .iter()
+            .position(|item| matches!(&item.value, CssValue::Keyword(k) if k == "/"))
+        {
+            Some(index) => (&items[..index], &items[index + 1..]),
+            None => (items, &[]),
         }
     }
 
@@ -271,18 +578,33 @@ pub fn apply_declaration(
     /// [top-left, top-right, bottom-right, bottom-left].
     fn expand_radius_axis(
         name: &str,
-        values: &[&CssValue],
+        values: &[SeparatedCssValue],
         text_flow_style: &TextFlowStyle,
     ) -> Option<[Length; 4]> {
-        let vals: Vec<Length> = values
-            .iter()
-            .map(|v| resolve_css_len(name, std::slice::from_ref(v), text_flow_style))
-            .collect::<Option<_>>()?;
-        match vals.as_slice() {
-            [a] => Some([a.clone(), a.clone(), a.clone(), a.clone()]),
-            [v, h] => Some([v.clone(), h.clone(), v.clone(), h.clone()]),
-            [t, h, b] => Some([t.clone(), h.clone(), b.clone(), h.clone()]),
-            [t, r, b, l] => Some([t.clone(), r.clone(), b.clone(), l.clone()]),
+        let eval = |item: &SeparatedCssValue| resolve_css_len(name, &item.value, text_flow_style);
+        match values {
+            [a] => {
+                let a = eval(a)?;
+                Some([a.clone(), a.clone(), a.clone(), a])
+            }
+            [v, h] => {
+                let v = eval(v)?;
+                let h = eval(h)?;
+                Some([v.clone(), h.clone(), v.clone(), h])
+            }
+            [t, h, b] => {
+                let t = eval(t)?;
+                let h = eval(h)?;
+                let b = eval(b)?;
+                Some([t.clone(), h.clone(), b.clone(), h])
+            }
+            [t, r, b, l] => {
+                let t = eval(t)?;
+                let r = eval(r)?;
+                let b = eval(b)?;
+                let l = eval(l)?;
+                Some([t, r, b, l])
+            }
             _ => None,
         }
     }
@@ -291,15 +613,15 @@ pub fn apply_declaration(
     /// elliptical `/` form) into the four corners.
     fn parse_border_radius_shorthand(
         name: &str,
-        value: &CssValue,
+        value: &SeparatedCssValues,
         text_flow_style: &TextFlowStyle,
     ) -> Option<(CornerRadius, CornerRadius, CornerRadius, CornerRadius)> {
         let (horiz, vert) = split_radius_lists(value);
-        let h = expand_radius_axis(name, &horiz, text_flow_style)?;
+        let h = expand_radius_axis(name, horiz, text_flow_style)?;
         let v = if vert.is_empty() {
             h.clone()
         } else {
-            expand_radius_axis(name, &vert, text_flow_style)?
+            expand_radius_axis(name, vert, text_flow_style)?
         };
         Some((
             CornerRadius {
@@ -325,15 +647,15 @@ pub fn apply_declaration(
     /// or the elliptical `rx / ry` form.
     fn parse_corner_radius(
         name: &str,
-        value: &CssValue,
+        value: &SeparatedCssValues,
         text_flow_style: &TextFlowStyle,
     ) -> Option<CornerRadius> {
         let (horiz, vert) = split_radius_lists(value);
-        let x = expand_radius_axis(name, &horiz, text_flow_style)?;
+        let x = expand_radius_axis(name, horiz, text_flow_style)?;
         let y = if vert.is_empty() {
             x.clone()
         } else {
-            expand_radius_axis(name, &vert, text_flow_style)?
+            expand_radius_axis(name, vert, text_flow_style)?
         };
         Some(CornerRadius {
             x: x[0].clone(),
@@ -351,28 +673,184 @@ pub fn apply_declaration(
     }
 
     /// Expand an `overflow` shorthand (1 or 2 keywords) into per-axis flags.
-    fn overflow_flags(value: &CssValue) -> Option<(bool, bool)> {
-        match value {
-            CssValue::Keyword(k) => overflow_scrollable(k).map(|b| (b, b)),
-            CssValue::List(l) => {
-                let x = match l.first()? {
-                    CssValue::Keyword(k) => overflow_scrollable(k)?,
-                    _ => return None,
-                };
-                let y = match l.get(1) {
-                    Some(CssValue::Keyword(k)) => overflow_scrollable(k)?,
-                    Some(_) => return None,
-                    None => x,
-                };
-                Some((x, y))
+    fn overflow_flags(value: &SeparatedCssValues) -> Option<(bool, bool)> {
+        match value.as_separated_slice() {
+            separated_css_values_pat![Keyword(k)] => overflow_scrollable(k).map(|b| (b, b)),
+            separated_css_values_pat![Keyword(x) Keyword(y)] => {
+                Some((overflow_scrollable(x)?, overflow_scrollable(y)?))
             }
             _ => None,
         }
     }
 
+    /// Resolve a color token, mapping `currentColor` to the element's
+    /// computed text color when supplied.
+    fn resolve_color_token(
+        name: &str,
+        token: &CssValue,
+        color_scheme: ColorScheme,
+        current_color: Option<Color>,
+    ) -> Option<Color> {
+        if !could_be_css_color(token) {
+            return None;
+        }
+
+        if let CssValue::Keyword(k) = token
+            && k.eq_ignore_ascii_case("currentColor")
+        {
+            return current_color;
+        }
+        resolve_css_color(name, token, color_scheme)
+    }
+
+    /// Resolve one `outline-style` keyword.
+    fn parse_outline_style(keyword: &str) -> Option<BorderStyle> {
+        match keyword.to_ascii_lowercase().as_str() {
+            "none" => Some(BorderStyle::None),
+            "solid" | "auto" => Some(BorderStyle::Solid),
+            "dashed" => Some(BorderStyle::Dashed),
+            "dotted" => Some(BorderStyle::Dotted),
+            _ => None,
+        }
+    }
+
+    /// Parse `transform-origin` (`<position>` with optional ignored z value).
+    fn parse_transform_origin(
+        name: &str,
+        value: &SeparatedCssValues,
+        text_flow_style: &TextFlowStyle,
+    ) -> Option<TransformOrigin> {
+        enum Part {
+            X(Length),
+            Y(Length),
+            Center,
+            Offset(Length),
+        }
+        let part = |cv: &CssValue| -> Option<Part> {
+            if let CssValue::Keyword(k) = cv {
+                match k.to_ascii_lowercase().as_str() {
+                    "left" => return Some(Part::X(Length::Percent(0.0))),
+                    "right" => return Some(Part::X(Length::Percent(100.0))),
+                    "top" => return Some(Part::Y(Length::Percent(0.0))),
+                    "bottom" => return Some(Part::Y(Length::Percent(100.0))),
+                    "center" => return Some(Part::Center),
+                    _ => {}
+                }
+            }
+            let len = resolve_css_len(name, cv, text_flow_style)?;
+            Some(Part::Offset(len))
+        };
+        let axis_x = |p: Part| -> Option<Length> {
+            match p {
+                Part::X(l) | Part::Offset(l) => Some(l),
+                Part::Center => Some(Length::Percent(50.0)),
+                Part::Y(_) => None,
+            }
+        };
+        let axis_y = |p: Part| -> Option<Length> {
+            match p {
+                Part::Y(l) | Part::Offset(l) => Some(l),
+                Part::Center => Some(Length::Percent(50.0)),
+                Part::X(_) => None,
+            }
+        };
+        let items = value.as_separated_slice();
+        if items.is_empty() || items.len() > 3 {
+            return None;
+        }
+        // An optional third value is the z offset, which layout ignores.
+        if let Some(third) = items.get(2) {
+            part(&third.value)?;
+        }
+        let (x, y) = match items {
+            [only] => match part(&only.value)? {
+                Part::Y(y) => (Length::Percent(50.0), y),
+                Part::X(x) => (x, Length::Percent(50.0)),
+                Part::Center => (Length::Percent(50.0), Length::Percent(50.0)),
+                Part::Offset(x) => (x, Length::Percent(50.0)),
+            },
+            [a, b, ..] => {
+                let pa = part(&a.value)?;
+                let pb = part(&b.value)?;
+                match (&pa, &pb) {
+                    (Part::Y(_), _) => (axis_x(pb)?, axis_y(pa)?),
+                    _ => (axis_x(pa)?, axis_y(pb)?),
+                }
+            }
+            _ => return None,
+        };
+        Some(TransformOrigin { x, y })
+    }
+
+    /// Parse a comma-separated `box-shadow` list.
+    fn parse_box_shadows(
+        name: &str,
+        value: &SeparatedCssValues,
+        text_flow_style: &TextFlowStyle,
+        color_scheme: ColorScheme,
+        current_color: Color,
+    ) -> Option<Vec<BoxShadow>> {
+        let mut groups: Vec<Vec<&CssValue>> = Vec::new();
+        let mut current: Vec<&CssValue> = Vec::new();
+        for item in value.as_separated_slice() {
+            current.push(&item.value);
+            if item.separator == ValueSeparator::Comma {
+                groups.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            groups.push(current);
+        }
+        if groups.is_empty() {
+            return None;
+        }
+        let mut shadows = Vec::with_capacity(groups.len());
+        for group in groups {
+            let mut inset = false;
+            let mut color: Option<Color> = None;
+            let mut lengths: Vec<Length> = Vec::new();
+            for cv in group {
+                if let CssValue::Keyword(k) = cv
+                    && k.eq_ignore_ascii_case("inset")
+                    && !inset
+                {
+                    inset = true;
+                    continue;
+                }
+                if color.is_none()
+                    && let Some(c) =
+                        resolve_color_token(name, cv, color_scheme, Some(current_color))
+                {
+                    color = Some(c);
+                    continue;
+                }
+                if lengths.len() < 4
+                    && let Some(l) = resolve_css_len(name, cv, text_flow_style)
+                {
+                    lengths.push(l);
+                    continue;
+                }
+                return None;
+            }
+            if !(2..=4).contains(&lengths.len()) {
+                return None;
+            }
+            let zero = Length::Px(0.0);
+            shadows.push(BoxShadow {
+                offset_x: lengths[0].clone(),
+                offset_y: lengths[1].clone(),
+                blur: lengths.get(2).cloned().unwrap_or_else(|| zero.clone()),
+                spread: lengths.get(3).cloned().unwrap_or(zero),
+                color: color.unwrap_or(current_color),
+                inset,
+            });
+        }
+        Some(shadows)
+    }
+
     fn parse_border_shorthand(
         name: &str,
-        value: &CssValue,
+        value: &SeparatedCssValues,
         text_flow_style: &TextFlowStyle,
         color_scheme: ColorScheme,
     ) -> Option<(Option<Length>, Option<BorderStyle>, Option<Color>)> {
@@ -380,17 +858,10 @@ pub fn apply_declaration(
         let mut style_v: Option<BorderStyle> = None;
         let mut color_v: Option<Color> = None;
 
-        let items: Vec<&CssValue> = match value {
-            CssValue::List(values) => values.iter().collect(),
-            _ => vec![value],
-        };
-
-        for v in items {
-            let token = v;
-
+        for token in value.iter() {
             // try as length (numeric lengths)
             if width.is_none()
-                && let Some(l) = resolve_css_len(name, std::slice::from_ref(token), text_flow_style)
+                && let Some(l) = resolve_css_len(name, token, text_flow_style)
             {
                 width = Some(l);
                 continue;
@@ -461,19 +932,23 @@ pub fn apply_declaration(
 
     fn parse_clip_path(
         name: &str,
-        value: &CssValue,
+        value: &SeparatedCssValues,
         text_flow_style: &TextFlowStyle,
     ) -> Option<ClipPath> {
-        match value {
-            CssValue::Keyword(kw) if kw.eq_ignore_ascii_case("none") => Some(ClipPath::None),
+        match value.as_separated_slice() {
+            separated_css_values_pat![Keyword(kw)] if kw.eq_ignore_ascii_case("none") => {
+                Some(ClipPath::None)
+            }
 
-            CssValue::Function(func, args) if func.eq_ignore_ascii_case("circle") => {
+            separated_css_values_pat![Function(func, args)]
+                if func.eq_ignore_ascii_case("circle") =>
+            {
                 let mut radius = 0.5f32; // default: closest-side
                 let mut center_x = 0.5f32;
                 let mut center_y = 0.5f32;
                 let mut after_at = false;
 
-                for arg in args.iter().flatten() {
+                for arg in args.iter() {
                     match arg {
                         CssValue::Keyword(k) if k.eq_ignore_ascii_case("at") => {
                             after_at = true;
@@ -496,13 +971,9 @@ pub fn apply_declaration(
                         CssValue::Length(v, unit) => {
                             let pct = match unit {
                                 Unit::Percent => v / 100.0,
-                                _ => resolve_css_len(
-                                    name,
-                                    std::slice::from_ref(arg),
-                                    text_flow_style,
-                                )
-                                .map(|l| length_to_px(&l, text_flow_style.font_size) / 100.0)
-                                .unwrap_or(0.0),
+                                _ => resolve_css_len(name, arg, text_flow_style)
+                                    .map(|l| length_to_px(&l, text_flow_style.font_size) / 100.0)
+                                    .unwrap_or(0.0),
                             };
                             if after_at {
                                 // Two position values: x y
@@ -537,7 +1008,9 @@ pub fn apply_declaration(
                 })
             }
 
-            CssValue::Function(func, args) if func.eq_ignore_ascii_case("ellipse") => {
+            separated_css_values_pat![Function(func, args)]
+                if func.eq_ignore_ascii_case("ellipse") =>
+            {
                 let mut rx = 0.5f32;
                 let mut ry = 0.5f32;
                 let mut center_x = 0.5f32;
@@ -545,7 +1018,7 @@ pub fn apply_declaration(
                 let mut after_at = false;
                 let mut got_ry = false;
 
-                for arg in args.iter().flatten() {
+                for arg in args.iter() {
                     match arg {
                         CssValue::Keyword(k) if k.eq_ignore_ascii_case("at") => {
                             after_at = true;
@@ -560,13 +1033,9 @@ pub fn apply_declaration(
                         CssValue::Length(v, unit) => {
                             let pct = match unit {
                                 Unit::Percent => v / 100.0,
-                                _ => resolve_css_len(
-                                    name,
-                                    std::slice::from_ref(arg),
-                                    text_flow_style,
-                                )
-                                .map(|l| length_to_px(&l, text_flow_style.font_size) / 100.0)
-                                .unwrap_or(0.0),
+                                _ => resolve_css_len(name, arg, text_flow_style)
+                                    .map(|l| length_to_px(&l, text_flow_style.font_size) / 100.0)
+                                    .unwrap_or(0.0),
                             };
                             if after_at {
                                 if center_x != 0.5 {
@@ -606,14 +1075,16 @@ pub fn apply_declaration(
                 })
             }
 
-            CssValue::Function(func, args) if func.eq_ignore_ascii_case("inset") => {
+            separated_css_values_pat![Function(func, args)]
+                if func.eq_ignore_ascii_case("inset") =>
+            {
                 let mut top = 0.0f32;
                 let mut right = 0.0f32;
                 let mut bottom = 0.0f32;
                 let mut left = 0.0f32;
                 let mut idx = 0;
 
-                for arg in args.iter().flatten() {
+                for arg in args.iter() {
                     if let CssValue::Keyword(k) = arg
                         && k.eq_ignore_ascii_case("round")
                     {
@@ -621,11 +1092,9 @@ pub fn apply_declaration(
                     }
                     let pct = match arg {
                         CssValue::Length(v, Unit::Percent) => v / 100.0,
-                        CssValue::Length(v, _) => {
-                            resolve_css_len(name, std::slice::from_ref(arg), text_flow_style)
-                                .map(|l| length_to_px(&l, text_flow_style.font_size) / 100.0)
-                                .unwrap_or(*v / 100.0)
-                        }
+                        CssValue::Length(v, _) => resolve_css_len(name, arg, text_flow_style)
+                            .map(|l| length_to_px(&l, text_flow_style.font_size) / 100.0)
+                            .unwrap_or(*v / 100.0),
                         CssValue::Number(n) => *n,
                         _ => continue,
                     };
@@ -661,21 +1130,21 @@ pub fn apply_declaration(
             // top-left corner: the clip rectangle spans x ∈ [left, right) and
             // y ∈ [top, bottom). `rect(0 0 0 0)` is therefore a zero-area
             // rectangle (unlike `inset(0 0 0 0)`, which covers the whole box).
-            CssValue::Function(func, args) if func.eq_ignore_ascii_case("rect") => {
+            separated_css_values_pat![Function(func, args)]
+                if func.eq_ignore_ascii_case("rect") =>
+            {
                 let mut top = 0.0f32;
                 let mut right = 0.0f32;
                 let mut bottom = 0.0f32;
                 let mut left = 0.0f32;
                 let mut idx = 0;
 
-                for arg in args.iter().flatten() {
+                for arg in args.iter() {
                     let pct = match arg {
                         CssValue::Length(v, Unit::Percent) => v / 100.0,
-                        CssValue::Length(v, _) => {
-                            resolve_css_len(name, std::slice::from_ref(arg), text_flow_style)
-                                .map(|l| length_to_px(&l, text_flow_style.font_size) / 100.0)
-                                .unwrap_or(*v / 100.0)
-                        }
+                        CssValue::Length(v, _) => resolve_css_len(name, arg, text_flow_style)
+                            .map(|l| length_to_px(&l, text_flow_style.font_size) / 100.0)
+                            .unwrap_or(*v / 100.0),
                         CssValue::Number(n) => *n,
                         _ => continue,
                     };
@@ -696,10 +1165,12 @@ pub fn apply_declaration(
                 })
             }
 
-            CssValue::Function(func, args) if func.eq_ignore_ascii_case("polygon") => {
+            separated_css_values_pat![Function(func, args)]
+                if func.eq_ignore_ascii_case("polygon") =>
+            {
                 let mut points = Vec::new();
                 let mut x_opt: Option<f32> = None;
-                for arg in args.iter().flatten() {
+                for arg in args.iter() {
                     match arg {
                         CssValue::Length(v, Unit::Percent) => {
                             let pct = v / 100.0;
@@ -710,10 +1181,9 @@ pub fn apply_declaration(
                             }
                         }
                         CssValue::Length(v, _) => {
-                            let pct =
-                                resolve_css_len(name, std::slice::from_ref(arg), text_flow_style)
-                                    .map(|l| length_to_px(&l, text_flow_style.font_size) / 100.0)
-                                    .unwrap_or(*v / 100.0);
+                            let pct = resolve_css_len(name, arg, text_flow_style)
+                                .map(|l| length_to_px(&l, text_flow_style.font_size) / 100.0)
+                                .unwrap_or(*v / 100.0);
                             if let Some(x) = x_opt.take() {
                                 points.push((x, pct));
                             } else {
@@ -748,7 +1218,30 @@ pub fn apply_declaration(
         }
     }
 
-    match (name, value) {
+    match (name, value.as_separated_slice()) {
+        ("all", separated_css_values_pat![Keyword(keyword)]) => {
+            let saved_direction = container_style.direction;
+            match keyword.as_str() {
+                "initial" | "unset" | "revert" | "revert-layer" => {
+                    *style = DEFAULT_STYLE.clone();
+                    *container_style = DEFAULT_CONTAINER_STYLE.clone();
+                    *text_style = DEFAULT_TEXT_STYLE.clone();
+                    *text_flow_style = DEFAULT_TEXT_FLOW_STYLE.clone();
+                    overflow.x = false;
+                    overflow.y = false;
+                }
+                "inherit" => {
+                    *style = parent_style.clone();
+                    *container_style = parent_container_style.clone();
+                    *text_style = parent_text_style.clone();
+                    *text_flow_style = parent_text_flow_style.clone();
+                }
+                _ => return None,
+            }
+            container_style.direction = saved_direction;
+            return Some(());
+        }
+
         /* ======================
          * Display
          * ====================== */
@@ -759,31 +1252,29 @@ pub fn apply_declaration(
                 parent_style,
                 DEFAULT_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 Display::parse(v.as_str())?
             );
         }
 
         ("z-index", _) => {
-            let f = |v: &CssValue| match v {
-                CssValue::Number(v) => {
-                    if v.is_finite() && v.fract().abs() < f32::EPSILON {
-                        Some(Some(*v as i32))
-                    } else {
-                        None
-                    }
-                }
-                CssValue::Keyword(v) if v.eq_ignore_ascii_case("auto") => Some(None),
-                _ => None,
-            };
-
             apply_property!(
                 z_index,
                 container_style,
                 parent_container_style,
                 DEFAULT_CONTAINER_STYLE,
                 value,
-                f(value)?
+                match value.as_separated_slice() {
+                    separated_css_values_pat![Number(v)]
+                        if v.is_finite() && v.fract().abs() < f32::EPSILON =>
+                    {
+                        Some(*v as i32)
+                    }
+                    separated_css_values_pat![Keyword(v)] if v.eq_ignore_ascii_case("auto") => {
+                        None
+                    }
+                    _ => return None,
+                }
             );
         }
 
@@ -801,7 +1292,7 @@ pub fn apply_declaration(
                 parent_container_style,
                 DEFAULT_CONTAINER_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 f(v)?
             );
         }
@@ -810,19 +1301,19 @@ pub fn apply_declaration(
             // Non-inherited. `<number>` (0..=1) or `<percentage>` per CSS Color 4;
             // out-of-range values clamp. The `initial`/`inherit` branches of
             // `apply_property!` restore 1.0 / carry the parent's opacity.
-            let f = |v: &CssValue| match v {
-                CssValue::Number(value) => Some(value.clamp(0.0, 1.0)),
-                CssValue::Length(value, Unit::Percent) => Some((value / 100.0).clamp(0.0, 1.0)),
-                _ => None,
-            };
-
             apply_property!(
                 opacity,
                 container_style,
                 parent_container_style,
                 DEFAULT_CONTAINER_STYLE,
                 value,
-                f(value)?
+                match value.as_separated_slice() {
+                    separated_css_values_pat![Number(v)] => v.clamp(0.0, 1.0),
+                    separated_css_values_pat![Length(v, Unit::Percent)] => {
+                        (v / 100.0).clamp(0.0, 1.0)
+                    }
+                    _ => return None,
+                }
             );
         }
 
@@ -840,7 +1331,7 @@ pub fn apply_declaration(
                 parent_container_style,
                 DEFAULT_CONTAINER_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 f(v)?
             );
         }
@@ -860,35 +1351,19 @@ pub fn apply_declaration(
                 parent_container_style,
                 DEFAULT_CONTAINER_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 f(v)?
             );
         }
 
         ("cursor", _) => {
-            let f = |v: &SmolStr| match v.as_str() {
-                "auto" => Some(CursorStyle::Auto),
-                "default" => Some(CursorStyle::Default),
-                "none" => Some(CursorStyle::None),
-                "pointer" => Some(CursorStyle::Pointer),
-                "text" => Some(CursorStyle::Text),
-                "move" => Some(CursorStyle::Move),
-                "not-allowed" => Some(CursorStyle::NotAllowed),
-                "wait" => Some(CursorStyle::Wait),
-                "crosshair" => Some(CursorStyle::Crosshair),
-                "grab" => Some(CursorStyle::Grab),
-                "grabbing" => Some(CursorStyle::Grabbing),
-                _ => None,
-            };
-
             apply_property!(
                 cursor,
                 container_style,
                 parent_container_style,
                 DEFAULT_CONTAINER_STYLE,
                 value,
-                CssValue::Keyword(v),
-                f(v)?
+                parse_cursor_value(value, text_flow_style.font_size)
             );
         }
 
@@ -896,69 +1371,107 @@ pub fn apply_declaration(
          * Color / Text
          * ====================== */
         ("background-color", _) => {
-            let color = match value {
-                CssValue::Keyword(kw) if kw.eq_ignore_ascii_case("inherit") => text_style.color,
-                CssValue::Keyword(kw) if kw.eq_ignore_ascii_case("currentColor") => {
+            let color = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(kw)] if kw.eq_ignore_ascii_case("inherit") => {
                     text_style.color
                 }
-                CssValue::Keyword(kw)
+                separated_css_values_pat![Keyword(kw)]
+                    if kw.eq_ignore_ascii_case("currentColor") =>
+                {
+                    text_style.color
+                }
+                separated_css_values_pat![Keyword(kw)]
                     if kw.eq_ignore_ascii_case("initial") || kw.eq_ignore_ascii_case("unset") =>
                 {
                     Color(0, 0, 0, 0)
                 }
-                _ => resolve_css_color(name, value, color_scheme)?,
+                _ => resolve_css_color(name, value.try_as_single()?, color_scheme)?,
             };
-            match &mut container_style.background {
-                Background::Image {
-                    color: image_color, ..
-                } => *image_color = color,
-                _ => container_style.background = Background::Color(color),
-            };
+            set_background_color(container_style, color);
         }
 
         ("background", _) => {
-            container_style.background =
-                parse_background_shorthand(name, value, text_style, text_flow_style, color_scheme)?;
-            apply_background_shorthand_geometry(value, text_flow_style.font_size, container_style);
-        }
-
-        ("background-image", _) => {
-            let existing_color = match &container_style.background {
-                Background::Color(color) | Background::Image { color, .. } => *color,
-                Background::Gradient(_) => Color(0, 0, 0, 0),
-            };
-            let parsed =
-                parse_background_shorthand(name, value, text_style, text_flow_style, color_scheme)?;
-            container_style.background = match parsed {
-                Background::Image { source, image, .. } => Background::Image {
-                    source,
-                    image,
-                    color: existing_color,
-                },
-                Background::Color(Color(_, _, _, 0)) => Background::Color(existing_color),
-                other => other,
-            };
-        }
-
-        ("background-repeat", _) => {
             apply_property!(
-                background_repeat,
+                background,
                 container_style,
                 parent_container_style,
                 DEFAULT_CONTAINER_STYLE,
                 value,
-                parse_background_repeat(value)?
+                parse_background_shorthand(name, value, text_style, text_flow_style, color_scheme)?
+            );
+        }
+
+        ("background-image", _) => {
+            let existing_color = container_style.background.color;
+            let layers = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(v)] if v == "initial" || v == "unset" => {
+                    Vec::new()
+                }
+                separated_css_values_pat![Keyword(v)] if v == "inherit" => {
+                    parent_container_style.background.layers.clone()
+                }
+                _ => {
+                    parse_background_image(name, value, text_style, text_flow_style, color_scheme)?
+                }
+            };
+            container_style.background = Background {
+                color: existing_color,
+                layers,
+            };
+        }
+
+        ("background-repeat", _) => {
+            let repeats = parse_background_repeat(value)?;
+            repeat_over_layers(
+                &repeats,
+                &mut container_style.background.layers,
+                |layer, repeat| layer.repeat = repeat,
             );
         }
 
         ("background-size", _) => {
-            container_style.background_size =
-                parse_background_size(value, text_flow_style.font_size)?;
+            let sizes = parse_background_size(value, text_flow_style.font_size)?;
+            repeat_over_layers(
+                &sizes,
+                &mut container_style.background.layers,
+                |layer, size| layer.size = size,
+            );
         }
 
         ("background-position", _) => {
-            container_style.background_position =
-                parse_background_position(value, text_flow_style.font_size)?;
+            let positions = parse_background_position(value, text_flow_style.font_size)?;
+            repeat_over_layers(
+                &positions,
+                &mut container_style.background.layers,
+                |layer, position| layer.position = position,
+            );
+        }
+
+        ("background-clip", _) => {
+            let clips = parse_background_clip(value)?;
+            repeat_over_layers(
+                &clips,
+                &mut container_style.background.layers,
+                |layer, clip| layer.clip = clip,
+            );
+        }
+
+        ("background-origin", _) => {
+            let origins = parse_background_origin(value)?;
+            repeat_over_layers(
+                &origins,
+                &mut container_style.background.layers,
+                |layer, origin| layer.origin = origin,
+            );
+        }
+
+        ("background-attachment", _) => {
+            let attachments = parse_background_attachment(value)?;
+            repeat_over_layers(
+                &attachments,
+                &mut container_style.background.layers,
+                |layer, attachment| layer.attachment = attachment,
+            );
         }
 
         ("color", _) => {
@@ -968,7 +1481,7 @@ pub fn apply_declaration(
                 parent_text_style,
                 DEFAULT_TEXT_STYLE,
                 value,
-                resolve_css_color(name, value, color_scheme)?
+                resolve_css_color(name, value.try_as_single()?, color_scheme)?
             );
         }
 
@@ -976,27 +1489,39 @@ pub fn apply_declaration(
         ("color-scheme", _) => {}
 
         ("font-size", _) => {
-            let px = match value {
-                CssValue::Keyword(k) => match k.to_ascii_lowercase().as_str() {
-                    // CSS 2.1 §15.7 absolute sizes, keyed to a 16px medium.
-                    "xx-small" => Some(9.0),
-                    "x-small" => Some(10.0),
-                    "small" => Some(13.0),
-                    "medium" => Some(16.0),
-                    "large" => Some(18.0),
-                    "x-large" => Some(24.0),
-                    "xx-large" => Some(32.0),
-                    // Relative to the inherited size.
-                    "smaller" => Some(text_flow_style.font_size * 5.0 / 6.0),
-                    "larger" => Some(text_flow_style.font_size * 6.0 / 5.0),
-                    _ => None,
-                },
-                _ => {
-                    let len = resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?;
-                    Some(resolve_font_size_px(&len, text_flow_style.font_size)?)
+            apply_property!(
+                font_size,
+                text_flow_style,
+                parent_text_flow_style,
+                DEFAULT_TEXT_FLOW_STYLE,
+                value,
+                {
+                    let px = match value.as_separated_slice() {
+                        separated_css_values_pat![Keyword(k)] => {
+                            match k.to_ascii_lowercase().as_str() {
+                                // CSS 2.1 §15.7 absolute sizes, keyed to a 16px medium.
+                                "xx-small" => Some(9.0),
+                                "x-small" => Some(10.0),
+                                "small" => Some(13.0),
+                                "medium" => Some(16.0),
+                                "large" => Some(18.0),
+                                "x-large" => Some(24.0),
+                                "xx-large" => Some(32.0),
+                                // Relative to the inherited size.
+                                "smaller" => Some(text_flow_style.font_size * 5.0 / 6.0),
+                                "larger" => Some(text_flow_style.font_size * 6.0 / 5.0),
+                                _ => None,
+                            }
+                        }
+                        _ => {
+                            let single = value.try_as_single()?;
+                            let len = resolve_css_len(name, single, text_flow_style)?;
+                            Some(resolve_font_size_px(&len, text_flow_style.font_size)?)
+                        }
+                    }?;
+                    px
                 }
-            }?;
-            text_flow_style.font_size = px;
+            );
         }
 
         ("line-height", _) => {
@@ -1005,13 +1530,13 @@ pub fn apply_declaration(
                 CssValue::Keyword(v) if v.eq_ignore_ascii_case("normal") => {
                     Some(LineHeight::Normal)
                 }
-                _ => match resolve_calc_value(name, v, text_flow_style) {
+                _ => match resolve_css_calc_value(name, v, text_flow_style) {
                     Some(CalcValue::Number(factor)) => Some(LineHeight::Number(factor)),
                     Some(CalcValue::Length(len)) => Some(LineHeight::Px(length_to_px(
                         &len,
                         text_flow_style.font_size,
                     ))),
-                    None => None,
+                    Some(CalcValue::Angle(_)) | None => None,
                 },
             };
 
@@ -1021,18 +1546,18 @@ pub fn apply_declaration(
                 parent_text_flow_style,
                 DEFAULT_TEXT_FLOW_STYLE,
                 value,
-                f(value)?
+                f(value.try_as_single()?)?
             );
         }
 
-        ("font-weight", CssValue::Keyword(v)) => {
+        ("font-weight", separated_css_values_pat![Keyword(v)]) => {
             text_style.font_weight = match v.as_str() {
                 "normal" => FontWeight::NORMAL,
                 "bold" => FontWeight::BOLD,
                 _ => text_style.font_weight,
             };
         }
-        ("font-weight", CssValue::Number(v)) => {
+        ("font-weight", separated_css_values_pat![Number(v)]) => {
             text_style.font_weight = FontWeight(*v as u16);
         }
 
@@ -1043,7 +1568,7 @@ pub fn apply_declaration(
                 parent_text_style,
                 DEFAULT_TEXT_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 match v.as_str() {
                     "normal" => FontStyle::Normal,
                     "italic" => FontStyle::Italic,
@@ -1054,18 +1579,21 @@ pub fn apply_declaration(
         }
 
         ("font-family", _) => {
-            let families = extract_font_families(value);
-            if !families.is_empty() {
-                text_style.font_families = families;
-            }
+            apply_property!(
+                font_families,
+                text_style,
+                parent_text_style,
+                DEFAULT_TEXT_STYLE,
+                value,
+                extract_font_families(value)
+            );
         }
 
-        ("font", v) => {
+        ("font", _) => {
             // CSS `font` shorthand:
             // [ [ <'font-style'> || <'font-variant'> || <'font-weight'> ] font-size [/ line-height]? font-family ]
-            let values: Vec<&CssValue> = match v {
-                CssValue::List(list) => list.iter().collect(),
-                CssValue::Keyword(kw) if kw.eq_ignore_ascii_case("inherit") => {
+            match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(kw)] if kw.eq_ignore_ascii_case("inherit") => {
                     text_style.font_style = parent_text_style.font_style;
                     text_style.font_weight = parent_text_style.font_weight;
                     text_style
@@ -1075,7 +1603,7 @@ pub fn apply_declaration(
                     text_flow_style.line_height = parent_text_flow_style.line_height;
                     return Some(());
                 }
-                CssValue::Keyword(kw) if kw.eq_ignore_ascii_case("initial") => {
+                separated_css_values_pat![Keyword(kw)] if kw.eq_ignore_ascii_case("initial") => {
                     text_style.font_style = DEFAULT_TEXT_STYLE.font_style;
                     text_style.font_weight = DEFAULT_TEXT_STYLE.font_weight;
                     text_style
@@ -1085,9 +1613,10 @@ pub fn apply_declaration(
                     text_flow_style.line_height = DEFAULT_TEXT_FLOW_STYLE.line_height;
                     return Some(());
                 }
-                _ => return None,
-            };
+                _ => {}
+            }
 
+            let values = value.as_separated_slice();
             if values.is_empty() {
                 return None;
             }
@@ -1095,21 +1624,17 @@ pub fn apply_declaration(
             // font-size (first <length>) is required.
             let font_size_idx = values
                 .iter()
-                .position(|v| matches!(v, CssValue::Length(_, _)))?;
+                .position(|item| matches!(&item.value, CssValue::Length(_, _)))?;
 
             // Resolve font-size.
-            let len = resolve_css_len(
-                name,
-                std::slice::from_ref(values[font_size_idx]),
-                text_flow_style,
-            )?;
+            let len = resolve_css_len(name, &values[font_size_idx].value, text_flow_style)?;
             let px = resolve_font_size_px(&len, text_flow_style.font_size)?;
             text_flow_style.font_size = px;
 
             // Everything before font-size is font-style / font-weight keywords.
-            for v in &values[..font_size_idx] {
-                if let CssValue::Keyword(kw) = v {
-                    match kw.as_str() {
+            for item in &values[..font_size_idx] {
+                match &item.value {
+                    CssValue::Keyword(kw) => match kw.as_str() {
                         "italic" => text_style.font_style = FontStyle::Italic,
                         "oblique" => text_style.font_style = FontStyle::Oblique,
                         "normal" => text_style.font_style = FontStyle::Normal,
@@ -1123,13 +1648,13 @@ pub fn apply_declaration(
                             }
                         }
                         _ => {}
+                    },
+                    CssValue::Number(n)
+                        if *n >= 100.0 && *n <= 900.0 && n.fract().abs() < f32::EPSILON =>
+                    {
+                        text_style.font_weight = FontWeight(*n as u16);
                     }
-                } else if let CssValue::Number(n) = v
-                    && *n >= 100.0
-                    && *n <= 900.0
-                    && n.fract().abs() < f32::EPSILON
-                {
-                    text_style.font_weight = FontWeight(*n as u16);
+                    _ => {}
                 }
             }
 
@@ -1137,10 +1662,10 @@ pub fn apply_declaration(
             let after = &values[font_size_idx + 1..];
             let family_start = if after
                 .first()
-                .is_some_and(|v| matches!(v, CssValue::Keyword(k) if k == "/"))
+                .is_some_and(|item| matches!(&item.value, CssValue::Keyword(k) if k == "/"))
             {
                 if after.len() > 1 {
-                    match resolve_calc_value(name, after[1], text_flow_style) {
+                    match resolve_css_calc_value(name, &after[1].value, text_flow_style) {
                         Some(CalcValue::Number(factor)) => {
                             text_flow_style.line_height = LineHeight::Number(factor);
                         }
@@ -1148,7 +1673,7 @@ pub fn apply_declaration(
                             text_flow_style.line_height =
                                 LineHeight::Px(length_to_px(&lh_len, text_flow_style.font_size));
                         }
-                        None => {}
+                        Some(CalcValue::Angle(_)) | None => {}
                     }
                     2 // skip `/` and line-height value
                 } else {
@@ -1161,14 +1686,14 @@ pub fn apply_declaration(
             // Rest is font-family.
             let family_values = &values[font_size_idx + 1 + family_start..];
             if !family_values.is_empty() {
-                let families: Vec<String> = family_values
-                    .iter()
-                    .filter_map(|v| match v {
-                        CssValue::Keyword(k) if !k.is_empty() => Some(k.to_string()),
-                        CssValue::String(s) if !s.is_empty() => Some(s.clone()),
-                        _ => None,
-                    })
-                    .collect();
+                let mut families = Vec::new();
+                for item in family_values {
+                    match &item.value {
+                        CssValue::Keyword(k) if !k.is_empty() => families.push(k.to_string()),
+                        CssValue::String(s) if !s.is_empty() => families.push(s.clone()),
+                        _ => {}
+                    }
+                }
                 if !families.is_empty() {
                     text_style.font_families = families;
                 }
@@ -1177,12 +1702,8 @@ pub fn apply_declaration(
             return Some(());
         }
 
-        ("text-decoration", v) => {
-            let items: Vec<&CssValue> = match v {
-                CssValue::List(list) => list.iter().collect(),
-                _ => vec![v],
-            };
-            for item in items {
+        ("text-decoration", _) => {
+            for item in value.iter() {
                 match item {
                     CssValue::Keyword(k) => match k.as_str() {
                         "none" => text_style.text_decoration = TextDecoration::None,
@@ -1201,9 +1722,14 @@ pub fn apply_declaration(
         }
 
         ("text-decoration-color", _) => {
-            if let Some(c) = resolve_css_color(name, value, color_scheme) {
-                text_style.text_decoration_color = Some(c);
-            }
+            apply_property!(
+                text_decoration_color,
+                text_style,
+                parent_text_style,
+                DEFAULT_TEXT_STYLE,
+                value,
+                resolve_css_color(name, value.try_as_single()?, color_scheme).map(Some)?
+            );
         }
 
         ("vertical-align", _) => {
@@ -1213,7 +1739,7 @@ pub fn apply_declaration(
                 parent_text_flow_style,
                 DEFAULT_TEXT_FLOW_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 match v.as_str() {
                     "sub" => VerticalAlign::Sub,
                     "super" | "sup" => VerticalAlign::Super,
@@ -1229,7 +1755,7 @@ pub fn apply_declaration(
                 parent_text_style,
                 DEFAULT_TEXT_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 match v.as_str() {
                     "none" => TextTransform::None,
                     "uppercase" => TextTransform::Uppercase,
@@ -1246,7 +1772,7 @@ pub fn apply_declaration(
                 parent_text_flow_style,
                 DEFAULT_TEXT_FLOW_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 match v.as_str() {
                     "left" => TextAlign::Left,
                     "center" => TextAlign::Center,
@@ -1263,7 +1789,7 @@ pub fn apply_declaration(
                 parent_text_flow_style,
                 DEFAULT_TEXT_FLOW_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 match v.as_str() {
                     "normal" => WhiteSpace::Normal,
                     "nowrap" => WhiteSpace::Nowrap,
@@ -1286,7 +1812,7 @@ pub fn apply_declaration(
                 parent_style,
                 DEFAULT_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 match v.as_str() {
                     "content-box" => BoxSizing::ContentBox,
                     "border-box" => BoxSizing::BorderBox,
@@ -1295,15 +1821,14 @@ pub fn apply_declaration(
             );
         }
 
-        ("margin", v) => {
+        ("margin", _) => {
             expand_box(
                 name,
-                v,
+                value,
                 text_flow_style,
                 &|_, cv, tfs| match cv {
                     CssValue::Keyword(s) if s == "auto" => Some(ui_layout::LengthOrAuto::Auto),
-                    _ => resolve_css_len(name, std::slice::from_ref(cv), tfs)
-                        .map(ui_layout::LengthOrAuto::Length),
+                    _ => resolve_css_len(name, cv, tfs).map(ui_layout::LengthOrAuto::Length),
                 },
                 |t, r, b, l| {
                     style.spacing.margin_top = t;
@@ -1325,10 +1850,37 @@ pub fn apply_declaration(
         ("margin-left", _) => {
             style.spacing.margin_left = resolve_css_len_auto(name, value, text_flow_style)?;
         }
+        ("margin-block" | "margin-block-start" | "margin-block-end", _) => {
+            let spacing = &mut style.spacing;
+            let (start, end) = block_edges(
+                container_style.writing_mode,
+                [
+                    &mut spacing.margin_top,
+                    &mut spacing.margin_right,
+                    &mut spacing.margin_bottom,
+                    &mut spacing.margin_left,
+                ],
+            );
+            match name {
+                "margin-block-start" => {
+                    *start = resolve_css_len_auto(name, value, text_flow_style)?
+                }
+                "margin-block-end" => *end = resolve_css_len_auto(name, value, text_flow_style)?,
+                _ => {
+                    let (a, b) = one_or_two_values(value)?;
+                    (*start, *end) = (
+                        resolve_css_len_auto_value(name, a, text_flow_style)?,
+                        resolve_css_len_auto_value(name, b, text_flow_style)?,
+                    );
+                }
+            }
+        }
         ("margin-inline", _) => {
             let values = one_or_two_values(value)?;
-            style.spacing.margin_left = resolve_css_len_auto(name, values.0, text_flow_style)?;
-            style.spacing.margin_right = resolve_css_len_auto(name, values.1, text_flow_style)?;
+            style.spacing.margin_left =
+                resolve_css_len_auto_value(name, values.0, text_flow_style)?;
+            style.spacing.margin_right =
+                resolve_css_len_auto_value(name, values.1, text_flow_style)?;
         }
         ("margin-inline-start", _) => {
             style.spacing.margin_left = resolve_css_len_auto(name, value, text_flow_style)?;
@@ -1337,13 +1889,15 @@ pub fn apply_declaration(
             style.spacing.margin_right = resolve_css_len_auto(name, value, text_flow_style)?;
         }
 
-        ("border", v) => {
-            let (maybe_width, maybe_style, maybe_color) = if let CssValue::Keyword(k) = v
-                && (k.eq_ignore_ascii_case("inset") || k.eq_ignore_ascii_case("initial"))
-            {
+        ("border", _) => {
+            let (maybe_width, maybe_style, maybe_color) = if matches!(
+                value.as_separated_slice(),
+                separated_css_values_pat![Keyword(k)]
+                    if k.eq_ignore_ascii_case("inset") || k.eq_ignore_ascii_case("initial")
+            ) {
                 (Some(Length::Px(0.0)), None, None)
             } else {
-                parse_border_shorthand(name, v, text_flow_style, color_scheme)?
+                parse_border_shorthand(name, value, text_flow_style, color_scheme)?
             };
 
             if let Some(w) = maybe_width {
@@ -1420,8 +1974,8 @@ pub fn apply_declaration(
             }
         }
 
-        ("border-radius", v) => {
-            let (tl, tr, br, bl) = parse_border_radius_shorthand(name, v, text_flow_style)?;
+        ("border-radius", _) => {
+            let (tl, tr, br, bl) = parse_border_radius_shorthand(name, value, text_flow_style)?;
             container_style.border_radius = BorderRadius {
                 top_left: tl,
                 top_right: tr,
@@ -1429,30 +1983,173 @@ pub fn apply_declaration(
                 bottom_left: bl,
             };
         }
-        ("border-top-left-radius", v) => {
-            container_style.border_radius.top_left = parse_corner_radius(name, v, text_flow_style)?;
+        ("border-top-left-radius", _) => {
+            container_style.border_radius.top_left =
+                parse_corner_radius(name, value, text_flow_style)?;
         }
-        ("border-top-right-radius", v) => {
+        ("border-top-right-radius", _) => {
             container_style.border_radius.top_right =
-                parse_corner_radius(name, v, text_flow_style)?;
+                parse_corner_radius(name, value, text_flow_style)?;
         }
-        ("border-bottom-right-radius", v) => {
+        ("border-bottom-right-radius", _) => {
             container_style.border_radius.bottom_right =
-                parse_corner_radius(name, v, text_flow_style)?;
+                parse_corner_radius(name, value, text_flow_style)?;
         }
-        ("border-bottom-left-radius", v) => {
+        ("border-bottom-left-radius", _) => {
             container_style.border_radius.bottom_left =
-                parse_corner_radius(name, v, text_flow_style)?;
+                parse_corner_radius(name, value, text_flow_style)?;
         }
 
         ("clip-path", _) => {
-            container_style.clip_path = parse_clip_path(name, value, text_flow_style)?;
+            apply_property!(
+                clip_path,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                parse_clip_path(name, value, text_flow_style)?
+            );
         }
 
-        ("border-style", v) => {
+        ("transform", _) => {
+            apply_property!(
+                transform,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                parse_transform(name, value, style, text_flow_style)
+            );
+        }
+
+        ("transform-origin", _) => {
+            apply_property!(
+                transform_origin,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                parse_transform_origin(name, value, text_flow_style)?
+            );
+        }
+
+        ("outline", _) => {
+            if let separated_css_values_pat![Keyword(k)] = value.as_separated_slice() {
+                match k.to_ascii_lowercase().as_str() {
+                    "inherit" => {
+                        container_style.outline_style = parent_container_style.outline_style;
+                        container_style.outline_width =
+                            parent_container_style.outline_width.clone();
+                        container_style.outline_color = parent_container_style.outline_color;
+                        container_style.outline_offset =
+                            parent_container_style.outline_offset.clone();
+                        return Some(());
+                    }
+                    "initial" | "unset" => {
+                        container_style.outline_style = BorderStyle::None;
+                        container_style.outline_width =
+                            DEFAULT_CONTAINER_STYLE.outline_width.clone();
+                        container_style.outline_color = DEFAULT_CONTAINER_STYLE.outline_color;
+                        container_style.outline_offset =
+                            DEFAULT_CONTAINER_STYLE.outline_offset.clone();
+                        return Some(());
+                    }
+                    _ => {}
+                }
+            }
+            let has_current_color = value.as_separated_slice().iter().any(|item| {
+                matches!(&item.value, CssValue::Keyword(k) if k.eq_ignore_ascii_case("currentColor"))
+            });
+            let (maybe_width, maybe_style, maybe_color) =
+                parse_border_shorthand(name, value, text_flow_style, color_scheme)?;
+            if let Some(w) = maybe_width {
+                container_style.outline_width = w;
+            }
+            if let Some(s) = maybe_style {
+                container_style.outline_style = s;
+            }
+            if let Some(c) = maybe_color {
+                container_style.outline_color = c;
+            } else if has_current_color {
+                container_style.outline_color = text_style.color;
+            }
+        }
+        ("outline-width", _) => {
+            apply_property!(
+                outline_width,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                match value.as_separated_slice() {
+                    separated_css_values_pat![Keyword(v)] => match v.as_str() {
+                        "thin" => Length::Px(1.0),
+                        "medium" => Length::Px(3.0),
+                        "thick" => Length::Px(5.0),
+                        _ => return None,
+                    },
+                    _ => resolve_css_len(name, value.try_as_single()?, text_flow_style)?,
+                }
+            );
+        }
+        ("outline-style", _) => {
+            apply_property!(
+                outline_style,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                separated_css_values_pat![Keyword(v)],
+                parse_outline_style(v)?
+            );
+        }
+        ("outline-color", _) => {
+            apply_property!(
+                outline_color,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                resolve_color_token(
+                    name,
+                    value.try_as_single()?,
+                    color_scheme,
+                    Some(text_style.color)
+                )?
+            );
+        }
+        ("outline-offset", _) => {
+            apply_property!(
+                outline_offset,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                resolve_css_len(name, value.try_as_single()?, text_flow_style)?
+            );
+        }
+        ("box-shadow", _) => {
+            apply_property!(
+                box_shadows,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                if matches!(
+                    value.as_separated_slice(),
+                    separated_css_values_pat![Keyword(k)] if k.eq_ignore_ascii_case("none")
+                ) {
+                    Vec::new()
+                } else {
+                    parse_box_shadows(name, value, text_flow_style, color_scheme, text_style.color)?
+                }
+            );
+        }
+
+        ("border-style", _) => {
             expand_box(
                 name,
-                v,
+                value,
                 text_flow_style,
                 &|_, cv, _| {
                     let style = match cv {
@@ -1477,10 +2174,10 @@ pub fn apply_declaration(
             )?;
         }
 
-        ("border-color", v) => {
+        ("border-color", _) => {
             expand_box(
                 name,
-                v,
+                value,
                 text_flow_style,
                 &|_, cv, _| resolve_css_color(name, cv, color_scheme),
                 |t, r, b, l| {
@@ -1492,31 +2189,35 @@ pub fn apply_declaration(
             )?;
         }
         ("border-top-color", _) => {
-            container_style.border_color.top = resolve_css_color(name, value, color_scheme)?;
+            container_style.border_color.top =
+                resolve_css_color(name, value.try_as_single()?, color_scheme)?;
         }
         ("border-right-color", _) => {
-            container_style.border_color.right = resolve_css_color(name, value, color_scheme)?;
+            container_style.border_color.right =
+                resolve_css_color(name, value.try_as_single()?, color_scheme)?;
         }
         ("border-bottom-color", _) => {
-            container_style.border_color.bottom = resolve_css_color(name, value, color_scheme)?;
+            container_style.border_color.bottom =
+                resolve_css_color(name, value.try_as_single()?, color_scheme)?;
         }
         ("border-left-color", _) => {
-            container_style.border_color.left = resolve_css_color(name, value, color_scheme)?;
+            container_style.border_color.left =
+                resolve_css_color(name, value.try_as_single()?, color_scheme)?;
         }
 
-        ("border-width", v) => {
+        ("border-width", _) => {
             expand_box(
                 name,
-                v,
+                value,
                 text_flow_style,
                 &|_, cv, ts| match cv {
                     CssValue::Keyword(s) => match s.as_str() {
                         "thin" => Some(Length::Px(1.0)),
                         "medium" => Some(Length::Px(3.0)),
                         "thick" => Some(Length::Px(5.0)),
-                        _ => resolve_css_len(name, std::slice::from_ref(cv), ts),
+                        _ => resolve_css_len(name, cv, ts),
                     },
-                    _ => resolve_css_len(name, std::slice::from_ref(cv), ts),
+                    _ => resolve_css_len(name, cv, ts),
                 },
                 |t, r, b, l| {
                     style.spacing.border_top = t;
@@ -1527,56 +2228,56 @@ pub fn apply_declaration(
             )?;
         }
         ("border-top-width", _) => {
-            style.spacing.border_top = match value {
-                CssValue::Keyword(s) => match s.as_str() {
+            style.spacing.border_top = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(s)] => match s.as_str() {
                     "thin" => Length::Px(1.0),
                     "medium" => Length::Px(3.0),
                     "thick" => Length::Px(5.0),
-                    _ => resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?,
+                    _ => resolve_css_len(name, value.try_as_single()?, text_flow_style)?,
                 },
-                _ => resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?,
+                _ => resolve_css_len(name, value.try_as_single()?, text_flow_style)?,
             };
         }
         ("border-right-width", _) => {
-            style.spacing.border_right = match value {
-                CssValue::Keyword(s) => match s.as_str() {
+            style.spacing.border_right = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(s)] => match s.as_str() {
                     "thin" => Length::Px(1.0),
                     "medium" => Length::Px(3.0),
                     "thick" => Length::Px(5.0),
-                    _ => resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?,
+                    _ => resolve_css_len(name, value.try_as_single()?, text_flow_style)?,
                 },
-                _ => resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?,
+                _ => resolve_css_len(name, value.try_as_single()?, text_flow_style)?,
             };
         }
         ("border-bottom-width", _) => {
-            style.spacing.border_bottom = match value {
-                CssValue::Keyword(s) => match s.as_str() {
+            style.spacing.border_bottom = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(s)] => match s.as_str() {
                     "thin" => Length::Px(1.0),
                     "medium" => Length::Px(3.0),
                     "thick" => Length::Px(5.0),
-                    _ => resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?,
+                    _ => resolve_css_len(name, value.try_as_single()?, text_flow_style)?,
                 },
-                _ => resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?,
+                _ => resolve_css_len(name, value.try_as_single()?, text_flow_style)?,
             };
         }
         ("border-left-width", _) => {
-            style.spacing.border_left = match value {
-                CssValue::Keyword(s) => match s.as_str() {
+            style.spacing.border_left = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(s)] => match s.as_str() {
                     "thin" => Length::Px(1.0),
                     "medium" => Length::Px(3.0),
                     "thick" => Length::Px(5.0),
-                    _ => resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?,
+                    _ => resolve_css_len(name, value.try_as_single()?, text_flow_style)?,
                 },
-                _ => resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?,
+                _ => resolve_css_len(name, value.try_as_single()?, text_flow_style)?,
             };
         }
 
-        ("padding", v) => {
+        ("padding", _) => {
             expand_box(
                 name,
-                v,
+                value,
                 text_flow_style,
-                &|_, v, ts| resolve_css_len(name, std::slice::from_ref(v), ts),
+                &|_, v, ts| resolve_css_len(name, v, ts),
                 |t, r, b, l| {
                     style.spacing.padding_top = t;
                     style.spacing.padding_right = r;
@@ -1587,39 +2288,62 @@ pub fn apply_declaration(
         }
         ("padding-top", _) => {
             style.spacing.padding_top =
-                resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?;
+                resolve_css_len(name, value.try_as_single()?, text_flow_style)?;
         }
         ("padding-right", _) => {
             style.spacing.padding_right =
-                resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?;
+                resolve_css_len(name, value.try_as_single()?, text_flow_style)?;
         }
         ("padding-bottom", _) => {
             style.spacing.padding_bottom =
-                resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?;
+                resolve_css_len(name, value.try_as_single()?, text_flow_style)?;
         }
         ("padding-left", _) => {
             style.spacing.padding_left =
-                resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?;
+                resolve_css_len(name, value.try_as_single()?, text_flow_style)?;
+        }
+        ("padding-block" | "padding-block-start" | "padding-block-end", _) => {
+            let spacing = &mut style.spacing;
+            let (start, end) = block_edges(
+                container_style.writing_mode,
+                [
+                    &mut spacing.padding_top,
+                    &mut spacing.padding_right,
+                    &mut spacing.padding_bottom,
+                    &mut spacing.padding_left,
+                ],
+            );
+            let resolve = |val: &CssValue| resolve_css_len(name, val, text_flow_style);
+            match name {
+                "padding-block-start" => *start = resolve(value.try_as_single()?)?,
+                "padding-block-end" => *end = resolve(value.try_as_single()?)?,
+                _ => {
+                    let (a, b) = one_or_two_values(value)?;
+                    (*start, *end) = (resolve(a)?, resolve(b)?);
+                }
+            }
         }
         ("padding-inline", _) => {
             let values = one_or_two_values(value)?;
-            style.spacing.padding_left =
-                resolve_css_len(name, std::slice::from_ref(values.0), text_flow_style)?;
-            style.spacing.padding_right =
-                resolve_css_len(name, std::slice::from_ref(values.1), text_flow_style)?;
+            style.spacing.padding_left = resolve_css_len(name, values.0, text_flow_style)?;
+            style.spacing.padding_right = resolve_css_len(name, values.1, text_flow_style)?;
         }
         ("padding-inline-start", _) => {
             style.spacing.padding_left =
-                resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?;
+                resolve_css_len(name, value.try_as_single()?, text_flow_style)?;
         }
         ("padding-inline-end", _) => {
             style.spacing.padding_right =
-                resolve_css_len(name, std::slice::from_ref(value), text_flow_style)?;
+                resolve_css_len(name, value.try_as_single()?, text_flow_style)?;
         }
 
         /* ======================
          * Size
          * ====================== */
+        ("width", separated_css_values_pat![Keyword(keyword)]) if keyword == "min-content" => {
+            style.size.width = LengthOrAuto::Auto;
+            style.size.auto_behavior = ui_layout::AutoSizeBehavior::ShrinkToFit;
+        }
         ("width", _) => {
             style.size.width = resolve_css_len_auto(name, value, text_flow_style)?;
         }
@@ -1638,13 +2362,57 @@ pub fn apply_declaration(
         ("max-height", _) => {
             style.size.max_height = resolve_css_len_auto(name, value, text_flow_style)?;
         }
+        ("aspect-ratio", _) => {
+            apply_property!(
+                aspect_ratio,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                match value.as_separated_slice() {
+                    separated_css_values_pat![Keyword(k)] if k.eq_ignore_ascii_case("auto") => None,
+                    _ => Some(parse_aspect_ratio(value, text_flow_style)?),
+                }
+            );
+            style.aspect_ratio = container_style
+                .aspect_ratio
+                .and_then(CssAspectRatio::preferred);
+        }
+        ("object-fit", _) => {
+            apply_property!(
+                object_fit,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                separated_css_values_pat![Keyword(k)],
+                match k.to_ascii_lowercase().as_str() {
+                    "fill" => ObjectFit::Fill,
+                    "contain" => ObjectFit::Contain,
+                    "cover" => ObjectFit::Cover,
+                    "none" => ObjectFit::None,
+                    "scale-down" => ObjectFit::ScaleDown,
+                    _ => return None,
+                }
+            );
+        }
+        ("object-position", _) => {
+            apply_property!(
+                object_position,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                super::background::parse_object_position(value, text_flow_style.font_size)?
+            );
+        }
 
         /* ======================
          * Position
          * ====================== */
         ("position", _) => {
-            style.position.kind = match value {
-                CssValue::Keyword(v) => match v.to_ascii_lowercase().as_str() {
+            style.position.kind = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(v)] => match v.to_ascii_lowercase().as_str() {
                     "static" => Position::Static,
                     "relative" => Position::Relative,
                     "absolute" => Position::Absolute,
@@ -1655,37 +2423,181 @@ pub fn apply_declaration(
                 _ => return None,
             };
         }
+        ("anchor-name", _) => {
+            container_style.anchor.anchors.clear();
+            if value.len() == 1 {
+                let separated_css_values_pat![Keyword(k)] = value.as_separated_slice() else {
+                    return None;
+                };
+                if !k.eq_ignore_ascii_case("none") {
+                    if k.starts_with("--") {
+                        container_style.anchor.anchors.push(k.to_string());
+                    } else {
+                        return None;
+                    }
+                }
+            } else {
+                for item in value.iter() {
+                    if let CssValue::Keyword(k) = item {
+                        if k.eq_ignore_ascii_case("none") {
+                            continue;
+                        }
+                        if k.starts_with("--") {
+                            container_style.anchor.anchors.push(k.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        ("position-anchor", _) => match value.as_separated_slice() {
+            separated_css_values_pat![Keyword(k)] if k.eq_ignore_ascii_case("auto") => {
+                container_style.anchor.position_anchor = None;
+            }
+            separated_css_values_pat![Keyword(k)] if k.eq_ignore_ascii_case("none") => {
+                container_style.anchor.position_anchor = None;
+            }
+            separated_css_values_pat![Keyword(k)] if k.starts_with("--") => {
+                container_style.anchor.position_anchor = Some(k.to_string());
+            }
+            _ => return None,
+        },
+        ("anchor-scope", _) => match value.as_separated_slice() {
+            separated_css_values_pat![Keyword(k)] if k.eq_ignore_ascii_case("none") => {
+                container_style.anchor.anchor_scope = None;
+            }
+            separated_css_values_pat![Keyword(k)] if k.starts_with("--") => {
+                container_style.anchor.anchor_scope = Some(k.to_string());
+            }
+            _ => return None,
+        },
+        ("direction", _) => {
+            apply_property!(
+                direction,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                separated_css_values_pat![Keyword(v)],
+                match v.as_str() {
+                    "ltr" => Direction::Ltr,
+                    "rtl" => Direction::Rtl,
+                    _ => return None,
+                }
+            );
+        }
+        ("writing-mode", _) => {
+            apply_property!(
+                writing_mode,
+                container_style,
+                parent_container_style,
+                DEFAULT_CONTAINER_STYLE,
+                value,
+                separated_css_values_pat![Keyword(v)],
+                match v.as_str() {
+                    "horizontal-tb" => WritingMode::HorizontalTb,
+                    "vertical-rl" => WritingMode::VerticalRl,
+                    "vertical-lr" => WritingMode::VerticalLr,
+                    _ => return None,
+                }
+            );
+        }
         ("top", _) => {
+            // Check for anchor()
+            if let Some(single) = value.try_as_single()
+                && let Some(spec) = parse_anchor_spec(single)
+            {
+                container_style.anchor.top = Some(spec.clone());
+                style.position.top = spec.fallback.unwrap_or(ui_layout::LengthOrAuto::Auto);
+                return Some(());
+            }
             style.position.top = resolve_css_len_auto(name, value, text_flow_style)?;
         }
         ("right", _) => {
+            if let Some(single) = value.try_as_single()
+                && let Some(spec) = parse_anchor_spec(single)
+            {
+                container_style.anchor.right = Some(spec.clone());
+                style.position.right = spec.fallback.unwrap_or(ui_layout::LengthOrAuto::Auto);
+                return Some(());
+            }
             style.position.right = resolve_css_len_auto(name, value, text_flow_style)?;
         }
         ("bottom", _) => {
+            if let Some(single) = value.try_as_single()
+                && let Some(spec) = parse_anchor_spec(single)
+            {
+                container_style.anchor.bottom = Some(spec.clone());
+                style.position.bottom = spec.fallback.unwrap_or(ui_layout::LengthOrAuto::Auto);
+                return Some(());
+            }
             style.position.bottom = resolve_css_len_auto(name, value, text_flow_style)?;
         }
         ("left", _) => {
+            if let Some(single) = value.try_as_single()
+                && let Some(spec) = parse_anchor_spec(single)
+            {
+                container_style.anchor.left = Some(spec.clone());
+                style.position.left = spec.fallback.unwrap_or(ui_layout::LengthOrAuto::Auto);
+                return Some(());
+            }
             style.position.left = resolve_css_len_auto(name, value, text_flow_style)?;
         }
-        ("inset", v) => {
-            expand_box(
-                name,
-                v,
-                text_flow_style,
-                &|_, cv, ts| match cv {
-                    CssValue::Keyword(s) if s.eq_ignore_ascii_case("auto") => {
-                        Some(ui_layout::LengthOrAuto::Auto)
+        ("inset", _) => {
+            let items = value.as_separated_slice();
+            let (tv, rv, bv, lv): (&CssValue, &CssValue, &CssValue, &CssValue) = match items {
+                [a] => {
+                    let v = &a.value;
+                    (v, v, v, v)
+                }
+                [vert, horiz] => {
+                    let v = &vert.value;
+                    let h = &horiz.value;
+                    (v, h, v, h)
+                }
+                [t, h, b] => {
+                    let t = &t.value;
+                    let h = &h.value;
+                    let b = &b.value;
+                    (t, h, b, h)
+                }
+                [t, r, b, l] => (&t.value, &r.value, &b.value, &l.value),
+                _ => return None,
+            };
+            for (side, cv) in [
+                (AnchorInsetSide::Top, tv),
+                (AnchorInsetSide::Right, rv),
+                (AnchorInsetSide::Bottom, bv),
+                (AnchorInsetSide::Left, lv),
+            ] {
+                if let CssValue::Function(nf, _) = cv
+                    && nf.eq_ignore_ascii_case("anchor")
+                    && let Some(spec) = parse_anchor_spec(cv)
+                {
+                    *container_style.anchor.inset_mut(side) = Some(spec.clone());
+                    let fallback = spec.fallback.unwrap_or(ui_layout::LengthOrAuto::Auto);
+                    match side {
+                        AnchorInsetSide::Top => style.position.top = fallback,
+                        AnchorInsetSide::Right => style.position.right = fallback,
+                        AnchorInsetSide::Bottom => style.position.bottom = fallback,
+                        AnchorInsetSide::Left => style.position.left = fallback,
                     }
-                    _ => resolve_css_len(name, std::slice::from_ref(cv), ts)
-                        .map(ui_layout::LengthOrAuto::Length),
-                },
-                |t, r, b, l| {
-                    style.position.top = t;
-                    style.position.right = r;
-                    style.position.bottom = b;
-                    style.position.left = l;
-                },
-            )?;
+                    continue;
+                }
+                let resolved = match cv {
+                    CssValue::Keyword(s) if s.eq_ignore_ascii_case("auto") => {
+                        ui_layout::LengthOrAuto::Auto
+                    }
+                    _ => {
+                        ui_layout::LengthOrAuto::Length(resolve_css_len(name, cv, text_flow_style)?)
+                    }
+                };
+                match side {
+                    AnchorInsetSide::Top => style.position.top = resolved,
+                    AnchorInsetSide::Right => style.position.right = resolved,
+                    AnchorInsetSide::Bottom => style.position.bottom = resolved,
+                    AnchorInsetSide::Left => style.position.left = resolved,
+                }
+            }
         }
 
         /* ======================
@@ -1696,10 +2608,10 @@ pub fn apply_declaration(
             overflow.x = x;
             overflow.y = y;
         }
-        ("overflow-x", CssValue::Keyword(k)) => {
+        ("overflow-x", separated_css_values_pat![Keyword(k)]) => {
             overflow.x = overflow_scrollable(k)?;
         }
-        ("overflow-y", CssValue::Keyword(k)) => {
+        ("overflow-y", separated_css_values_pat![Keyword(k)]) => {
             overflow.y = overflow_scrollable(k)?;
         }
 
@@ -1713,7 +2625,7 @@ pub fn apply_declaration(
                 parent_style,
                 DEFAULT_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 flex_direction_keyword(v)?
             );
         }
@@ -1725,7 +2637,7 @@ pub fn apply_declaration(
                 parent_style,
                 DEFAULT_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 flex_wrap_keyword(v)?
             );
         }
@@ -1736,25 +2648,14 @@ pub fn apply_declaration(
             style.flex_wrap = wrap;
         }
 
-        ("place-items", value) => {
-            let values = match value {
-                CssValue::Keyword(_) => std::slice::from_ref(value),
-                CssValue::List(values) if (1..=2).contains(&values.len()) => values.as_slice(),
+        ("place-items", _) => {
+            let (align_keyword, justify_keyword) = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(a)] => (a, a),
+                separated_css_values_pat![Keyword(a) Keyword(b)] => (a, b),
                 _ => return None,
             };
-
-            let align_items = match &values[0] {
-                CssValue::Keyword(v) => resolve_align_items(v)?,
-                _ => return None,
-            };
-
-            let justify_items = match values.get(1).unwrap_or(&values[0]) {
-                CssValue::Keyword(v) => resolve_justify_items(v)?,
-                _ => return None,
-            };
-
-            style.align_items = align_items;
-            style.justify_items = justify_items;
+            style.align_items = resolve_align_items(align_keyword)?;
+            style.justify_items = resolve_justify_items(justify_keyword)?;
         }
 
         ("justify-items", _) => {
@@ -1764,7 +2665,7 @@ pub fn apply_declaration(
                 parent_style,
                 DEFAULT_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 resolve_justify_items(v)?
             );
         }
@@ -1776,7 +2677,7 @@ pub fn apply_declaration(
                 parent_style,
                 DEFAULT_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 match v.as_str() {
                     "flex-start" | "start" => JustifyContent::Start,
                     "center" => JustifyContent::Center,
@@ -1796,7 +2697,7 @@ pub fn apply_declaration(
                 parent_style,
                 DEFAULT_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 resolve_align_items(v)?
             );
         }
@@ -1808,7 +2709,7 @@ pub fn apply_declaration(
                 parent_style,
                 DEFAULT_STYLE,
                 value,
-                CssValue::Keyword(v),
+                separated_css_values_pat![Keyword(v)],
                 match v.as_str() {
                     "normal" | "stretch" => AlignContent::Stretch,
                     "flex-start" | "start" => AlignContent::Start,
@@ -1822,15 +2723,12 @@ pub fn apply_declaration(
             );
         }
 
-        ("gap", _) => match value {
-            CssValue::List(l) if l.len() == 2 => {
-                let mut l = l.iter();
-                let gap = resolve_css_len_auto(name, l.next()?, text_flow_style)?;
-                style.row_gap = gap;
-                let gap = resolve_css_len_auto(name, l.next()?, text_flow_style)?;
-                style.column_gap = gap;
+        ("gap", _) => match value.as_separated_slice() {
+            separated_css_values_pat![row column] => {
+                style.row_gap = resolve_css_len_auto_value(name, row, text_flow_style)?;
+                style.column_gap = resolve_css_len_auto_value(name, column, text_flow_style)?;
             }
-            CssValue::Length(_, _) => {
+            _ if value.len() == 1 => {
                 let gap = resolve_css_len_auto(name, value, text_flow_style)?;
                 style.row_gap = gap.clone();
                 style.column_gap = gap;
@@ -1845,46 +2743,82 @@ pub fn apply_declaration(
             style.item_style.flex_basis = basis;
         }
 
-        ("flex-grow", CssValue::Number(v)) => {
-            if *v < 0.0 {
-                return None;
-            }
-            style.item_style.flex_grow = *v;
+        ("flex-grow", _) => {
+            style.item_style.flex_grow = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(k)] if k == "initial" => {
+                    DEFAULT_STYLE.item_style.flex_grow
+                }
+                separated_css_values_pat![Keyword(k)] if k == "inherit" => {
+                    parent_style.item_style.flex_grow
+                }
+                separated_css_values_pat![Keyword(k)] if k == "unset" => {
+                    DEFAULT_STYLE.item_style.flex_grow
+                }
+                separated_css_values_pat![Number(v)] if *v >= 0.0 => *v,
+                _ => return None,
+            };
         }
 
         ("flex-basis", _) => {
-            style.item_style.flex_basis = resolve_css_len_auto(name, value, text_flow_style)?;
+            style.item_style.flex_basis = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(k)] if k == "initial" => {
+                    DEFAULT_STYLE.item_style.flex_basis.clone()
+                }
+                separated_css_values_pat![Keyword(k)] if k == "inherit" => {
+                    parent_style.item_style.flex_basis.clone()
+                }
+                separated_css_values_pat![Keyword(k)] if k == "unset" => {
+                    DEFAULT_STYLE.item_style.flex_basis.clone()
+                }
+                _ => resolve_css_len_auto(name, value, text_flow_style)?,
+            };
         }
 
-        ("flex-shrink", CssValue::Number(v)) => {
-            if *v < 0.0 {
-                return None;
+        ("flex-shrink", _) => {
+            style.item_style.flex_shrink = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(k)] if k == "initial" => {
+                    DEFAULT_STYLE.item_style.flex_shrink
+                }
+                separated_css_values_pat![Keyword(k)] if k == "inherit" => {
+                    parent_style.item_style.flex_shrink
+                }
+                separated_css_values_pat![Keyword(k)] if k == "unset" => {
+                    DEFAULT_STYLE.item_style.flex_shrink
+                }
+                separated_css_values_pat![Number(v)] if *v >= 0.0 => *v,
+                _ => return None,
+            };
+        }
+
+        ("place-self", _) => {
+            match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(k)] if k == "initial" => {
+                    style.item_style.align_self = DEFAULT_STYLE.item_style.align_self;
+                    style.item_style.justify_self = DEFAULT_STYLE.item_style.justify_self;
+                    return Some(());
+                }
+                separated_css_values_pat![Keyword(k)] if k == "inherit" => {
+                    style.item_style.align_self = parent_style.item_style.align_self;
+                    style.item_style.justify_self = parent_style.item_style.justify_self;
+                    return Some(());
+                }
+                separated_css_values_pat![Keyword(k)] if k == "unset" => {
+                    style.item_style.align_self = DEFAULT_STYLE.item_style.align_self;
+                    style.item_style.justify_self = DEFAULT_STYLE.item_style.justify_self;
+                    return Some(());
+                }
+                _ => {}
             }
-            style.item_style.flex_shrink = *v;
+            let (align_keyword, justify_keyword) = match value.as_separated_slice() {
+                separated_css_values_pat![Keyword(a)] => (a, a),
+                separated_css_values_pat![Keyword(a) Keyword(b)] => (a, b),
+                _ => return None,
+            };
+            style.item_style.align_self = Some(resolve_align_items(align_keyword)?);
+            style.item_style.justify_self = Some(resolve_justify_items(justify_keyword)?);
         }
 
-        ("place-self", value) => {
-            let values = match value {
-                CssValue::Keyword(_) => std::slice::from_ref(value),
-                CssValue::List(values) if (1..=2).contains(&values.len()) => values.as_slice(),
-                _ => return None,
-            };
-
-            let align_items = match &values[0] {
-                CssValue::Keyword(v) => resolve_align_items(v)?,
-                _ => return None,
-            };
-
-            let justify_items = match values.get(1).unwrap_or(&values[0]) {
-                CssValue::Keyword(v) => resolve_justify_items(v)?,
-                _ => return None,
-            };
-
-            style.item_style.align_self = Some(align_items);
-            style.item_style.justify_self = Some(justify_items);
-        }
-
-        ("align-self", CssValue::Keyword(v)) => {
+        ("align-self", separated_css_values_pat![Keyword(v)]) => {
             style.item_style.align_self = Some(match v.as_str() {
                 "stretch" => AlignItems::Stretch,
                 "flex-start" | "start" => AlignItems::Start,
@@ -1895,7 +2829,7 @@ pub fn apply_declaration(
             });
         }
 
-        ("justify-self", CssValue::Keyword(v)) => {
+        ("justify-self", separated_css_values_pat![Keyword(v)]) => {
             style.item_style.justify_self = Some(match v.as_str() {
                 "stretch" => JustifyItems::Stretch,
                 "flex-start" | "start" => JustifyItems::Start,
@@ -1907,34 +2841,83 @@ pub fn apply_declaration(
         }
 
         ("column-gap", _) => {
-            style.column_gap = resolve_css_len_auto(name, value, text_flow_style)?;
+            apply_property!(
+                column_gap,
+                style,
+                parent_style,
+                DEFAULT_STYLE,
+                value,
+                resolve_css_len_auto(name, value, text_flow_style)?
+            );
         }
 
         ("row-gap", _) => {
-            style.row_gap = resolve_css_len_auto(name, value, text_flow_style)?;
+            apply_property!(
+                row_gap,
+                style,
+                parent_style,
+                DEFAULT_STYLE,
+                value,
+                resolve_css_len_auto(name, value, text_flow_style)?
+            );
         }
 
         /* ======================
          * Grid
          * ====================== */
         ("grid-template-columns", _) => {
-            style.grid_template_columns = parse_grid_tracks(name, value, text_flow_style)?;
+            let (tracks, sizing) = parse_grid_tracks_with_sizing(name, value, text_flow_style)?;
+            style.grid_template_columns = tracks;
+            container_style.grid_column_sizing = sizing;
+            container_style.grid_column_lines = named_grid_lines(value);
         }
 
         ("grid-template-rows", _) => {
             style.grid_template_rows = parse_grid_tracks(name, value, text_flow_style)?;
         }
 
+        ("grid-template", _) => {
+            // A shorthand resets every longhand it covers, so the areas are
+            // overwritten even when the value names none.
+            let template = parse_grid_template(value, text_flow_style)?;
+
+            style.grid_template_rows = template.rows;
+            style.grid_template_columns = template.columns;
+            container_style.grid_column_sizing = template.column_sizing;
+            style.grid_template_areas = template.areas;
+        }
+
+        ("grid", _) => {
+            // A shorthand resets every longhand it covers.
+            let template = parse_grid(value, text_flow_style)?;
+
+            style.grid_template_rows = template.rows;
+            style.grid_template_columns = template.columns;
+            container_style.grid_column_sizing = template.column_sizing;
+            style.grid_template_areas = template.areas;
+        }
+
         ("grid-template-areas", _) => {
             style.grid_template_areas = parse_grid_template_areas(value)?;
         }
 
-        ("grid-area", CssValue::Keyword(area)) => {
+        ("grid-area", separated_css_values_pat![Keyword(area)]) => {
             style.grid_area = Some(area.to_string());
         }
 
         ("grid-column", _) => {
-            style.grid_column = parse_grid_placement(value)?;
+            if let separated_css_values_pat![Keyword(area)] = value.as_separated_slice()
+                && area != "auto"
+            {
+                style.grid_column = GridPlacement::default();
+                container_style.grid_column_start_name = Some(format!("{area}-start"));
+                container_style.grid_column_end_name = Some(format!("{area}-end"));
+            } else {
+                let placement = parse_grid_placement(value)?;
+                style.grid_column = placement;
+                container_style.grid_column_start_name = None;
+                container_style.grid_column_end_name = None;
+            }
         }
 
         ("grid-row", _) => {
@@ -1942,11 +2925,25 @@ pub fn apply_declaration(
         }
 
         ("grid-column-start", _) => {
-            style.grid_column.start = Some(parse_grid_line(value)?);
+            if let Some(line) = parse_grid_line(value) {
+                style.grid_column.start = Some(line);
+                container_style.grid_column_start_name = None;
+            } else if let separated_css_values_pat![Keyword(name)] = value.as_separated_slice() {
+                container_style.grid_column_start_name = Some(name.to_string());
+            } else {
+                return None;
+            }
         }
 
         ("grid-column-end", _) => {
-            style.grid_column.end = parse_grid_line_end(value)?;
+            if let Some(line) = parse_grid_line_end(value) {
+                style.grid_column.end = line;
+                container_style.grid_column_end_name = None;
+            } else if let separated_css_values_pat![Keyword(name)] = value.as_separated_slice() {
+                container_style.grid_column_end_name = Some(name.to_string());
+            } else {
+                return None;
+            }
         }
 
         ("grid-row-start", _) => {
@@ -1957,14 +2954,116 @@ pub fn apply_declaration(
             style.grid_row.end = parse_grid_line_end(value)?;
         }
 
+        // `content` applies only to ::before / ::after pseudo-elements and is
+        // resolved separately in build_pseudo_slot; on regular elements it is
+        // accepted but has no visual effect.
+        ("content", _) => {}
+
+        // `counter-reset` and `counter-increment` are handled in the layout
+        // builder's enter phase (counter state threading), not here.
+        ("counter-reset", _) => {}
+        ("counter-increment", _) => {}
+
         _ => {
-            /*
-            if !name.starts_with('-') {
-                log::error!("{name}, {value:?}");
+            #[cfg(feature = "css_unknown_prop")]
+            {
+                // Skip vendor prefixes
+                if !name.starts_with('-') {
+                    log::debug!(target: "css_unknown_prop","Ignoring unknown CSS property for: {name}, {value:?}");
+                }
             }
-            */
             return None;
         }
     }
     Some(())
+}
+
+/// Parse a CSS `cursor` value into a [`CursorStyle`].
+///
+/// Supports:
+/// - Keywords: `auto`, `default`, `none`, `pointer`, `text`, `move`,
+///   `not-allowed`, `wait`, `crosshair`, `grab`, `grabbing`
+/// - Custom images: `url("cursor.png")`, `url("cursor.png") 8 8`
+/// - Fallback chains: `url("a.png"), url("b.png") 4 4, auto`
+fn parse_cursor_value(value: &SeparatedCssValues, _font_size: f32) -> CursorStyle {
+    let mut images: Vec<CustomCursor> = Vec::new();
+    let mut fallback: Option<CursorKeyword> = None;
+    let items = value.as_separated_slice();
+    let mut index = 0;
+
+    while index < items.len() {
+        let item = &items[index];
+        match &item.value {
+            CssValue::Function(fn_name, args) if fn_name.eq_ignore_ascii_case("url") => {
+                let source = args.first().and_then(|v| match v {
+                    CssValue::String(s) => Some(s.clone()),
+                    CssValue::Keyword(s) => Some(s.to_string()),
+                    _ => None,
+                });
+                if let Some(src) = source {
+                    // Hotspots are the two numbers that follow the url() value,
+                    // before the next comma-separated cursor.
+                    let mut coords = [0_u32; 2];
+                    let mut count = 0;
+                    let mut next = index + 1;
+                    while count < 2
+                        && next < items.len()
+                        && items[next - 1].separator != ValueSeparator::Comma
+                    {
+                        let CssValue::Number(n) = items[next].value else {
+                            break;
+                        };
+                        coords[count] = n as u32;
+                        count += 1;
+                        next += 1;
+                    }
+                    let hotspot = (count == 2).then(|| (coords[0], coords[1]));
+                    images.push(CustomCursor {
+                        source: src,
+                        hotspot,
+                    });
+                    index = next;
+                    continue;
+                }
+            }
+            CssValue::Keyword(kw) => {
+                // A keyword can only be the final fallback.
+                if images.is_empty() && fallback.is_none() {
+                    return CursorStyle::Keyword(CursorKeyword::from_keyword(kw));
+                }
+                fallback = Some(CursorKeyword::from_keyword(kw));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+
+    if images.is_empty() {
+        CursorStyle::Keyword(fallback.unwrap_or(CursorKeyword::Auto))
+    } else {
+        CursorStyle::Custom {
+            images,
+            fallback: fallback.unwrap_or(CursorKeyword::Auto),
+        }
+    }
+}
+
+/// Convert a CSS keyword string to a [`CursorKeyword`].
+impl CursorKeyword {
+    fn from_keyword(kw: &SmolStr) -> CursorKeyword {
+        match kw.as_str() {
+            "auto" => CursorKeyword::Auto,
+            "default" => CursorKeyword::Default,
+            "none" => CursorKeyword::None,
+            "pointer" => CursorKeyword::Pointer,
+            "text" => CursorKeyword::Text,
+            "move" => CursorKeyword::Move,
+            "not-allowed" => CursorKeyword::NotAllowed,
+            "wait" => CursorKeyword::Wait,
+            "crosshair" => CursorKeyword::Crosshair,
+            "grab" => CursorKeyword::Grab,
+            "grabbing" => CursorKeyword::Grabbing,
+            _ => CursorKeyword::Auto,
+        }
+    }
 }

@@ -52,6 +52,12 @@ pub struct ContentSize {
 }
 
 impl ContentSize {
+    /// Returns the intrinsic width-to-height ratio for a nonempty box.
+    pub(crate) fn aspect_ratio(self) -> Option<f32> {
+        let ratio = self.width / self.height;
+        (self.width > 0.0 && self.height > 0.0 && ratio.is_finite()).then_some(ratio)
+    }
+
     /// A zero-sized content box.
     pub fn zero() -> Self {
         Self {
@@ -130,6 +136,11 @@ pub trait CustomNode: std::fmt::Debug + Send + Sync + 'static {
         false
     }
 
+    /// A viewBox without lengths gives an image proportions but no preferred size.
+    fn has_ratio_only(&self) -> bool {
+        false
+    }
+
     /// Whether this node can receive keyboard and IME text input.
     fn accepts_text_input(&self) -> bool {
         false
@@ -175,6 +186,9 @@ pub trait CustomNode: std::fmt::Debug + Send + Sync + 'static {
 
     /// Updates the hover state for this node.
     fn set_hovered(&self, _hovered: bool) {}
+
+    /// Updates the checked state for checkbox/radio controls.
+    fn set_checked(&self, _checked: bool) {}
 
     /// Returns whether this node is currently hovered.
     fn is_hovered(&self) -> bool {

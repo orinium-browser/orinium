@@ -43,6 +43,19 @@ pub struct TreeNode<T> {
     owner_document: Cell<Option<u64>>,
 }
 
+impl<T> Drop for TreeNode<T> {
+    fn drop(&mut self) {
+        // Releasing the last reference to a deep chain would recurse through
+        // Rc::drop. Keep subtrees with other owners (e.g. JS handles) intact.
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some(child) = pending.pop() {
+            if let Some(mut child) = Rc::into_inner(child) {
+                pending.append(&mut child.get_mut().children);
+            }
+        }
+    }
+}
+
 impl<T> TreeNode<T> {
     /// Create a new node wrapped in Rc<RefCell<_>>
     pub fn new(value: T) -> NodeRef<T> {
@@ -296,26 +309,32 @@ impl<T: Clone> Tree<T> {
         self.version.set(self.version.get() + 1);
     }
 
+    /// Raises the tree version to at least `version`.
+    ///
+    /// Used when a committed DOM snapshot replaces an existing tree: the new
+    /// tree starts at version 0, but caches keyed by the previous tree's
+    /// version must still observe a change.
+    pub fn set_version_at_least(&self, version: u64) {
+        if self.version.get() < version {
+            self.version.set(version);
+        }
+    }
+
     /// The current mutation version of the tree.
     pub fn version(&self) -> u64 {
         self.version.get()
     }
 
-    /// Recursively traverse all nodes, applying a function
+    /// Traverse all nodes in document order, applying a function.
     pub fn traverse<F>(&self, mut f: F)
     where
         F: FnMut(&NodeRef<T>),
     {
-        fn visit<T, F>(node: &NodeRef<T>, f: &mut F)
-        where
-            F: FnMut(&NodeRef<T>),
-        {
-            f(node);
-            for child in &node.borrow().children {
-                visit(child, f);
-            }
+        let mut pending = vec![Rc::clone(&self.root)];
+        while let Some(node) = pending.pop() {
+            f(&node);
+            pending.extend(node.borrow().children.iter().rev().cloned());
         }
-        visit(&self.root, &mut f);
     }
 
     /// Map each node value to another type, returning a new Tree

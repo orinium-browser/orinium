@@ -6,7 +6,8 @@ use crate::engine::js::web_apis::console::{
     intl_date_time_format_resolved_options, intl_date_time_format_to_parts,
     intl_get_canonical_locales, intl_locale_constructor, intl_number_format_constructor,
     intl_number_format_format, intl_plural_rules_constructor, intl_plural_rules_select,
-    intl_relative_time_constructor, intl_relative_time_resolved_options, make_intl_constructor,
+    intl_relative_time_constructor, intl_relative_time_format, intl_relative_time_format_to_parts,
+    intl_relative_time_resolved_options, make_intl_constructor,
 };
 use crate::engine::js::web_apis::dom::document::{
     add_document_event_listener, remove_document_event_listener,
@@ -30,6 +31,16 @@ use crate::engine::js::JsTimer;
 
 /// TODO: Replace the temporary hard-coded browser environment with values
 /// provided by the actual browser and platform state.
+fn history_get_state(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(with_host(vm, |host| host.history_state.clone()).unwrap_or(JSValue::null()))
+}
+
+fn history_set_state(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let state = args.get(1).cloned().unwrap_or(JSValue::null());
+    let _ = with_host_mut(vm, |host| host.history_state = state);
+    Ok(JSValue::undefined())
+}
+
 pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
     let mut navigator = JSObject::new();
     navigator.define_property(
@@ -110,15 +121,21 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
         "length".to_string(),
         Property::read_only(JSValue::from_number(1.0)),
     );
-    history.define_property("state".to_string(), Property::read_only(JSValue::null()));
-    // TODO: Implement session history traversal and pushState/replaceState state updates.
+    history.define_property(
+        "state".to_string(),
+        read_only_accessor_property(history_get_state),
+    );
+    // TODO: Implement session history traversal.
     history.set("back".to_string(), JSValue::from_native_function(noop));
     history.set("forward".to_string(), JSValue::from_native_function(noop));
     history.set("go".to_string(), JSValue::from_native_function(noop));
-    history.set("pushState".to_string(), JSValue::from_native_function(noop));
+    history.set(
+        "pushState".to_string(),
+        JSValue::from_native_function(history_set_state),
+    );
     history.set(
         "replaceState".to_string(),
-        JSValue::from_native_function(noop),
+        JSValue::from_native_function(history_set_state),
     );
 
     let event_constructor = make_event_constructor(false);
@@ -162,6 +179,17 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
     global.set("innerHeight".to_string(), JSValue::from_number(600.0));
     global.set("outerWidth".to_string(), JSValue::from_number(800.0));
     global.set("outerHeight".to_string(), JSValue::from_number(600.0));
+    // SvelteKit restores the scroll position after navigation.
+    global.set("scrollTo".to_string(), JSValue::from_native_function(noop));
+    global.set("scrollBy".to_string(), JSValue::from_native_function(noop));
+    global.set(
+        "getSelection".to_string(),
+        JSValue::from_native_function(get_selection),
+    );
+    global.set("scrollX".to_string(), JSValue::from_number(0.0));
+    global.set("scrollY".to_string(), JSValue::from_number(0.0));
+    global.set("pageXOffset".to_string(), JSValue::from_number(0.0));
+    global.set("pageYOffset".to_string(), JSValue::from_number(0.0));
     global.define_property(
         "origin".to_string(),
         read_only_accessor_property(window_origin),
@@ -182,6 +210,7 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
         "Locale".to_string(),
         JSValue::from_object(Rc::new(RefCell::new(locale))),
     );
+    intl.set("Segmenter".into(), super::segmenter::constructor());
     intl.set(
         "PluralRules".to_string(),
         make_intl_constructor(
@@ -193,7 +222,11 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
         "RelativeTimeFormat".to_string(),
         make_intl_constructor(
             intl_relative_time_constructor,
-            &[("resolvedOptions", intl_relative_time_resolved_options)],
+            &[
+                ("format", intl_relative_time_format),
+                ("formatToParts", intl_relative_time_format_to_parts),
+                ("resolvedOptions", intl_relative_time_resolved_options),
+            ],
         ),
     );
     intl.set(
@@ -297,12 +330,13 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
 }
 
 fn location_url(vm: &VM) -> String {
-    with_host(vm, |host| host.document_url.clone()).unwrap_or_else(|| "about:blank".to_string())
+    with_host(vm, |host| host.document_url.as_str().to_string())
+        .unwrap_or_else(|| "about:blank".to_string())
 }
 
-/// Serialized origin of the current document, `"null"` when opaque.
+/// Serialized origin of the current document, derived from its URL.
 fn page_origin(vm: &VM) -> String {
-    with_host(vm, |host| host.origin.clone()).unwrap_or_else(|| "null".to_string())
+    with_host(vm, |host| host.document_url.origin()).unwrap_or_else(|| "null".to_string())
 }
 
 fn parsed_location(vm: &VM) -> Option<url::Url> {
@@ -319,6 +353,19 @@ fn location_origin(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
 
 fn window_origin(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_string(page_origin(vm)))
+}
+
+/// Minimal `window.getSelection()` used by SvelteKit to clear the selection
+/// after navigation.
+fn get_selection(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let mut selection = JSObject::new();
+    selection.set(
+        "removeAllRanges".to_string(),
+        JSValue::from_native_function(noop),
+    );
+    selection.set("empty".to_string(), JSValue::from_native_function(noop));
+    selection.set("rangeCount".to_string(), JSValue::from_number(0.0));
+    Ok(JSValue::from_object(Rc::new(RefCell::new(selection))))
 }
 
 fn location_protocol(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -392,21 +439,141 @@ pub(crate) fn match_media(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     );
     query.define_property(
         "matches".to_string(),
-        Property::read_only(JSValue::from_bool(matches)),
+        Property {
+            value: JSValue::from_bool(matches),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+            getter: None,
+            setter: None,
+        },
     );
     query.set("onchange".to_string(), JSValue::null());
+    query.set(
+        "_listeners".to_string(),
+        JSValue::from_object(Rc::new(RefCell::new(JSObject::with_elements(Vec::new())))),
+    );
+    let query_rc = Rc::new(RefCell::new(query));
     for name in [
         "addEventListener",
         "removeEventListener",
         "addListener",
         "removeListener",
     ] {
-        query.set(name.to_string(), JSValue::from_native_function(noop));
+        let f = match name {
+            "addEventListener" => media_query_add_event_listener,
+            "removeEventListener" => media_query_remove_event_listener,
+            "addListener" => media_query_add_listener,
+            "removeListener" => media_query_remove_listener,
+            _ => noop,
+        };
+        query_rc
+            .borrow_mut()
+            .set(name.to_string(), JSValue::from_native_function(f));
     }
-    Ok(JSValue::from_object(Rc::new(RefCell::new(query))))
+    with_host_mut(vm, |host| host.media_query_lists.push(Rc::clone(&query_rc)));
+    Ok(JSValue::from_object(query_rc))
 }
 
-fn evaluate_match_media(media: &str, vm: &VM) -> bool {
+pub(crate) fn media_query_add_event_listener(
+    _vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
+    let Some(this) = args.get(0).and_then(JSValue::as_object) else {
+        return Ok(JSValue::undefined());
+    };
+    let event_type = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+    if event_type != "change" {
+        return Ok(JSValue::undefined());
+    }
+    let Some(cb) = args.get(2).filter(|v| is_callable(v)).cloned() else {
+        return Ok(JSValue::undefined());
+    };
+    let mut obj = this.borrow_mut();
+    let listeners_val = obj.get("_listeners");
+    let mut arr: Vec<JSValue> = if let Some(o) = listeners_val.as_object() {
+        let o = o.borrow();
+        let len = o.get("length").to_number() as usize;
+        (0..len).map(|i| o.get_index(i)).collect()
+    } else {
+        Vec::new()
+    };
+    arr.push(cb);
+    obj.set(
+        "_listeners".to_string(),
+        JSValue::from_object(Rc::new(RefCell::new(JSObject::with_elements(arr)))),
+    );
+    Ok(JSValue::undefined())
+}
+
+pub(crate) fn media_query_remove_event_listener(
+    _vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
+    let Some(this) = args.get(0).and_then(JSValue::as_object) else {
+        return Ok(JSValue::undefined());
+    };
+    let event_type = args.get(1).map(|v| v.to_string()).unwrap_or_default();
+    if event_type != "change" {
+        return Ok(JSValue::undefined());
+    }
+    let Some(cb) = args.get(2).cloned() else {
+        return Ok(JSValue::undefined());
+    };
+    let mut obj = this.borrow_mut();
+    let listeners_val = obj.get("_listeners");
+    let arr: Vec<JSValue> = if let Some(o) = listeners_val.as_object() {
+        let o = o.borrow();
+        let len = o.get("length").to_number() as usize;
+        (0..len).map(|i| o.get_index(i)).collect()
+    } else {
+        Vec::new()
+    };
+    let filtered: Vec<JSValue> = arr.into_iter().filter(|v| *v != cb).collect();
+    obj.set(
+        "_listeners".to_string(),
+        JSValue::from_object(Rc::new(RefCell::new(JSObject::with_elements(filtered)))),
+    );
+    Ok(JSValue::undefined())
+}
+
+pub(crate) fn media_query_add_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let cb = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    let this = args.get(0).cloned().unwrap_or(JSValue::undefined());
+    let add = if let Some(obj) = this.as_object() {
+        obj.borrow().get("addEventListener")
+    } else {
+        JSValue::undefined()
+    };
+    if let Some(f) = add.as_object() {
+        let _ = vm.call(
+            JSValue::from_object(f),
+            this.clone(),
+            vec![JSValue::from_string("change".to_string()), cb],
+        );
+    }
+    Ok(JSValue::undefined())
+}
+
+pub(crate) fn media_query_remove_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let cb = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    let this = args.get(0).cloned().unwrap_or(JSValue::undefined());
+    let rem = if let Some(obj) = this.as_object() {
+        obj.borrow().get("removeEventListener")
+    } else {
+        JSValue::undefined()
+    };
+    if let Some(f) = rem.as_object() {
+        let _ = vm.call(
+            JSValue::from_object(f),
+            this.clone(),
+            vec![JSValue::from_string("change".to_string()), cb],
+        );
+    }
+    Ok(JSValue::undefined())
+}
+
+pub(crate) fn evaluate_match_media(media: &str, vm: &VM) -> bool {
     let viewport = with_host(vm, |host| host.viewport).unwrap_or((800.0, 600.0));
     let environment = crate::engine::layouter::css_resolver::MediaEnvironment::new(
         (viewport.0 as f32, viewport.1 as f32),
@@ -424,10 +591,10 @@ fn request_animation_frame(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
         return Ok(JSValue::from_number(0.0));
     };
     let Some(id) = with_host_mut(vm, |host| {
-        host.next_timer_id += 1;
-        let id = host.next_timer_id;
+        host.timers.next_id += 1;
+        let id = host.timers.next_id;
         let timestamp = host.time_origin.elapsed().as_secs_f64() * 1_000.0;
-        host.timers.push(JsTimer {
+        host.timers.entries.push(JsTimer {
             id,
             callback,
             arguments: vec![JSValue::from_number(timestamp)],
@@ -446,6 +613,10 @@ fn request_animation_frame(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
 pub(crate) fn install_global_aliases(engine: &mut pixi_byte::JSEngine) {
     let global = Rc::clone(engine.global_mut());
     let mut global_object = global.borrow_mut();
+    global_object.set(
+        "reportError".into(),
+        JSValue::from_native_function(report_error),
+    );
     global_object.set(
         "addEventListener".to_string(),
         JSValue::from_native_function(add_document_event_listener),
@@ -473,6 +644,80 @@ pub(crate) fn install_global_aliases(engine: &mut pixi_byte::JSEngine) {
         "Window".to_string(),
         JSValue::from_object(Rc::new(RefCell::new(window_constructor))),
     );
+}
+
+/// Report an exception without rethrowing it into the script that reported it.
+fn report_error(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let error = args
+        .get(1)
+        .cloned()
+        .ok_or_else(|| JSError::TypeError("reportError requires an argument".into()))?;
+    let message = crate::engine::js::common::exception_message(&error);
+    // An error handler can report another error. Only dispatch the outer event.
+    let nested = with_host_mut(vm, |host| {
+        std::mem::replace(&mut host.reporting_error, true)
+    })
+    .unwrap_or(false);
+    if !nested {
+        let canceled = dispatch_error(vm, &message, error);
+        with_host_mut(vm, |host| host.reporting_error = false);
+        if canceled {
+            return Ok(JSValue::undefined());
+        }
+    }
+    log::warn!(target: "Console", "JS error reported: {message}");
+    crate::engine::js::trace::record_console(vm, log::Level::Error, &message);
+    Ok(JSValue::undefined())
+}
+
+fn dispatch_error(vm: &mut VM, message: &str, error: JSValue) -> bool {
+    let filename = with_host(vm, |host| {
+        host.active_script_url
+            .clone()
+            .unwrap_or_else(|| host.document_url.to_string())
+    })
+    .unwrap_or_default();
+    let mut event = crate::engine::js::common::interface_object(vm, "ErrorEvent");
+    for (name, field) in [
+        ("type", JSValue::from_string("error".into())),
+        ("message", JSValue::from_string(message.to_owned())),
+        ("filename", JSValue::from_string(filename.clone())),
+        ("lineno", JSValue::from_number(0.0)),
+        ("colno", JSValue::from_number(0.0)),
+        ("error", error.clone()),
+        ("bubbles", JSValue::from_bool(false)),
+        ("cancelable", JSValue::from_bool(true)),
+    ] {
+        event.define_property(name.into(), Property::read_only(field));
+    }
+    event.define_property(
+        "defaultPrevented".into(),
+        Property::data(JSValue::from_bool(false)),
+    );
+    let event = Rc::new(RefCell::new(event));
+    let window = JSValue::from_object(Rc::clone(&vm.global_object));
+    if let Err(err) = window_dispatch_event(
+        vm,
+        vec![window.clone(), JSValue::from_object(Rc::clone(&event))],
+    ) {
+        log::warn!("JS error in error event listener: {err}");
+    }
+    let handler = vm.global_object.borrow().get("onerror");
+    let mut canceled = super::dom::events::event_flag(&event, "defaultPrevented");
+    if is_callable(&handler) {
+        let args = vec![
+            JSValue::from_string(message.to_owned()),
+            JSValue::from_string(filename),
+            JSValue::from_number(0.0),
+            JSValue::from_number(0.0),
+            error,
+        ];
+        match vm.call(handler, window, args) {
+            Ok(value) => canceled |= value.as_boolean() == Some(true),
+            Err(err) => log::warn!("JS error in window.onerror: {err}"),
+        }
+    }
+    canceled
 }
 
 /// `window.dispatchEvent(event)`: dispatches `event` to the listeners registered
@@ -507,13 +752,21 @@ pub(crate) fn window_dispatch_event(vm: &mut VM, args: Vec<JSValue>) -> JSResult
     })
     .unwrap_or_default();
     let dispatched = !listeners.is_empty();
-    for listener in listeners {
-        if crate::engine::js::common::is_callable(&listener) {
-            vm.call(
-                listener,
-                window.clone(),
-                vec![JSValue::from_object(Rc::clone(&event))],
-            )?;
+    for entry in listeners {
+        if !crate::engine::js::common::is_callable(&entry.listener) {
+            continue;
+        }
+        vm.call(
+            entry.listener.clone(),
+            window.clone(),
+            vec![JSValue::from_object(Rc::clone(&event))],
+        )?;
+        if entry.once {
+            with_host_mut(vm, |host| {
+                if let Some(ls) = host.document_event_listeners.get_mut(&event_type) {
+                    ls.retain(|candidate| !candidate.listener.strict_equals(&entry.listener));
+                }
+            });
         }
     }
     Ok(JSValue::from_bool(dispatched))

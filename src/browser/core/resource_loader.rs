@@ -4,6 +4,7 @@
 //! network-free `resource:///`, `data:` and `file://` schemes.
 
 use crate::engine::origin::Origin;
+use crate::engine::permissions::Permissions;
 use crate::engine::port::{InProcess, Mailbox, Outbox, Transport};
 use crate::platform::network::{
     NetworkConfig, NetworkCore, NetworkError, NetworkRequest, StatusCode,
@@ -13,19 +14,20 @@ use base64::Engine;
 use std::fmt;
 use url::Url;
 
-/// Whether a document with `initiator` may load a resource addressed by `url`.
+/// Whether a document holding `permissions` may load a resource addressed by
+/// `url`.
 ///
-/// Web (network) origins and unprivileged opaque origins (like `data:`) may only
-/// reach external schemes and `data:`; internal schemes (`resource:`, `file:`)
-/// require an internal origin.
+/// Capabilities are granted by the parent frame (see
+/// [`crate::engine::permissions::Permissions`]); an ordinary `resource://`
+/// document therefore has no local-file access, and internal schemes require the
+/// internal capability that only chrome origins hold.
 ///
-/// TODO(security): Review `file:` access; local files could read the entire home directory.
-fn scheme_allowed(initiator: &Origin, url: &Url) -> bool {
-    match url.scheme() {
-        "http" | "https" | "data" => true,
-        "resource" | "file" => initiator.is_internal(),
-        _ => false,
-    }
+/// This gate consults only scheme capabilities. Whether the response may later
+/// be *read* is a separate decision made by CORS at the call site; a CORS header
+/// can never make a disallowed scheme fetch happen, and a granted scheme never
+/// implies read access.
+fn scheme_allowed(permissions: Permissions, url: &Url) -> bool {
+    permissions.allows(url)
 }
 
 /// BrowserResourceLoader
@@ -143,15 +145,32 @@ impl BrowserResourceLoader {
     /// Async fetch: resolve immediate schemes (`resource` / `data`) in place and
     /// push the result to `immediate_pool`; delegate all other schemes to `NetworkCore`.
     ///
-    /// `initiator` is the origin of the requesting document. Its scheme access
-    /// is enforced here: web (network) origins can never reach internal
-    /// `resource:`/custom scheme content.
-    pub fn fetch_async(&mut self, url: Url, id: usize, initiator: &Origin) {
-        self.fetch_request_async(NetworkRequest::get(url.to_string()), id, initiator);
+    /// `initiator` is the origin of the requesting document and `permissions` its
+    /// effective capabilities. Scheme access is enforced here: a document can
+    /// never reach a scheme its `permissions` do not allow.
+    pub fn fetch_async(
+        &mut self,
+        url: Url,
+        id: usize,
+        initiator: &Origin,
+        permissions: Permissions,
+    ) {
+        self.fetch_request_async(
+            NetworkRequest::get(url.to_string()),
+            id,
+            initiator,
+            permissions,
+        );
     }
 
     /// Fetches a request while preserving method, headers, and body for HTTP(S).
-    pub fn fetch_request_async(&mut self, request: NetworkRequest, id: usize, initiator: &Origin) {
+    pub fn fetch_request_async(
+        &mut self,
+        request: NetworkRequest,
+        id: usize,
+        initiator: &Origin,
+        permissions: Permissions,
+    ) {
         let Ok(url) = Url::parse(&request.url) else {
             self.post_immediate(BrowserNetworkMessage {
                 id,
@@ -162,9 +181,9 @@ impl BrowserResourceLoader {
             });
             return;
         };
-        if !scheme_allowed(initiator, &url) {
+        if !scheme_allowed(permissions, &url) {
             log::warn!(
-                "Blocked {} from {} (internal scheme access denied)",
+                "Blocked {} from {} (scheme access denied)",
                 url,
                 initiator.ascii_serialization()
             );
@@ -340,7 +359,7 @@ impl DataURI {
             .context("data: URL is missing the ',' delimiter")?;
 
         if metadata.to_ascii_lowercase().contains(";base64") {
-            let decoded = percent_decode(payload);
+            let decoded = super::percent_decode_bytes(payload);
             let cleaned: Vec<u8> = decoded
                 .into_iter()
                 .filter(|b| !b.is_ascii_whitespace())
@@ -349,7 +368,7 @@ impl DataURI {
                 .decode(cleaned)
                 .context("failed to decode base64 data: URL")
         } else {
-            Ok(percent_decode(payload))
+            Ok(super::percent_decode_bytes(payload))
         }
     }
 }
@@ -370,39 +389,11 @@ impl FileURI {
     }
 }
 
-/// Converts `%XX` sequences into their byte values. Invalid `%` sequences are kept as-is.
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
-        {
-            out.push(hi * 16 + lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn hex_value(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::port::{Consume, Disconnected, Produce, Undeliverable};
+    use crate::test_support::assert_send;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// The loader owns its `NetworkCore`, so it must be movable across
@@ -410,7 +401,6 @@ mod tests {
     /// `NetworkCore` would silently break, so it is asserted directly.
     #[test]
     fn loader_is_send() {
-        fn assert_send<T: Send>() {}
         assert_send::<BrowserResourceLoader>();
         assert_send::<BrowserNetworkMessage>();
         assert_send::<BrowserResponse>();
@@ -498,8 +488,9 @@ mod tests {
     fn fetch_async_pushes_data_url_into_immediate_pool() {
         let mut loader = BrowserResourceLoader::offline();
         let url = Url::parse("data:text/plain,hi").unwrap();
+        let permissions = Permissions::content_for(&url);
 
-        loader.fetch_async(url, 7, &Origin::opaque());
+        loader.fetch_async(url, 7, &Origin::opaque(), permissions);
         let msgs = loader.try_receive();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].id, 7);
@@ -513,12 +504,14 @@ mod tests {
         loader.fetch_request_async(
             NetworkRequest {
                 url: "data:text/plain,hi".to_string(),
+                use_cookies: false,
                 method: "POST".to_string(),
                 headers: Vec::new(),
                 body: b"request body".to_vec(),
             },
             8,
             &Origin::opaque(),
+            Permissions::chrome(),
         );
 
         let messages = loader.try_receive();
@@ -531,11 +524,13 @@ mod tests {
     fn network_origin_cannot_reach_resource_scheme() {
         let mut loader = BrowserResourceLoader::offline();
         let web = Origin::from_url(&Url::parse("https://example.test/").unwrap());
+        let permissions = Permissions::content_for(&Url::parse("https://example.test/").unwrap());
 
         loader.fetch_async(
             Url::parse("resource:///devtools/index.html").unwrap(),
             9,
             &web,
+            permissions,
         );
 
         let messages = loader.try_receive();
@@ -553,6 +548,7 @@ mod tests {
             Url::parse("resource:///devtools/index.html").unwrap(),
             10,
             &internal,
+            Permissions::chrome(),
         );
 
         let messages = loader.try_receive();
@@ -565,14 +561,39 @@ mod tests {
     fn any_origin_can_reach_data_scheme() {
         let mut loader = BrowserResourceLoader::offline();
         let web = Origin::from_url(&Url::parse("https://example.test/").unwrap());
+        let permissions = Permissions::content_for(&Url::parse("https://example.test/").unwrap());
 
-        loader.fetch_async(Url::parse("data:text/plain,hi").unwrap(), 11, &web);
+        loader.fetch_async(
+            Url::parse("data:text/plain,hi").unwrap(),
+            11,
+            &web,
+            permissions,
+        );
 
         let messages = loader.try_receive();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, 11);
         let resp = messages[0].response.as_ref().unwrap();
         assert_eq!(resp.body, b"hi");
+    }
+
+    #[test]
+    fn data_scheme_requires_network_permission() {
+        // Reading a data: response is gated at fetch time by the network
+        // capability, not by the CORS read check.
+        let mut loader = BrowserResourceLoader::offline();
+
+        loader.fetch_async(
+            Url::parse("data:text/plain,hi").unwrap(),
+            25,
+            &Origin::opaque(),
+            Permissions::none(),
+        );
+
+        let messages = loader.try_receive();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, 25);
+        assert!(messages[0].response.is_err());
     }
 
     #[test]
@@ -603,7 +624,7 @@ mod tests {
         let url = Url::from_file_path(&path).unwrap();
         let mut loader = BrowserResourceLoader::offline();
 
-        loader.fetch_async(url, 12, &Origin::internal());
+        loader.fetch_async(url, 12, &Origin::internal(), Permissions::chrome());
         let msgs = loader.try_receive();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].id, 12);
@@ -618,7 +639,7 @@ mod tests {
         let url = Url::from_file_path(&path).unwrap();
         let mut loader = BrowserResourceLoader::offline();
 
-        loader.fetch_async(url, 13, &Origin::internal());
+        loader.fetch_async(url, 13, &Origin::internal(), Permissions::chrome());
         let msgs = loader.try_receive();
         assert_eq!(msgs.len(), 1);
         let resp = msgs[0].response.as_ref().unwrap();
@@ -631,9 +652,31 @@ mod tests {
         let path = temp_file(b"secret");
         let url = Url::from_file_path(&path).unwrap();
         let web = Origin::from_url(&Url::parse("https://example.test/").unwrap());
+        let permissions = Permissions::content_for(&Url::parse("https://example.test/").unwrap());
         let mut loader = BrowserResourceLoader::offline();
 
-        loader.fetch_async(url, 14, &web);
+        loader.fetch_async(url, 14, &web, permissions);
+        let msgs = loader.try_receive();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].response.is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Regression guard for the chrome-escalation bug: a page loaded from a
+    /// `resource://` URL holds the `resource` capability but must never be
+    /// treated as chrome, so it cannot reach `file://`.
+    #[test]
+    fn resource_page_cannot_read_local_file() {
+        let path = temp_file(b"secret");
+        let url = Url::from_file_path(&path).unwrap();
+        let resource_url = Url::parse("resource:///devtools/index.html").unwrap();
+        let origin = Origin::from_url(&resource_url);
+        let permissions = Permissions::content_for(&resource_url);
+        let mut loader = BrowserResourceLoader::offline();
+
+        assert!(permissions.resource);
+        assert!(!permissions.is_chrome());
+        loader.fetch_async(url, 24, &origin, permissions);
         let msgs = loader.try_receive();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].response.is_err());
@@ -644,11 +687,13 @@ mod tests {
     fn data_origin_cannot_reach_resource_scheme() {
         let mut loader = BrowserResourceLoader::offline();
         let data_origin = Origin::from_url(&Url::parse("data:text/html,evil").unwrap());
+        let permissions = Permissions::content_for(&Url::parse("data:text/html,evil").unwrap());
 
         loader.fetch_async(
             Url::parse("resource:///devtools/index.html").unwrap(),
             20,
             &data_origin,
+            permissions,
         );
 
         let messages = loader.try_receive();
@@ -662,9 +707,10 @@ mod tests {
         let path = temp_file(b"secret");
         let url = Url::from_file_path(&path).unwrap();
         let data_origin = Origin::from_url(&Url::parse("data:text/html,evil").unwrap());
+        let permissions = Permissions::content_for(&Url::parse("data:text/html,evil").unwrap());
         let mut loader = BrowserResourceLoader::offline();
 
-        loader.fetch_async(url, 21, &data_origin);
+        loader.fetch_async(url, 21, &data_origin, permissions);
         let msgs = loader.try_receive();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].response.is_err());
@@ -680,6 +726,7 @@ mod tests {
             Url::parse("resource:///devtools/index.html").unwrap(),
             22,
             &opaque,
+            Permissions::none(),
         );
         let messages = loader.try_receive();
         assert_eq!(messages.len(), 1);
@@ -687,7 +734,7 @@ mod tests {
 
         let path = temp_file(b"secret");
         let file_url = Url::from_file_path(&path).unwrap();
-        loader.fetch_async(file_url, 23, &opaque);
+        loader.fetch_async(file_url, 23, &opaque, Permissions::none());
         let messages = loader.try_receive();
         assert_eq!(messages.len(), 1);
         assert!(messages[0].response.is_err());
@@ -704,7 +751,8 @@ mod tests {
         let mut loader = BrowserResourceLoader::with_transport(None, &Buffered);
         let url = Url::parse("data:text/plain,relayed").unwrap();
 
-        loader.fetch_async(url, 15, &Origin::opaque());
+        let permissions = Permissions::content_for(&url);
+        loader.fetch_async(url, 15, &Origin::opaque(), permissions);
         let msgs = loader.try_receive();
 
         assert_eq!(msgs.len(), 1);
@@ -729,7 +777,8 @@ mod tests {
 
         std::thread::spawn(move || {
             let mut loader = loader;
-            loader.fetch_async(url, 16, &Origin::opaque());
+            let permissions = Permissions::content_for(&url);
+            loader.fetch_async(url, 16, &Origin::opaque(), permissions);
             for message in loader.try_receive() {
                 sender.send(message.id).expect("receiver is alive");
             }

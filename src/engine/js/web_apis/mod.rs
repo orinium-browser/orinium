@@ -33,8 +33,10 @@
 //! ```
 
 pub(crate) mod abort;
+pub(crate) mod audio;
 pub(crate) mod browser_env;
 pub(crate) mod console;
+pub(crate) mod css;
 pub(crate) mod dom;
 pub(crate) mod encoding;
 pub(crate) mod file;
@@ -44,6 +46,7 @@ pub mod missing_api_detector;
 pub(crate) mod network;
 pub(crate) mod observers;
 pub(crate) mod performance;
+mod segmenter;
 pub(crate) mod storage;
 pub(crate) mod timers;
 pub(crate) mod url;

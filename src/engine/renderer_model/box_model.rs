@@ -7,15 +7,17 @@ use ui_layout::{
 
 use crate::engine::layouter::text_layouter::TextFlowLayouter;
 use crate::engine::layouter::types::{
-    Background, BackgroundDimension, BackgroundOffset, BackgroundPositionAxis, BackgroundRepeat,
-    BackgroundSize, BorderRadius, ClipPath, Color, ContainerStyle, CornerRadius, InfoNode,
-    NodeKind, TextDecoration, TextFlowStyle, TextStyle, Visibility,
+    Background, BackgroundAttachment, BackgroundClip, BackgroundDimension, BackgroundImage,
+    BackgroundOrigin, BackgroundPositionAxis, BackgroundRepeatAxis, BackgroundSize, BorderRadius,
+    BorderStyle, ClipPath, Color, ContainerStyle, CornerRadius, InfoNode, NodeKind, ObjectFit,
+    TextDecoration, TextFlowStyle, TextStyle, Visibility,
 };
 use crate::engine::renderer_model::draw_command::{Brush, DrawCommand, FillRule, Paint};
 use crate::engine::renderer_model::geom::AffineTransform;
+use crate::engine::renderer_model::paint_trace::{self as trace, PaintEvent, PaintInk};
 use crate::engine::renderer_model::path::{
-    Path, append_quarter_ellipse, clamp_radii, ellipse_path, offset_path, polygon_path, rect_path,
-    rounded_rect_path,
+    Path, Stroke, StrokeCap, StrokeJoin, append_quarter_ellipse, clamp_radii, ellipse_path,
+    offset_path, polygon_path, rect_path, rounded_rect_path, stroke_path,
 };
 use crate::engine::svg::emit_commands;
 use crate::engine::ui::ContentSize;
@@ -24,6 +26,8 @@ use crate::engine::ui::ContentSize;
 #[derive(Default, Clone, Copy)]
 struct BoxPushState {
     border: bool,
+    /// Whether the element's CSS `transform` was pushed.
+    transform: bool,
     clip_path: bool,
     overflow_clip: bool,
     content: bool,
@@ -31,6 +35,32 @@ struct BoxPushState {
     /// The pushed clip-path resolves to an empty (zero-area) region, so nothing
     /// in the subtree is visible and its painting can be skipped entirely.
     cull: bool,
+}
+
+/// Push states of one node's box models.
+///
+/// Block boxes have exactly one box model, so the common case is kept inline;
+/// only inline containers (one box model per line box) spill into a `Vec`. This
+/// keeps command generation allocation-free per visited node, which dominates
+/// the traversal once offscreen painting is culled.
+#[derive(Default)]
+struct BoxStates {
+    first: Option<BoxPushState>,
+    rest: Vec<BoxPushState>,
+}
+
+impl BoxStates {
+    fn push(&mut self, state: BoxPushState) {
+        if self.first.is_none() {
+            self.first = Some(state);
+        } else {
+            self.rest.push(state);
+        }
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &BoxPushState> {
+        self.first.iter().chain(self.rest.iter())
+    }
 }
 
 // --------------------------------
@@ -45,6 +75,65 @@ fn push_transform(cmd_buf: &mut Vec<DrawCommand>, dx: f32, dy: f32) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Visible region that emitted draw commands must intersect to be seen,
+/// expressed in the same coordinate space as those commands.
+///
+/// Culling is what keeps scrolling a long feed cheap: the laid-out boxes of
+/// offscreen cards are still traversed (cheap), but they emit no paths, text or
+/// style clones (the expensive part). `None` disables culling for the subtree,
+/// because transformed, fixed and sticky boxes can paint away from their
+/// laid-out position.
+#[derive(Clone, Copy)]
+struct PaintWindow {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl PaintWindow {
+    fn translated(self, dx: f32, dy: f32) -> Self {
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            ..self
+        }
+    }
+
+    /// Clips this window to a rectangle given in the current space.
+    fn intersected(self, x: f32, y: f32, width: f32, height: f32) -> Self {
+        let left = self.x.max(x);
+        let top = self.y.max(y);
+        let right = (self.x + self.width).min(x + width);
+        let bottom = (self.y + self.height).min(y + height);
+        Self {
+            x: left,
+            y: top,
+            width: (right - left).max(0.0),
+            height: (bottom - top).max(0.0),
+        }
+    }
+
+    fn intersects(self, x: f32, y: f32, width: f32, height: f32) -> bool {
+        x < self.x + self.width
+            && self.x < x + width
+            && y < self.y + self.height
+            && self.y < y + height
+    }
+}
+
+/// Whether a border box lies at least partly inside the culling window.
+///
+/// An inline element owns one box per line box, so this is decided per box
+/// model: a wrapped inline can have its first line offscreen and a later one
+/// visible.
+fn box_in_window(paint_window: Option<PaintWindow>, rect: &ui_layout::Rect) -> bool {
+    match paint_window {
+        Some(window) => window.intersects(rect.x, rect.y, rect.width, rect.height),
+        None => true,
     }
 }
 
@@ -341,6 +430,7 @@ fn draw_border(
     );
 
     let bc = &style.border_color;
+    let bs = &style.border_style;
     let push_fill = |cmd_buf: &mut Vec<DrawCommand>, path: Path, color: Color| {
         cmd_buf.push(DrawCommand::Fill {
             path,
@@ -354,24 +444,24 @@ fn draw_border(
 
     let has_radius = outer.iter().any(|(rx, ry)| *rx > 0.0 || *ry > 0.0);
     if !has_radius {
-        if bw_top > 0.0 {
+        if bw_top > 0.0 && bs.top != crate::engine::layouter::types::BorderStyle::None {
             push_fill(cmd_buf, rect_path(ox, oy, w, bw_top), bc.top);
         }
-        if bw_bottom > 0.0 {
+        if bw_bottom > 0.0 && bs.bottom != crate::engine::layouter::types::BorderStyle::None {
             push_fill(
                 cmd_buf,
                 rect_path(ox, oy + h - bw_bottom, w, bw_bottom),
                 bc.bottom,
             );
         }
-        if bw_left > 0.0 {
+        if bw_left > 0.0 && bs.left != crate::engine::layouter::types::BorderStyle::None {
             push_fill(
                 cmd_buf,
                 rect_path(ox, oy + bw_top, bw_left, h - bw_top - bw_bottom),
                 bc.left,
             );
         }
-        if bw_right > 0.0 {
+        if bw_right > 0.0 && bs.right != crate::engine::layouter::types::BorderStyle::None {
             push_fill(
                 cmd_buf,
                 rect_path(
@@ -386,7 +476,7 @@ fn draw_border(
         return;
     }
 
-    if bw_top > 0.0 {
+    if bw_top > 0.0 && bs.top != crate::engine::layouter::types::BorderStyle::None {
         push_fill(
             cmd_buf,
             offset_path(
@@ -397,7 +487,7 @@ fn draw_border(
             bc.top,
         );
     }
-    if bw_bottom > 0.0 {
+    if bw_bottom > 0.0 && bs.bottom != crate::engine::layouter::types::BorderStyle::None {
         push_fill(
             cmd_buf,
             offset_path(
@@ -408,14 +498,14 @@ fn draw_border(
             bc.bottom,
         );
     }
-    if bw_left > 0.0 {
+    if bw_left > 0.0 && bs.left != crate::engine::layouter::types::BorderStyle::None {
         push_fill(
             cmd_buf,
             rect_path(ox, oy + outer[0].1, bw_left, h - outer[0].1 - outer[3].1),
             bc.left,
         );
     }
-    if bw_right > 0.0 {
+    if bw_right > 0.0 && bs.right != crate::engine::layouter::types::BorderStyle::None {
         push_fill(
             cmd_buf,
             rect_path(
@@ -429,125 +519,422 @@ fn draw_border(
     }
 }
 
-/// Draw the background inside the padding box (rounded when a border radius
-/// is present).
-/// Coordinates are relative to the border-box origin when `ox`/`oy` are zero;
-/// otherwise they are added to place the background in absolute space.
-fn draw_background(
+fn resolve_box_length(len: &ui_layout::Length, base: f32) -> f32 {
+    len.resolve_with(Some(base), 0.0, 0.0).unwrap_or(0.0)
+}
+
+/// Draw `box-shadow` layers behind the border box. Blur is approximated by
+/// stacking concentric rounded rectangles with fractional alpha.
+fn draw_box_shadows(
     cmd_buf: &mut Vec<DrawCommand>,
     border_box: &ui_layout::Rect,
-    padding_box: &ui_layout::Rect,
     style: &ContainerStyle,
     ox: f32,
     oy: f32,
     opacity: f32,
 ) {
-    let x = padding_box.x - border_box.x + ox;
-    let y = padding_box.y - border_box.y + oy;
-    let bw_top = (padding_box.y - border_box.y).max(0.0);
-    let bw_bottom =
-        (border_box.y + border_box.height - (padding_box.y + padding_box.height)).max(0.0);
-    let bw_left = (padding_box.x - border_box.x).max(0.0);
-    let bw_right = (border_box.x + border_box.width - (padding_box.x + padding_box.width)).max(0.0);
-
-    let mut outer = resolve_outer_radii(&style.border_radius, border_box.width, border_box.height);
-    outer = clamp_radii(outer, border_box.width, border_box.height);
-    let mut inner = inner_radii(outer, bw_left, bw_top, bw_right, bw_bottom);
-    inner = clamp_radii(
-        inner,
-        padding_box.width.max(0.0),
-        padding_box.height.max(0.0),
-    );
-    // Build the rounded background path
-    let path = rounded_rect_path(
-        x,
-        y,
-        padding_box.width,
-        padding_box.height,
-        inner[0],
-        inner[1],
-        inner[2],
-        inner[3],
-    );
-    match &style.background {
-        Background::Color(c) if c.3 > 0 => {
-            cmd_buf.push(DrawCommand::Fill {
-                path,
-                rule: FillRule::NonZero,
-                paint: Paint {
-                    brush: Brush::Solid(*c),
-                    opacity,
-                },
-            });
+    if style.box_shadows.is_empty() {
+        return;
+    }
+    let w = border_box.width;
+    let h = border_box.height;
+    if w <= 0.0 && h <= 0.0 {
+        return;
+    }
+    let outer = resolve_outer_radii(&style.border_radius, w, h);
+    for shadow in style.box_shadows.iter().rev() {
+        if shadow.color.3 == 0 {
+            continue;
         }
-        Background::Gradient(g) => {
-            cmd_buf.push(DrawCommand::Fill {
-                path,
-                rule: FillRule::NonZero,
-                paint: Paint {
-                    brush: Brush::Gradient(g.clone()),
-                    opacity,
-                },
-            });
+        let dx = resolve_box_length(&shadow.offset_x, w);
+        let dy = resolve_box_length(&shadow.offset_y, h);
+        let blur = resolve_box_length(&shadow.blur, w).max(0.0);
+        let spread = resolve_box_length(&shadow.spread, w);
+        if shadow.inset {
+            draw_inset_shadow(
+                cmd_buf, border_box, &outer, shadow, dx, dy, blur, spread, ox, oy, opacity,
+            );
+            continue;
         }
-        Background::Image { image, color, .. } => {
-            if color.3 > 0 {
-                cmd_buf.push(DrawCommand::Fill {
-                    path: path.clone(),
-                    rule: FillRule::NonZero,
-                    paint: Paint {
-                        brush: Brush::Solid(*color),
-                        opacity,
-                    },
-                });
+        let layers: usize = if blur > 0.0 { 6 } else { 1 };
+        for i in 0..layers {
+            // Paint the largest/faintest layer first, the spread core last.
+            let t = if layers == 1 {
+                0.0
+            } else {
+                (layers - 1 - i) as f32 / (layers - 1) as f32
+            };
+            let expand = spread + blur * t;
+            let sw = w + 2.0 * expand;
+            let sh = h + 2.0 * expand;
+            if sw <= 0.0 || sh <= 0.0 {
+                continue;
             }
-            if let Some(image) = image {
+            let radii = outer.map(|(rx, ry)| ((rx + expand).max(0.0), (ry + expand).max(0.0)));
+            let path = rounded_rect_path(
+                ox + dx - expand,
+                oy + dy - expand,
+                sw,
+                sh,
+                radii[0],
+                radii[1],
+                radii[2],
+                radii[3],
+            );
+            let alpha = (shadow.color.3 as f32 / layers as f32).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let color = Color(shadow.color.0, shadow.color.1, shadow.color.2, alpha);
+            cmd_buf.push(DrawCommand::Fill {
+                path,
+                rule: FillRule::NonZero,
+                paint: Paint {
+                    brush: Brush::Solid(color),
+                    opacity,
+                },
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inset_shadow(
+    cmd_buf: &mut Vec<DrawCommand>,
+    border_box: &ui_layout::Rect,
+    outer: &[(f32, f32); 4],
+    shadow: &crate::engine::layouter::types::BoxShadow,
+    dx: f32,
+    dy: f32,
+    blur: f32,
+    spread: f32,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+) {
+    let w = border_box.width;
+    let h = border_box.height;
+    let ring = spread.max(0.0) + blur;
+    if ring <= 0.0 {
+        return;
+    }
+    let inset = ring * 0.5;
+    let sw = w - ring;
+    let sh = h - ring;
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+    let clip = rounded_rect_path(ox, oy, w, h, outer[0], outer[1], outer[2], outer[3]);
+    let radii = outer.map(|(rx, ry)| ((rx - inset).max(0.0), (ry - inset).max(0.0)));
+    let rect = rounded_rect_path(
+        ox + dx + inset,
+        oy + dy + inset,
+        sw,
+        sh,
+        radii[0],
+        radii[1],
+        radii[2],
+        radii[3],
+    );
+    let path = stroke_path(&rect, &Stroke::new(ring));
+    cmd_buf.push(DrawCommand::PushClip {
+        path: clip,
+        rule: FillRule::NonZero,
+    });
+    cmd_buf.push(DrawCommand::Fill {
+        path,
+        rule: FillRule::NonZero,
+        paint: Paint {
+            brush: Brush::Solid(shadow.color),
+            opacity,
+        },
+    });
+    cmd_buf.push(DrawCommand::PopClip);
+}
+
+/// Draw the element's CSS `outline` around the border box, offset outward by
+/// `outline-offset` and following the border radius.
+fn draw_outline(
+    cmd_buf: &mut Vec<DrawCommand>,
+    border_box: &ui_layout::Rect,
+    style: &ContainerStyle,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+) {
+    if style.outline_style == BorderStyle::None {
+        return;
+    }
+    let width = resolve_box_length(&style.outline_width, border_box.width);
+    if width <= 0.0 || style.outline_color.3 == 0 {
+        return;
+    }
+    let offset = resolve_box_length(&style.outline_offset, border_box.width);
+    let w = border_box.width;
+    let h = border_box.height;
+    let outer = resolve_outer_radii(&style.border_radius, w, h);
+    let grow = offset + width * 0.5;
+    let pw = w + 2.0 * grow;
+    let ph = h + 2.0 * grow;
+    if pw <= 0.0 || ph <= 0.0 {
+        return;
+    }
+    let radii = outer.map(|(rx, ry)| ((rx + grow).max(0.0), (ry + grow).max(0.0)));
+    let rect = rounded_rect_path(
+        ox - grow,
+        oy - grow,
+        pw,
+        ph,
+        radii[0],
+        radii[1],
+        radii[2],
+        radii[3],
+    );
+    let mut stroke = Stroke::new(width);
+    stroke.join = StrokeJoin::Round;
+    match style.outline_style {
+        BorderStyle::Dashed => stroke.dash = Some(vec![width * 3.0, width]),
+        BorderStyle::Dotted => {
+            stroke.dash = Some(vec![width, width]);
+            stroke.cap = StrokeCap::Round;
+        }
+        _ => {}
+    }
+    let path = stroke_path(&rect, &stroke);
+    cmd_buf.push(DrawCommand::Fill {
+        path,
+        rule: FillRule::NonZero,
+        paint: Paint {
+            brush: Brush::Solid(style.outline_color),
+            opacity,
+        },
+    });
+}
+
+fn background_box_rect(
+    rect: &ui_layout::Rect,
+    border_box: &ui_layout::Rect,
+    ox: f32,
+    oy: f32,
+) -> (f32, f32, f32, f32) {
+    (
+        rect.x - border_box.x + ox,
+        rect.y - border_box.y + oy,
+        rect.width.max(0.0),
+        rect.height.max(0.0),
+    )
+}
+
+fn background_box_path(
+    border_box: &ui_layout::Rect,
+    target: &ui_layout::Rect,
+    border_radius: &BorderRadius,
+    ox: f32,
+    oy: f32,
+) -> Path {
+    let bw_top = (target.y - border_box.y).max(0.0);
+    let bw_bottom = (border_box.y + border_box.height - (target.y + target.height)).max(0.0);
+    let bw_left = (target.x - border_box.x).max(0.0);
+    let bw_right = (border_box.x + border_box.width - (target.x + target.width)).max(0.0);
+    let outer = clamp_radii(
+        resolve_outer_radii(border_radius, border_box.width, border_box.height),
+        border_box.width,
+        border_box.height,
+    );
+    let inner = clamp_radii(
+        inner_radii(outer, bw_left, bw_top, bw_right, bw_bottom),
+        target.width.max(0.0),
+        target.height.max(0.0),
+    );
+    let (x, y, width, height) = background_box_rect(target, border_box, ox, oy);
+    rounded_rect_path(x, y, width, height, inner[0], inner[1], inner[2], inner[3])
+}
+
+fn background_box_for_clip<'a>(
+    clip: BackgroundClip,
+    border_box: &'a ui_layout::Rect,
+    padding_box: &'a ui_layout::Rect,
+    content_box: &'a ui_layout::Rect,
+) -> &'a ui_layout::Rect {
+    match clip {
+        BackgroundClip::BorderBox => border_box,
+        BackgroundClip::PaddingBox => padding_box,
+        BackgroundClip::ContentBox => content_box,
+    }
+}
+
+fn background_box_for_origin<'a>(
+    origin: BackgroundOrigin,
+    border_box: &'a ui_layout::Rect,
+    padding_box: &'a ui_layout::Rect,
+    content_box: &'a ui_layout::Rect,
+) -> &'a ui_layout::Rect {
+    match origin {
+        BackgroundOrigin::BorderBox => border_box,
+        BackgroundOrigin::PaddingBox => padding_box,
+        BackgroundOrigin::ContentBox => content_box,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BackgroundContext {
+    accumulated_scroll: (f32, f32),
+    border_page_origin: (f32, f32),
+    viewport_size: (f32, f32),
+    own_scroll: (f32, f32),
+    is_fixed_position: bool,
+}
+
+/// Draw the background layers using each layer's origin, clip, repeat, size,
+/// position, and attachment. Coordinates are relative to the border-box origin
+/// when `ox`/`oy` are zero; otherwise they are added for inline boxes.
+fn draw_background(
+    cmd_buf: &mut Vec<DrawCommand>,
+    border_box: &ui_layout::Rect,
+    padding_box: &ui_layout::Rect,
+    content_box: &ui_layout::Rect,
+    style: &ContainerStyle,
+    context: BackgroundContext,
+    ox: f32,
+    oy: f32,
+    opacity: f32,
+) {
+    // CSS paints the background color beneath every layer, clipped by the
+    // final layer's background-clip box (border-box by default).
+    let color_clip = style
+        .background
+        .layers
+        .last()
+        .map_or(BackgroundClip::BorderBox, |layer| layer.clip);
+    let color_target = background_box_for_clip(color_clip, border_box, padding_box, content_box);
+    let color_path = background_box_path(border_box, color_target, &style.border_radius, ox, oy);
+    if let Some(color) = style.background.color
+        && color.3 > 0
+    {
+        cmd_buf.push(DrawCommand::Fill {
+            path: color_path,
+            rule: FillRule::NonZero,
+            paint: Paint {
+                brush: Brush::Solid(color),
+                opacity,
+            },
+        });
+    }
+
+    // Image/gradient layers are stored bottom-to-top; paint top-to-bottom.
+    for layer in style.background.layers.iter().rev() {
+        let clip_target = background_box_for_clip(layer.clip, border_box, padding_box, content_box);
+        let clip_path = background_box_path(border_box, clip_target, &style.border_radius, ox, oy);
+        let origin_target =
+            background_box_for_origin(layer.origin, border_box, padding_box, content_box);
+        let (origin_x, origin_y, origin_width, origin_height) =
+            background_box_rect(origin_target, border_box, ox, oy);
+
+        // `local` moves with the element's own scrolled content. `fixed` is
+        // anchored to the viewport and cancels ancestor scroll, including the
+        // viewport scroll of the root scroll container.
+        let fixed_scroll = if context.is_fixed_position {
+            (0.0, 0.0)
+        } else {
+            context.accumulated_scroll
+        };
+        let fixed_origin_x = fixed_scroll.0 - context.border_page_origin.0 + ox;
+        let fixed_origin_y = fixed_scroll.1 - context.border_page_origin.1 + oy;
+        let (area_width, area_height, origin_x, origin_y) = match layer.attachment {
+            BackgroundAttachment::Fixed => (
+                context.viewport_size.0,
+                context.viewport_size.1,
+                fixed_origin_x,
+                fixed_origin_y,
+            ),
+            BackgroundAttachment::Local | BackgroundAttachment::Scroll => {
+                (origin_width, origin_height, origin_x, origin_y)
+            }
+        };
+        let local_scroll = if matches!(layer.attachment, BackgroundAttachment::Local) {
+            context.own_scroll
+        } else {
+            (0.0, 0.0)
+        };
+
+        match &layer.image {
+            Some(BackgroundImage::Gradient(g)) => {
+                let gradient_path = match layer.attachment {
+                    BackgroundAttachment::Fixed => rect_path(
+                        fixed_origin_x,
+                        fixed_origin_y,
+                        context.viewport_size.0,
+                        context.viewport_size.1,
+                    ),
+                    BackgroundAttachment::Local => {
+                        offset_path(&clip_path, -context.own_scroll.0, -context.own_scroll.1)
+                    }
+                    BackgroundAttachment::Scroll => clip_path.clone(),
+                };
+                if matches!(layer.attachment, BackgroundAttachment::Scroll) {
+                    cmd_buf.push(DrawCommand::Fill {
+                        path: gradient_path,
+                        rule: FillRule::NonZero,
+                        paint: Paint {
+                            brush: Brush::Gradient(g.clone()),
+                            opacity,
+                        },
+                    });
+                } else {
+                    cmd_buf.push(DrawCommand::PushClip {
+                        path: clip_path.clone(),
+                        rule: FillRule::NonZero,
+                    });
+                    cmd_buf.push(DrawCommand::Fill {
+                        path: gradient_path,
+                        rule: FillRule::NonZero,
+                        paint: Paint {
+                            brush: Brush::Gradient(g.clone()),
+                            opacity,
+                        },
+                    });
+                    cmd_buf.push(DrawCommand::PopClip);
+                }
+            }
+            Some(BackgroundImage::Image {
+                source: _,
+                image: Some(image),
+            }) => {
                 let (image_width, image_height) = resolve_background_image_size(
                     image.width() as f32,
                     image.height() as f32,
-                    padding_box.width,
-                    padding_box.height,
-                    style.background_size,
+                    area_width,
+                    area_height,
+                    layer.size,
                 );
                 if image_width > 0.0 && image_height > 0.0 {
-                    let image_x = resolve_background_axis(
-                        padding_box.width,
-                        image_width,
-                        style.background_position.x,
-                    );
-                    let image_y = resolve_background_axis(
-                        padding_box.height,
-                        image_height,
-                        style.background_position.y,
-                    );
-                    let repeat_x = matches!(
-                        style.background_repeat,
-                        BackgroundRepeat::Repeat | BackgroundRepeat::RepeatX
-                    );
-                    let repeat_y = matches!(
-                        style.background_repeat,
-                        BackgroundRepeat::Repeat | BackgroundRepeat::RepeatY
-                    );
-                    let xs = background_tile_positions(
-                        image_x,
-                        image_width,
-                        padding_box.width,
-                        repeat_x,
-                    );
-                    let ys = background_tile_positions(
+                    let image_x =
+                        resolve_background_axis(area_width, image_width, layer.position.x)
+                            - local_scroll.0;
+                    let image_y =
+                        resolve_background_axis(area_height, image_height, layer.position.y)
+                            - local_scroll.1;
+                    let (xs, tile_width) =
+                        background_tile_positions(image_x, image_width, area_width, layer.repeat.x);
+                    let (ys, tile_height) = background_tile_positions(
                         image_y,
                         image_height,
-                        padding_box.height,
-                        repeat_y,
+                        area_height,
+                        layer.repeat.y,
                     );
                     cmd_buf.push(DrawCommand::PushClip {
-                        path,
+                        path: clip_path,
                         rule: FillRule::NonZero,
                     });
                     for tile_y in ys {
                         for tile_x in &xs {
                             cmd_buf.push(DrawCommand::Fill {
-                                path: rect_path(x + *tile_x, y + tile_y, image_width, image_height),
+                                path: rect_path(
+                                    origin_x + *tile_x,
+                                    origin_y + tile_y,
+                                    tile_width,
+                                    tile_height,
+                                ),
                                 rule: FillRule::NonZero,
                                 paint: Paint {
                                     brush: Brush::Image(image.clone()),
@@ -559,8 +946,9 @@ fn draw_background(
                     cmd_buf.push(DrawCommand::PopClip);
                 }
             }
+            Some(BackgroundImage::Image { image: None, .. }) => {}
+            None => {}
         }
-        _ => {}
     }
 }
 
@@ -586,14 +974,15 @@ fn resolve_background_image_size(
     match size {
         BackgroundSize::Auto => (intrinsic_width, intrinsic_height),
         BackgroundSize::Contain | BackgroundSize::Cover => {
-            let width_scale = area_width / intrinsic_width;
-            let height_scale = area_height / intrinsic_height;
-            let scale = if matches!(size, BackgroundSize::Contain) {
-                width_scale.min(height_scale)
+            let fit = if size == BackgroundSize::Contain {
+                ObjectFit::Contain
             } else {
-                width_scale.max(height_scale)
+                ObjectFit::Cover
             };
-            (intrinsic_width * scale, intrinsic_height * scale)
+            fit.fitted_size(
+                (intrinsic_width, intrinsic_height),
+                (area_width, area_height),
+            )
         }
         BackgroundSize::Explicit { width, height } => {
             let width = resolve_background_dimension(width, area_width);
@@ -609,24 +998,10 @@ fn resolve_background_image_size(
 }
 
 fn resolve_background_axis(area: f32, image: f32, position: BackgroundPositionAxis) -> f32 {
-    let available = area - image;
-    let length_offset = |offset| match offset {
-        BackgroundOffset::Zero => 0.0,
-        BackgroundOffset::Length(value) => value,
-        BackgroundOffset::Percent(value) => area * value,
-    };
-    match position {
-        BackgroundPositionAxis::Start(BackgroundOffset::Percent(value)) => available * value,
-        BackgroundPositionAxis::Start(offset) => length_offset(offset),
-        BackgroundPositionAxis::Center(offset) => available * 0.5 + length_offset(offset),
-        BackgroundPositionAxis::End(offset) => available - length_offset(offset),
-    }
+    position.resolve(area - image, area)
 }
 
-fn background_tile_positions(base: f32, tile: f32, area: f32, repeat: bool) -> Vec<f32> {
-    if !repeat || tile <= 0.0 {
-        return vec![base];
-    }
+fn repeated_tile_positions(base: f32, tile: f32, area: f32) -> Vec<f32> {
     let mut start = base;
     while start > 0.0 {
         start -= tile;
@@ -641,6 +1016,43 @@ fn background_tile_positions(base: f32, tile: f32, area: f32, repeat: bool) -> V
         position += tile;
     }
     positions
+}
+
+/// Return tile offsets and the tile extent for one axis. `round` changes the
+/// tile extent so a whole number of tiles fills the area; `space` keeps the
+/// tile extent and distributes the remaining space between tiles.
+fn background_tile_positions(
+    base: f32,
+    tile: f32,
+    area: f32,
+    repeat: BackgroundRepeatAxis,
+) -> (Vec<f32>, f32) {
+    if tile <= 0.0 || area <= 0.0 {
+        return (vec![base], tile);
+    }
+    match repeat {
+        BackgroundRepeatAxis::NoRepeat => (vec![base], tile),
+        BackgroundRepeatAxis::Repeat => (repeated_tile_positions(base, tile, area), tile),
+        BackgroundRepeatAxis::Space => {
+            let count = (area / tile).floor().max(1.0) as usize;
+            if count <= 1 {
+                return (vec![base], tile);
+            }
+            let gap = (area - count as f32 * tile) / (count as f32 - 1.0);
+            let positions = (0..count)
+                .map(|index| index as f32 * (tile + gap))
+                .collect();
+            (positions, tile)
+        }
+        BackgroundRepeatAxis::Round => {
+            let count = (area / tile).round().max(1.0) as usize;
+            let rounded_tile = area / count as f32;
+            (
+                repeated_tile_positions(base, rounded_tile, area),
+                rounded_tile,
+            )
+        }
+    }
 }
 
 /// Convert a [`ClipPath`] definition into a concrete [`Path`] resolved
@@ -721,6 +1133,7 @@ fn push_box_model(
     draw_bg: bool,
     paint: bool,
     opacity: f32,
+    context: BackgroundContext,
 ) -> BoxPushState {
     let border_box = box_model.border_box;
     let padding_box = box_model.padding_box;
@@ -734,6 +1147,35 @@ fn push_box_model(
     // pushed here: otherwise the accumulated border/content offsets of all
     // line boxes would displace the inline content.
     let border = !is_inline && push_transform(cmd_buf, border_box.x, border_box.y);
+
+    // Apply the element's CSS `transform` about the element's center
+    // (CSS `transform-origin` defaults to `50% 50%`). The border translation
+    // above moved the origin to the border-box top-left, so we sandwich the
+    // transform with a translate to/from the center.
+    let transform = !is_inline
+        && style
+            .transform
+            .is_some_and(|t| t != AffineTransform::identity())
+        && {
+            let origin_x = style
+                .transform_origin
+                .x
+                .resolve_with(Some(border_box.width), 0.0, 0.0)
+                .unwrap_or(border_box.width / 2.0);
+            let origin_y = style
+                .transform_origin
+                .y
+                .resolve_with(Some(border_box.height), 0.0, 0.0)
+                .unwrap_or(border_box.height / 2.0);
+            let t = style.transform.expect("checked above");
+            let centered = AffineTransform::translate(origin_x, origin_y)
+                .then(&t)
+                .then(&AffineTransform::translate(-origin_x, -origin_y));
+            cmd_buf.push(DrawCommand::PushTransform {
+                transform: centered,
+            });
+            true
+        };
 
     // When no transform is pushed (inline), draw commands must use absolute
     // coordinates; otherwise they are already relative to the border-box
@@ -771,11 +1213,25 @@ fn push_box_model(
     // but still establishes its transforms/clips so explicitly visible
     // descendants are positioned and clipped correctly.
     if paint && !clip_culls {
+        draw_box_shadows(cmd_buf, &border_box, style, ox, oy, opacity);
         draw_border(cmd_buf, &border_box, &padding_box, style, ox, oy, opacity);
 
         if draw_bg {
-            draw_background(cmd_buf, &border_box, &padding_box, style, ox, oy, opacity);
+            let mut background_context = context;
+            background_context.own_scroll = (scroll_offset_x, scroll_offset_y);
+            draw_background(
+                cmd_buf,
+                &border_box,
+                &padding_box,
+                &content_box,
+                style,
+                background_context,
+                ox,
+                oy,
+                opacity,
+            );
         }
+        draw_outline(cmd_buf, &border_box, style, ox, oy, opacity);
     }
 
     // Everything below is invisible when culling; drop the clip-path and
@@ -802,6 +1258,7 @@ fn push_box_model(
 
     BoxPushState {
         border,
+        transform,
         clip_path: clip_path_pushed,
         overflow_clip,
         content,
@@ -824,12 +1281,20 @@ fn pop_box_model(cmd_buf: &mut Vec<DrawCommand>, state: BoxPushState) {
     if state.clip_path {
         cmd_buf.push(DrawCommand::PopClip);
     }
+    if state.transform {
+        cmd_buf.push(DrawCommand::PopTransform);
+    }
     if state.border {
         cmd_buf.push(DrawCommand::PopTransform);
     }
 }
 
 /// Draw text spans for a single text node.
+///
+/// `paint_window` is the visible region in the space the spans are emitted in;
+/// lines entirely outside it are skipped. Text is the single most expensive
+/// part of command generation (every line clones the text style and its strings),
+/// so not emitting the offscreen lines of a long feed matters.
 fn draw_text(
     cmd_buf: &mut Vec<DrawCommand>,
     style: &TextStyle,
@@ -837,17 +1302,39 @@ fn draw_text(
     text_id: usize,
     offset: (f32, f32),
     opacity: f32,
+    paint_window: Option<PaintWindow>,
 ) {
     if let Some(result) = TextFlowLayouter::get_result(text_id) {
-        // Text is composited directly onto the page surface, so multiplying
-        // the color alpha by `opacity` is equivalent to a real opacity layer.
-        let mut style = style.clone();
-        style.color.3 = (style.color.3 as f32 * opacity).round() as u8;
+        // Cloning the text style allocates (font families), so it happens once,
+        // lazily, only when a line is actually painted: the offscreen text of a
+        // long feed must not pay for it.
+        let mut painted_style: Option<TextStyle> = None;
         for (i, line_text) in result.line_texts.iter().enumerate() {
             let span = &result.spans[i];
             let x = span.line_pos.0 + offset.0;
             let y = span.line_pos.1 + offset.1;
 
+            // Line height is not recorded on the span, so use a generous box
+            // around the glyphs; culling must never drop a visible line.
+            if let Some(window) = paint_window
+                && !window.intersects(
+                    x,
+                    y,
+                    (span.x_range.end - span.x_range.start).max(1.0),
+                    (flow_style.font_size * 2.0).max(1.0),
+                )
+            {
+                continue;
+            }
+
+            // Text is composited directly onto the page surface, so
+            // multiplying the color alpha by `opacity` is equivalent to a real
+            // opacity layer.
+            let style = painted_style.get_or_insert_with(|| {
+                let mut style = style.clone();
+                style.color.3 = (style.color.3 as f32 * opacity).round() as u8;
+                style
+            });
             cmd_buf.push(DrawCommand::DrawText {
                 x,
                 y,
@@ -901,19 +1388,92 @@ fn draw_text(
 /// propagated; the element still paints gradient/image backgrounds on its own
 /// box.
 fn emit_canvas_background(cmd_buf: &mut Vec<DrawCommand>, info: &InfoNode, viewport: (f32, f32)) {
-    let background = match info.kind.container_bg() {
-        Some(Background::Color(color)) if color.3 == 0 => {
+    /// Check if a background has any visible content (non-transparent color
+    /// or any image/gradient layers).
+    fn has_visible_background(bg: &Background) -> bool {
+        bg.color.is_some_and(|c| c.3 > 0) || !bg.layers.is_empty()
+    }
+
+    /// Resolve the canvas background per CSS 2.1 §14.2 / CSS Backgrounds 3:
+    /// if the root element (html) has no visible background, the canvas
+    /// background is the first body child's background.
+    fn resolve_canvas_background(info: &InfoNode) -> Option<&Background> {
+        // Find the html element: first Container child with tag "html".
+        let html = info.children.iter().find(|child| {
+            if let NodeKind::Container { style, .. } = &child.kind {
+                style.tag.as_deref() == Some("html")
+            } else {
+                false
+            }
+        });
+
+        match html {
+            Some(html_info) => {
+                let html_bg = html_info.kind.container_bg();
+                if html_bg.is_some_and(has_visible_background) {
+                    html_bg
+                } else {
+                    // Fall back to the first body child's background.
+                    html_info.children.iter().find_map(|child| {
+                        if let NodeKind::Container { style, .. } = &child.kind {
+                            (style.tag.as_deref() == Some("body"))
+                                .then_some(child.kind.container_bg())
+                                .flatten()
+                        } else {
+                            None
+                        }
+                    })
+                }
+            }
+            None => {
+                // No html element found; fall back to the first visible
+                // background color in the tree (root, then children).
+                let solid_color = |bg: Option<&Background>| match bg {
+                    Some(bg) if bg.color.is_some_and(|c| c.3 > 0) => Some(bg.color.unwrap()),
+                    _ => None,
+                };
+                let child_bg = || {
+                    info.children
+                        .iter()
+                        .find_map(|child| solid_color(child.kind.container_bg()))
+                };
+                solid_color(info.kind.container_bg())
+                    .or_else(child_bg)
+                    .and_then(|_| {
+                        // Return a reference to the first background with visible color.
+                        info.kind
+                            .container_bg()
+                            .filter(|bg| has_visible_background(bg))
+                            .or_else(|| {
+                                info.children.iter().find_map(|child| {
+                                    child
+                                        .kind
+                                        .container_bg()
+                                        .filter(|bg| has_visible_background(bg))
+                                })
+                            })
+                    })
+            }
+        }
+    }
+
+    let background = resolve_canvas_background(info);
+    let Some(bg) = background else {
+        // Fall back to the previous behavior: first solid color found in the
+        // tree (root, then children).
+        let solid_color = |bg: Option<&Background>| match bg {
+            Some(bg) if bg.color.is_some_and(|c| c.3 > 0) => Some(bg.color.unwrap()),
+            _ => None,
+        };
+        let child_bg = || {
             info.children
                 .iter()
-                .find_map(|child| match child.kind.container_bg() {
-                    Some(Background::Color(color)) if color.3 > 0 => Some(*color),
-                    _ => None,
-                })
-        }
-        Some(Background::Color(color)) => Some(*color),
-        _ => None,
-    };
-    if let Some(color) = background {
+                .find_map(|child| solid_color(child.kind.container_bg()))
+        };
+        let background = solid_color(info.kind.container_bg()).or_else(child_bg);
+        let Some(color) = background else {
+            return;
+        };
         cmd_buf.push(DrawCommand::Fill {
             path: rect_path(0.0, 0.0, viewport.0, viewport.1),
             rule: FillRule::NonZero,
@@ -922,6 +1482,49 @@ fn emit_canvas_background(cmd_buf: &mut Vec<DrawCommand>, info: &InfoNode, viewp
                 opacity: 1.0,
             },
         });
+        return;
+    };
+
+    // Paint solid color first (bottom-most layer).
+    if let Some(color) = bg.color.filter(|c| c.3 > 0) {
+        cmd_buf.push(DrawCommand::Fill {
+            path: rect_path(0.0, 0.0, viewport.0, viewport.1),
+            rule: FillRule::NonZero,
+            paint: Paint {
+                brush: Brush::Solid(color),
+                opacity: 1.0,
+            },
+        });
+    }
+
+    // Paint image/gradient layers bottom-to-top, each covering the viewport.
+    for layer in bg.layers.iter().rev() {
+        match &layer.image {
+            Some(BackgroundImage::Gradient(g)) => {
+                cmd_buf.push(DrawCommand::Fill {
+                    path: rect_path(0.0, 0.0, viewport.0, viewport.1),
+                    rule: FillRule::NonZero,
+                    paint: Paint {
+                        brush: Brush::Gradient(g.clone()),
+                        opacity: 1.0,
+                    },
+                });
+            }
+            Some(BackgroundImage::Image {
+                image: Some(image), ..
+            }) => {
+                cmd_buf.push(DrawCommand::Fill {
+                    path: rect_path(0.0, 0.0, viewport.0, viewport.1),
+                    rule: FillRule::NonZero,
+                    paint: Paint {
+                        brush: Brush::Image(image.clone()),
+                        opacity: 1.0,
+                    },
+                });
+            }
+            Some(BackgroundImage::Image { image: None, .. }) => {}
+            None => {}
+        }
     }
 }
 
@@ -936,6 +1539,15 @@ pub fn generate_draw_commands(
     viewport: (f32, f32),
 ) {
     emit_canvas_background(cmd_buf, info, viewport);
+    // The root establishes the page scrollport: in page space the visible
+    // region is the viewport itself, and the root's scroll offset is applied as
+    // the walk descends into its content.
+    let paint_window = Some(PaintWindow {
+        x: 0.0,
+        y: 0.0,
+        width: viewport.0,
+        height: viewport.1,
+    });
     let (scroll_x, scroll_y) = info.kind.scroll_offsets();
     let root_viewport = StickyViewport {
         top_left: (-scroll_x, scroll_y),
@@ -964,6 +1576,8 @@ pub fn generate_draw_commands(
         &mut popups,
         1.0,
         true,
+        paint_window,
+        viewport,
     );
     // Top-layer popups render after every other box, outside all ancestor
     // clips and transforms.
@@ -1034,6 +1648,9 @@ fn child_transform_origin(
 /// Open popups owned by custom nodes are collected (with the page-space
 /// translation of their content-box origin) instead of being drawn inline, so
 /// the caller can emit them above all page content.
+///
+/// `paint_window` is the visible region in this node's parent-content space;
+/// boxes entirely outside it are not painted (see [`PaintWindow`]).
 #[allow(clippy::too_many_arguments)]
 fn generate_draw_commands_inner(
     cmd_buf: &mut Vec<DrawCommand>,
@@ -1047,6 +1664,8 @@ fn generate_draw_commands_inner(
     popups: &mut Vec<(Vec<DrawCommand>, (f32, f32))>,
     opacity: f32,
     is_root: bool,
+    paint_window: Option<PaintWindow>,
+    viewport_size: (f32, f32),
 ) {
     // CSS `visibility` semantics: a hidden element paints nothing of its own
     // (box, borders, backgrounds, text) but still participates in layout, and
@@ -1078,11 +1697,78 @@ fn generate_draw_commands_inner(
         opacity * own
     };
 
-    let mut box_states: Vec<BoxPushState> = Vec::new();
+    let mut box_states = BoxStates::default();
 
-    let is_fixed = layout.style.position.kind == Position::Fixed;
-    let is_sticky = layout.style.position.kind == Position::Sticky;
+    let is_fixed = layout.style().position.kind == Position::Fixed;
+    let is_sticky = layout.style().position.kind == Position::Sticky;
     let is_inline = matches!(layout.layout_box, ui_layout::LayoutBox::InlineBox(_));
+
+    // Fixed, sticky and transformed boxes can paint away from their laid-out
+    // position (and so can their descendants), so culling stops at them.
+    let has_transform = match &info.kind {
+        NodeKind::Container { style, .. }
+        | NodeKind::Custom { style, .. }
+        | NodeKind::Svg { style, .. } => style
+            .transform
+            .is_some_and(|transform| transform != AffineTransform::identity()),
+        _ => false,
+    };
+    let paint_window = if is_fixed || is_sticky || has_transform {
+        None
+    } else {
+        paint_window
+    };
+
+    // The box itself, in the space the enclosing content box established.
+    // Boxes entirely outside the window emit nothing.
+    let own_border_box = layout
+        .layout_box
+        .iter()
+        .next()
+        .map(|model| model.border_box);
+    let box_visible = own_border_box
+        .map(|rect| box_in_window(paint_window, &rect))
+        .unwrap_or(true);
+
+    // TEMPORARY hit-test audit hook: record this node's paint-order position,
+    // page-space geometry, inherited clip and where it paints ink. The page
+    // space here is unscrolled from the root, matching `origin`.
+    if trace::enabled()
+        && let Some(bm) = layout.layout_box.iter().next()
+    {
+        let border_box = crate::engine::renderer_model::geom::Rect {
+            x: origin.0 + (bm.border_box.x - bm.content_box.x),
+            y: origin.1 + (bm.border_box.y - bm.content_box.y),
+            width: bm.border_box.width,
+            height: bm.border_box.height,
+        };
+        let content_box = crate::engine::renderer_model::geom::Rect {
+            x: origin.0,
+            y: origin.1,
+            width: bm.content_box.width,
+            height: bm.content_box.height,
+        };
+        let parent_origin = (origin.0 - bm.content_box.x, origin.1 - bm.content_box.y);
+        let clip = paint_window.map(|window| crate::engine::renderer_model::geom::Rect {
+            x: parent_origin.0 + window.x,
+            y: parent_origin.1 + window.y,
+            width: window.width,
+            height: window.height,
+        });
+        let hidden = self_hidden || !box_visible || effective_opacity <= 0.0;
+        let ink = if hidden {
+            PaintInk::default()
+        } else {
+            trace::own_ink(info, layout.style(), border_box, content_box)
+        };
+        trace::record(PaintEvent {
+            node: info as *const InfoNode,
+            border_box,
+            clip,
+            ink,
+            hidden,
+        });
+    }
 
     // Inline containers that establish their own inline formatting context
     // (display: inline-block, or a blockified float) nest their descendants in
@@ -1093,8 +1779,8 @@ fn generate_draw_commands_inner(
     // box's X offset only; Y is already carried by the styled coordinates and
     // must not be offset again. Plain inline boxes never translate.
     let establishes_inline_box_space = is_inline
-        && layout.style.display.outer() == Some(OuterDisplay::Inline)
-        && layout.style.display.inner() == Some(InnerDisplay::FlowRoot);
+        && layout.style().display.outer() == Some(OuterDisplay::Inline)
+        && layout.style().display.inner() == Some(InnerDisplay::FlowRoot);
 
     let flow_root_inline_dx = if establishes_inline_box_space {
         origin.0 - transform_origin.0
@@ -1106,9 +1792,22 @@ fn generate_draw_commands_inner(
     let cancel_scroll = is_fixed && (accumulated_scroll.0 != 0.0 || accumulated_scroll.1 != 0.0);
     if cancel_scroll {
         cmd_buf.push(DrawCommand::PushTransform {
-            transform: AffineTransform::translate(-accumulated_scroll.0, accumulated_scroll.1),
+            transform: AffineTransform::translate(accumulated_scroll.0, accumulated_scroll.1),
         });
     }
+
+    let background_context = BackgroundContext {
+        accumulated_scroll,
+        border_page_origin: layout.layout_box.iter().next().map_or(origin, |b| {
+            (
+                origin.0 + b.border_box.x - b.content_box.x,
+                origin.1 + b.border_box.y - b.content_box.y,
+            )
+        }),
+        viewport_size,
+        own_scroll: (0.0, 0.0),
+        is_fixed_position: is_fixed,
+    };
 
     // Shift sticky boxes so each specified inset stays within the visible area
     // of the nearest scrollport. Fixed boxes are positioned relative to the
@@ -1149,8 +1848,9 @@ fn generate_draw_commands_inner(
                     is_inline,
                     *scroll_x || *scroll_y,
                     true,
-                    !self_hidden,
+                    !self_hidden && box_in_window(paint_window, &box_model.border_box),
                     effective_opacity,
+                    background_context,
                 ));
             }
         }
@@ -1177,14 +1877,18 @@ fn generate_draw_commands_inner(
                     is_inline,
                     *scroll_x || *scroll_y,
                     true,
-                    !self_hidden,
+                    !self_hidden && box_in_window(paint_window, &box_model.border_box),
                     effective_opacity,
+                    background_context,
                 ));
             }
 
             // The vector content belongs to the element itself (like its borders
             // and background), so a hidden node paints nothing.
-            if !self_hidden && let Some(bm) = layout.layout_box.iter().next() {
+            if !self_hidden
+                && box_visible
+                && let Some(bm) = layout.layout_box.iter().next()
+            {
                 emit_commands(
                     cmd_buf,
                     (
@@ -1222,28 +1926,29 @@ fn generate_draw_commands_inner(
                     *scroll_offset_y,
                     false,
                     *scroll_x || *scroll_y,
-                    false,
-                    !self_hidden,
+                    true,
+                    !self_hidden && box_in_window(paint_window, &box_model.border_box),
                     effective_opacity,
+                    background_context,
                 ));
             }
 
             // `display: none` / `display: contents` custom elements have no
             // laid-out box (`LayoutBox::None`); render nothing rather than
             // falling back to the component's intrinsic size.
-            let Some(size) = layout
-                .layout_box
-                .iter()
-                .next()
-                .map(|box_model| ContentSize {
-                    width: box_model.content_box.width,
-                    height: box_model.content_box.height,
-                })
-            else {
+            let base_box = match &layout.layout_box {
+                ui_layout::LayoutBox::BlockBox(bm) => Some(bm.clone()),
+                ui_layout::LayoutBox::InlineBox(ib) => Some(ib.box_model.clone()),
+                _ => None,
+            };
+            let Some(size) = base_box.as_ref().map(|bm| ContentSize {
+                width: bm.content_box.width,
+                height: bm.content_box.height,
+            }) else {
                 break 'custom;
             };
             let culled = box_states.iter().any(|s| s.cull);
-            if !self_hidden && !culled {
+            if !self_hidden && !culled && box_visible {
                 node.draw_sized(cmd_buf, text_style, text_flow_style, layout_style, size);
             }
             // Collect open popups so they render above every other box,
@@ -1341,6 +2046,41 @@ fn generate_draw_commands_inner(
     let flow_root_inline_pushed =
         flow_root_inline_dx != 0.0 && push_transform(cmd_buf, flow_root_inline_dx, 0.0);
 
+    // Rebase the visible window into this node's content space, where its
+    // children's boxes live: past the border-box transform, the overflow clip
+    // it may establish, the content-box transform, and this node's own scroll
+    // offset. A flow-root inline box additionally translates its content on X.
+    let child_paint_window = match (paint_window, own_border_box) {
+        (Some(window), Some(box_rect)) => {
+            let mut window = window;
+            if !is_inline {
+                window = window.translated(-box_rect.x, -box_rect.y);
+                if box_states.iter().any(|state| state.overflow_clip)
+                    && let Some(model) = layout.layout_box.iter().next()
+                {
+                    window = window.intersected(
+                        model.padding_box.x - model.border_box.x,
+                        model.padding_box.y - model.border_box.y,
+                        model.padding_box.width,
+                        model.padding_box.height,
+                    );
+                }
+                if let Some(model) = layout.layout_box.iter().next() {
+                    window = window.translated(
+                        -(model.content_box.x - model.border_box.x),
+                        -(model.content_box.y - model.border_box.y),
+                    );
+                }
+                window = window.translated(own_scroll.0, own_scroll.1);
+            }
+            if flow_root_inline_dx != 0.0 {
+                window = window.translated(-flow_root_inline_dx, 0.0);
+            }
+            Some(window)
+        }
+        _ => paint_window,
+    };
+
     let mut layout_iter = layout.children.iter();
     let mut positive_stacking_children: Vec<(i32, usize, Vec<DrawCommand>)> = Vec::new();
 
@@ -1352,6 +2092,121 @@ fn generate_draw_commands_inner(
                 flow_style,
                 ..
             } => {
+                // TEMPORARY hit-test audit hook: record this text child's
+                // own paint event. The text's page-space geometry comes from
+                // the layout engine's written-back custom-object result for
+                // this child (spans and box model), which is the same geometry
+                // `draw_text` paints from. The thread-local text cache is not
+                // used here: `TextFlowLayouter::Drop` removes its entry when
+                // the layouter is dropped, and dropped/rebuilt layouters make
+                // the cache unreliable for audit purposes.
+                if trace::enabled() {
+                    // The corresponding layout child is already consumed by
+                    // matching branches below for container/custom children.
+                    // For text children the parallel layout iterator is
+                    // advanced once at the end of this arm; peek by index
+                    // instead: `layout_iter` is positioned at this child.
+                    let layout_child = layout.children.get(child_order);
+                    let spans: Vec<ui_layout::LineSpan> = match layout_child {
+                        Some(ui_layout::LayoutChild::Custom(custom)) => custom
+                            .result()
+                            .map(|r| {
+                                if r.spans.is_empty() {
+                                    vec![ui_layout::LineSpan {
+                                        x_range: r.box_model.border_box.x
+                                            ..r.box_model.border_box.x
+                                                + r.box_model.border_box.width,
+                                        line_pos: (
+                                            r.box_model.border_box.x,
+                                            r.box_model.border_box.y,
+                                        ),
+                                        line_index: 0,
+                                    }]
+                                } else {
+                                    r.spans.clone()
+                                }
+                            })
+                            .unwrap_or_default(),
+                        Some(ui_layout::LayoutChild::Node(_node)) => layout
+                            .layout_box
+                            .iter()
+                            .next()
+                            .map(|bm| {
+                                vec![ui_layout::LineSpan {
+                                    x_range: bm.content_box.x
+                                        ..bm.content_box.x + bm.content_box.width,
+                                    line_pos: (bm.content_box.x, bm.content_box.y),
+                                    line_index: 0,
+                                }]
+                            })
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    if !spans.is_empty() {
+                        let line_height = match flow_style.line_height {
+                            crate::engine::layouter::types::LineHeight::Number(factor) => {
+                                flow_style.font_size * factor
+                            }
+                            crate::engine::layouter::types::LineHeight::Normal => {
+                                flow_style.font_size * 1.2
+                            }
+                            crate::engine::layouter::types::LineHeight::Px(px) => px,
+                        }
+                        .max(1.0);
+                        let span_rect = |span: &ui_layout::LineSpan| {
+                            crate::engine::renderer_model::geom::Rect {
+                                x: span.line_pos.0,
+                                y: span.line_pos.1,
+                                width: (span.x_range.end - span.x_range.start).max(0.0),
+                                height: line_height,
+                            }
+                        };
+                        let first = span_rect(&spans[0]);
+                        let mut x0 = first.x;
+                        let mut y0 = first.y;
+                        let mut x1 = first.x + first.width;
+                        let mut y1 = first.y + first.height;
+                        for span in &spans[1..] {
+                            let r = span_rect(span);
+                            x0 = x0.min(r.x);
+                            y0 = y0.min(r.y);
+                            x1 = x1.max(r.x + r.width);
+                            y1 = y1.max(r.y + r.height);
+                        }
+                        let text_border_box = crate::engine::renderer_model::geom::Rect {
+                            x: origin.0 + x0,
+                            y: origin.1 + y0,
+                            width: (x1 - x0).max(0.0),
+                            height: (y1 - y0).max(0.0),
+                        };
+                        let clip = child_paint_window.map(|window| {
+                            crate::engine::renderer_model::geom::Rect {
+                                x: origin.0 + window.x,
+                                y: origin.1 + window.y,
+                                width: window.width,
+                                height: window.height,
+                            }
+                        });
+                        let hidden = self_hidden || subtree_culled || effective_opacity <= 0.0;
+                        let ink = if hidden {
+                            PaintInk::default()
+                        } else {
+                            trace::own_ink(
+                                child_info,
+                                &ui_layout::Style::default(),
+                                text_border_box,
+                                text_border_box,
+                            )
+                        };
+                        trace::record(PaintEvent {
+                            node: child_info as *const InfoNode,
+                            border_box: text_border_box,
+                            clip,
+                            ink,
+                            hidden,
+                        });
+                    }
+                }
                 // Text belongs to its parent box, so a hidden parent hides it.
                 if !self_hidden && !subtree_culled {
                     // Content is always drawn relative to the established box
@@ -1365,6 +2220,7 @@ fn generate_draw_commands_inner(
                         *text_id,
                         (0.0, 0.0),
                         effective_opacity,
+                        child_paint_window,
                     );
                 }
                 layout_iter.next();
@@ -1391,25 +2247,17 @@ fn generate_draw_commands_inner(
                     };
                     let child_transform_origin = child_transform_origin(node, origin, inherited);
                     let z_index = child_info.kind.z_index();
-                    if z_index > 0 {
-                        let mut child_commands = Vec::new();
-                        generate_draw_commands_inner(
-                            &mut child_commands,
-                            node,
-                            child_info,
-                            child_scroll,
-                            child_viewport,
-                            child_containing,
-                            child_origin,
-                            child_transform_origin,
-                            popups,
-                            effective_opacity,
-                            false,
-                        );
-                        positive_stacking_children.push((z_index, child_order, child_commands));
+                    // The paint walk retains the parent's clip, scroll and
+                    // stacking state. Grow only when nearing the stack limit.
+                    let mut child_commands = Vec::new();
+                    let target = if z_index > 0 {
+                        &mut child_commands
                     } else {
+                        &mut *cmd_buf
+                    };
+                    stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
                         generate_draw_commands_inner(
-                            cmd_buf,
+                            target,
                             node,
                             child_info,
                             child_scroll,
@@ -1420,7 +2268,12 @@ fn generate_draw_commands_inner(
                             popups,
                             effective_opacity,
                             false,
+                            child_paint_window,
+                            viewport_size,
                         );
+                    });
+                    if z_index > 0 {
+                        positive_stacking_children.push((z_index, child_order, child_commands));
                     }
                 }
             }
@@ -1454,6 +2307,8 @@ fn generate_draw_commands_inner(
                             popups,
                             effective_opacity,
                             false,
+                            child_paint_window,
+                            viewport_size,
                         );
                     }
                     // Inline custom element: consume the Object and draw it
@@ -1468,6 +2323,20 @@ fn generate_draw_commands_inner(
                                 content_box: bm.content_box,
                                 children_box: bm.children_box,
                             };
+                            let size = layout
+                                .layout_box
+                                .iter()
+                                .next()
+                                .map(|box_model| ContentSize {
+                                    width: box_model.content_box.width,
+                                    height: box_model.content_box.height,
+                                })
+                                .unwrap_or(ContentSize {
+                                    width: rect.content_box.width,
+                                    height: rect.content_box.height,
+                                });
+                            // The parent custom element owns CSS box painting;
+                            // this bridge box only positions its intrinsic content.
                             let state = push_box_model(
                                 cmd_buf,
                                 &rect,
@@ -1477,18 +2346,16 @@ fn generate_draw_commands_inner(
                                 false,
                                 false,
                                 false,
-                                true,
+                                false,
                                 effective_opacity,
+                                BackgroundContext::default(),
                             );
                             node.draw_sized(
                                 cmd_buf,
                                 text_style,
                                 text_flow_style,
                                 layout_style,
-                                ContentSize {
-                                    width: rect.content_box.width,
-                                    height: rect.content_box.height,
-                                },
+                                size,
                             );
                             pop_box_model(cmd_buf, state);
                         }
@@ -1529,7 +2396,7 @@ fn generate_draw_commands_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::layouter::types::ContainerRole;
+    use crate::engine::layouter::types::{BackgroundLayer, BackgroundRepeat, ContainerRole};
     use crate::engine::renderer_model::geom::AffineTransform;
     use crate::engine::ui::custom_node::{CustomNode, Popup};
     use std::sync::Arc;
@@ -1566,6 +2433,7 @@ mod tests {
 
     #[test]
     fn scratch_background_image_geometry_is_resolved() {
+        use crate::engine::layouter::types::BackgroundOffset;
         let (width, height) = resolve_background_image_size(
             1200.0,
             600.0,
@@ -1586,11 +2454,7 @@ mod tests {
             176.0
         );
         assert_eq!(
-            resolve_background_axis(
-                400.0,
-                height,
-                BackgroundPositionAxis::Center(BackgroundOffset::Zero),
-            ),
+            resolve_background_axis(400.0, height, BackgroundPositionAxis::Center,),
             37.5
         );
     }
@@ -1607,6 +2471,394 @@ mod tests {
         );
     }
 
+    #[test]
+    fn background_color_is_painted_below_gradient_layers() {
+        use crate::engine::layouter::types::{Gradient, GradientKind, GradientSpread};
+
+        let gradient = Gradient {
+            kind: GradientKind::Linear { angle: 0.0 },
+            stops: Vec::new(),
+            spread: GradientSpread::Pad,
+        };
+        let style = ContainerStyle {
+            background: Background {
+                color: Some(Color(255, 0, 0, 255)),
+                layers: vec![BackgroundLayer {
+                    image: Some(crate::engine::layouter::types::BackgroundImage::Gradient(
+                        gradient,
+                    )),
+                    position: Default::default(),
+                    size: Default::default(),
+                    repeat: Default::default(),
+                    ..Default::default()
+                }],
+            },
+            ..ContainerStyle::default()
+        };
+        let rect = ui_rect(0.0, 0.0, 100.0, 50.0);
+        let mut cmd_buf = Vec::new();
+        draw_background(
+            &mut cmd_buf,
+            &rect,
+            &rect,
+            &rect,
+            &style,
+            BackgroundContext::default(),
+            0.0,
+            0.0,
+            1.0,
+        );
+
+        let mut brushes = cmd_buf.iter().filter_map(|cmd| match cmd {
+            DrawCommand::Fill { paint, .. } => Some(paint.brush.clone()),
+            _ => None,
+        });
+        assert!(matches!(
+            brushes.next(),
+            Some(Brush::Solid(Color(255, 0, 0, 255)))
+        ));
+        assert!(matches!(brushes.next(), Some(Brush::Gradient(_))));
+    }
+
+    #[test]
+    fn background_clip_and_origin_choose_box_rects() {
+        use crate::engine::layouter::types::{Gradient, GradientKind, GradientSpread};
+
+        let gradient = Gradient {
+            kind: GradientKind::Linear { angle: 0.0 },
+            stops: Vec::new(),
+            spread: GradientSpread::Pad,
+        };
+        let style = ContainerStyle {
+            background: Background {
+                color: None,
+                layers: vec![BackgroundLayer {
+                    image: Some(crate::engine::layouter::types::BackgroundImage::Gradient(
+                        gradient,
+                    )),
+                    position: Default::default(),
+                    size: Default::default(),
+                    repeat: Default::default(),
+                    clip: BackgroundClip::ContentBox,
+                    origin: BackgroundOrigin::ContentBox,
+                    ..Default::default()
+                }],
+            },
+            ..ContainerStyle::default()
+        };
+        let border = ui_rect(0.0, 0.0, 100.0, 100.0);
+        let padding = ui_rect(10.0, 10.0, 80.0, 80.0);
+        let content = ui_rect(20.0, 20.0, 60.0, 60.0);
+        let mut cmd_buf = Vec::new();
+        draw_background(
+            &mut cmd_buf,
+            &border,
+            &padding,
+            &content,
+            &style,
+            BackgroundContext::default(),
+            0.0,
+            0.0,
+            1.0,
+        );
+        let expected = rounded_rect_path(
+            20.0,
+            20.0,
+            60.0,
+            60.0,
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+        );
+        assert!(
+            matches!(
+                cmd_buf.first(),
+                Some(DrawCommand::Fill { path, .. }) if *path == expected
+            ),
+            "gradient layer is clipped to the content box"
+        );
+    }
+
+    #[test]
+    fn background_space_and_round_tile_positions_cover_the_area() {
+        let (space_positions, _) =
+            background_tile_positions(0.0, 30.0, 100.0, BackgroundRepeatAxis::Space);
+        assert_eq!(space_positions, vec![0.0, 35.0, 70.0]);
+
+        // `space` ignores position only when two or more tiles fit.
+        let (space_positions, _) =
+            background_tile_positions(12.0, 30.0, 100.0, BackgroundRepeatAxis::Space);
+        assert_eq!(space_positions, vec![0.0, 35.0, 70.0]);
+        let (single_space, _) =
+            background_tile_positions(12.0, 80.0, 100.0, BackgroundRepeatAxis::Space);
+        assert_eq!(single_space, vec![12.0]);
+
+        let (round_positions, tile) =
+            background_tile_positions(0.0, 30.0, 100.0, BackgroundRepeatAxis::Round);
+        assert!((tile - 100.0 / 3.0).abs() < 1e-4);
+        assert_eq!(round_positions.len(), 3);
+
+        // `round` starts its tile grid at the resolved background-position.
+        let (round_positions, tile) =
+            background_tile_positions(5.0, 32.0, 72.0, BackgroundRepeatAxis::Round);
+        assert!((tile - 36.0).abs() < 1e-4);
+        assert_eq!(round_positions, vec![-31.0, 5.0, 41.0]);
+    }
+
+    #[test]
+    fn background_attachment_local_and_fixed_shift_drawing() {
+        use crate::engine::layouter::types::{BackgroundDimension, BackgroundSize};
+        use crate::engine::renderer_model::draw_command::Image;
+
+        let make_style = |attachment| {
+            let image = Image::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap();
+            ContainerStyle {
+                background: Background {
+                    color: None,
+                    layers: vec![BackgroundLayer {
+                        image: Some(crate::engine::layouter::types::BackgroundImage::Image {
+                            source: "x".into(),
+                            image: Some(image),
+                        }),
+                        position: Default::default(),
+                        size: BackgroundSize::Explicit {
+                            width: BackgroundDimension::Length(30.0),
+                            height: BackgroundDimension::Length(30.0),
+                        },
+                        repeat: BackgroundRepeat::NoRepeat,
+                        attachment,
+                        ..Default::default()
+                    }],
+                },
+                ..ContainerStyle::default()
+            }
+        };
+        let fill_path = |style: &ContainerStyle, context: BackgroundContext| {
+            let rect = ui_rect(0.0, 0.0, 100.0, 100.0);
+            let mut commands = Vec::new();
+            draw_background(
+                &mut commands,
+                &rect,
+                &rect,
+                &rect,
+                style,
+                context,
+                0.0,
+                0.0,
+                1.0,
+            );
+            commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    DrawCommand::Fill { path, paint, .. }
+                        if matches!(paint.brush, Brush::Image(_)) =>
+                    {
+                        Some(path.clone())
+                    }
+                    _ => None,
+                })
+                .expect("image fill")
+        };
+
+        let local_context = BackgroundContext {
+            own_scroll: (0.0, 20.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            fill_path(&make_style(BackgroundAttachment::Local), local_context),
+            rect_path(0.0, -20.0, 30.0, 30.0)
+        );
+
+        let fixed_context = BackgroundContext {
+            accumulated_scroll: (0.0, 30.0),
+            border_page_origin: (40.0, 50.0),
+            viewport_size: (200.0, 150.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            fill_path(&make_style(BackgroundAttachment::Fixed), fixed_context),
+            rect_path(-40.0, -20.0, 30.0, 30.0)
+        );
+        assert_eq!(
+            fill_path(&make_style(BackgroundAttachment::Scroll), fixed_context),
+            rect_path(0.0, 0.0, 30.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn background_attachment_uses_generated_scroll_context() {
+        use crate::engine::layouter::types::{BackgroundDimension, BackgroundSize};
+        use crate::engine::renderer_model::draw_command::Image;
+
+        let mk_box = |x: f32, y: f32, w: f32, h: f32| ui_layout::BoxModel {
+            sticky_edges: None,
+            border_box: ui_rect(x, y, w, h),
+            padding_box: ui_rect(x, y, w, h),
+            content_box: ui_rect(x, y, w, h),
+            children_box: ui_rect(x, y, w, h),
+        };
+        for (attachment, child_scroll, expected_y) in [
+            (BackgroundAttachment::Fixed, 0.0, 50.0),
+            (BackgroundAttachment::Scroll, 0.0, 0.0),
+            (BackgroundAttachment::Local, 10.0, -10.0),
+        ] {
+            let mut root = LayoutNode::new(Style::default());
+            root.layout_box = ui_layout::LayoutBox::BlockBox(mk_box(0.0, 0.0, 100.0, 100.0));
+            let mut child = LayoutNode::new(Style::default());
+            child.layout_box = ui_layout::LayoutBox::BlockBox(mk_box(0.0, 0.0, 100.0, 100.0));
+            root.children = vec![LayoutChild::Node(Box::new(child))];
+
+            let image = Image::from_rgba(1, 1, vec![255; 4]).unwrap();
+            let style = ContainerStyle {
+                background: Background {
+                    color: None,
+                    layers: vec![BackgroundLayer {
+                        image: Some(crate::engine::layouter::types::BackgroundImage::Image {
+                            source: "x".into(),
+                            image: Some(image),
+                        }),
+                        size: BackgroundSize::Explicit {
+                            width: BackgroundDimension::Length(30.0),
+                            height: BackgroundDimension::Length(30.0),
+                        },
+                        repeat: BackgroundRepeat::NoRepeat,
+                        attachment,
+                        ..Default::default()
+                    }],
+                },
+                ..ContainerStyle::default()
+            };
+            let info = mk_info_node(
+                NodeKind::Container {
+                    scroll_x: false,
+                    scroll_y: true,
+                    scroll_offset_x: 0.0,
+                    scroll_offset_y: 50.0,
+                    style: ContainerStyle::default(),
+                    role: ContainerRole::Normal,
+                },
+                vec![mk_info_node(
+                    NodeKind::Container {
+                        scroll_x: false,
+                        scroll_y: false,
+                        scroll_offset_x: 0.0,
+                        scroll_offset_y: child_scroll,
+                        style,
+                        role: ContainerRole::Normal,
+                    },
+                    Vec::new(),
+                )],
+            );
+            let mut commands = Vec::new();
+            generate_draw_commands(&mut commands, &root, &info, (100.0, 100.0));
+            let fill = commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    DrawCommand::Fill { path, paint, .. }
+                        if matches!(paint.brush, Brush::Image(_)) =>
+                    {
+                        Some(path)
+                    }
+                    _ => None,
+                })
+                .expect("image fill");
+            assert_eq!(*fill, rect_path(0.0, expected_y, 30.0, 30.0));
+        }
+    }
+
+    #[test]
+    fn background_geometry_uses_the_original_layer_index() {
+        use crate::engine::renderer_model::draw_command::Image;
+        use crate::engine::renderer_model::path::PathCommand;
+
+        let path_size = |path: &Path| {
+            let mut max = (0.0f32, 0.0f32);
+            for command in &path.commands {
+                match command {
+                    PathCommand::MoveTo { x, y } | PathCommand::LineTo { x, y } => {
+                        max.0 = max.0.max(*x);
+                        max.1 = max.1.max(*y);
+                    }
+                    _ => {}
+                }
+            }
+            max
+        };
+
+        let top = Image::from_rgba(1, 1, vec![0, 0, 0, 0]).expect("top image");
+        let bottom = Image::from_rgba(2, 1, vec![0; 8]).expect("bottom image");
+        let top_id = top.id();
+        let bottom_id = bottom.id();
+        let style = ContainerStyle {
+            background: Background {
+                color: None,
+                layers: vec![
+                    BackgroundLayer {
+                        image: Some(crate::engine::layouter::types::BackgroundImage::Image {
+                            source: "top".into(),
+                            image: Some(top),
+                        }),
+                        position: Default::default(),
+                        size: BackgroundSize::Explicit {
+                            width: BackgroundDimension::Length(10.0),
+                            height: BackgroundDimension::Length(10.0),
+                        },
+                        repeat: BackgroundRepeat::NoRepeat,
+                        ..Default::default()
+                    },
+                    BackgroundLayer {
+                        image: Some(crate::engine::layouter::types::BackgroundImage::Image {
+                            source: "bottom".into(),
+                            image: Some(bottom),
+                        }),
+                        position: Default::default(),
+                        size: BackgroundSize::Explicit {
+                            width: BackgroundDimension::Length(20.0),
+                            height: BackgroundDimension::Length(20.0),
+                        },
+                        repeat: BackgroundRepeat::NoRepeat,
+                        ..Default::default()
+                    },
+                ],
+            },
+            ..ContainerStyle::default()
+        };
+        let rect = ui_rect(0.0, 0.0, 100.0, 100.0);
+        let mut cmd_buf = Vec::new();
+        draw_background(
+            &mut cmd_buf,
+            &rect,
+            &rect,
+            &rect,
+            &style,
+            BackgroundContext::default(),
+            0.0,
+            0.0,
+            1.0,
+        );
+
+        let fills: Vec<(u64, (f32, f32))> = cmd_buf
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Fill {
+                    path,
+                    paint:
+                        Paint {
+                            brush: Brush::Image(image),
+                            ..
+                        },
+                    ..
+                } => Some((image.id(), path_size(path))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fills,
+            vec![(bottom_id, (20.0, 20.0)), (top_id, (10.0, 10.0))]
+        );
+    }
+
     fn ui_rect(x: f32, y: f32, w: f32, h: f32) -> ui_layout::Rect {
         ui_layout::Rect {
             x,
@@ -1614,6 +2866,123 @@ mod tests {
             width: w,
             height: h,
         }
+    }
+
+    #[derive(Debug)]
+    struct DrawingNode;
+
+    impl CustomNode for DrawingNode {
+        fn draw_sized(
+            &self,
+            cmd_buf: &mut Vec<DrawCommand>,
+            _text_style: &TextStyle,
+            _text_flow_style: &TextFlowStyle,
+            _style: &Style,
+            size: ContentSize,
+        ) {
+            cmd_buf.push(DrawCommand::Fill {
+                path: rect_path(0.0, 0.0, size.width, size.height),
+                rule: FillRule::NonZero,
+                paint: Paint {
+                    brush: Brush::Solid(Color(255, 0, 0, 255)),
+                    opacity: 1.0,
+                },
+            });
+        }
+
+        fn intrinsic_size(&self) -> ContentSize {
+            ContentSize {
+                width: 10.0,
+                height: 10.0,
+            }
+        }
+    }
+
+    #[test]
+    fn inline_custom_content_uses_its_flow_root_position_once() {
+        let mut root = LayoutNode::new(Style::default());
+        root.layout_box = ui_layout::LayoutBox::BlockBox(ui_layout::BoxModel {
+            sticky_edges: None,
+            border_box: ui_rect(0.0, 0.0, 200.0, 200.0),
+            padding_box: ui_rect(0.0, 0.0, 200.0, 200.0),
+            content_box: ui_rect(0.0, 0.0, 200.0, 200.0),
+            children_box: ui_rect(0.0, 0.0, 200.0, 200.0),
+        });
+
+        let inline_style = Style {
+            display: ui_layout::Display::parse("inline-block").unwrap(),
+            ..Style::default()
+        };
+        let mut custom = LayoutNode::new(inline_style.clone());
+        custom.layout_box = ui_layout::LayoutBox::InlineBox(ui_layout::InlineBox {
+            box_model: ui_layout::BoxModel {
+                sticky_edges: None,
+                border_box: ui_rect(3.0, 10.0, 20.0, 20.0),
+                padding_box: ui_rect(4.0, 11.0, 18.0, 18.0),
+                content_box: ui_rect(8.0, 15.0, 10.0, 10.0),
+                children_box: ui_rect(8.0, 15.0, 10.0, 10.0),
+            },
+            line_spans: vec![ui_layout::LineSpan {
+                x_range: 0.0..10.0,
+                line_pos: (3.0, 10.0),
+                line_index: 0,
+            }],
+        });
+        root.children = vec![LayoutChild::Node(Box::new(custom))];
+
+        let root_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle::default(),
+                role: ContainerRole::Normal,
+            },
+            vec![mk_info_node(
+                NodeKind::Custom {
+                    node: Arc::new(DrawingNode),
+                    scroll_x: false,
+                    scroll_y: false,
+                    scroll_offset_x: 0.0,
+                    scroll_offset_y: 0.0,
+                    style: ContainerStyle::default(),
+                    layout_style: inline_style,
+                    text_style: TextStyle::default(),
+                    text_flow_style: TextFlowStyle::default(),
+                },
+                Vec::new(),
+            )],
+        );
+
+        let mut commands = Vec::new();
+        generate_draw_commands(&mut commands, &root, &root_info, (200.0, 200.0));
+        assert!(count_balanced(&commands));
+
+        let mut translations = Vec::new();
+        for command in commands {
+            match command {
+                DrawCommand::PushTransform { transform } => {
+                    translations.push(transform.apply(0.0, 0.0));
+                }
+                DrawCommand::Fill { paint, .. } => {
+                    if !matches!(paint.brush, Brush::Solid(Color(255, 0, 0, 255))) {
+                        translations.clear();
+                        continue;
+                    }
+                    assert_eq!(translations, [(3.0, 10.0), (5.0, 5.0)]);
+                    assert_eq!(
+                        translations
+                            .iter()
+                            .fold((0.0, 0.0), |(x, y), (dx, dy)| { (x + dx, y + dy) }),
+                        (8.0, 15.0)
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("custom content fill was not emitted");
     }
 
     #[test]
@@ -1628,7 +2997,17 @@ mod tests {
         let style = ContainerStyle::default();
         let mut buf = Vec::new();
         let state = push_box_model(
-            &mut buf, &box_model, &style, 0.0, 0.0, false, true, true, true, 1.0,
+            &mut buf,
+            &box_model,
+            &style,
+            0.0,
+            0.0,
+            false,
+            true,
+            true,
+            true,
+            1.0,
+            BackgroundContext::default(),
         );
         // Scroll/content transforms are no-ops here (zero offsets); border
         // transform + clip + content are pushed while the box is open.
@@ -1637,6 +3016,63 @@ mod tests {
         assert!(!count_balanced(&buf));
         pop_box_model(&mut buf, state);
         assert!(count_balanced(&buf));
+    }
+
+    #[test]
+    fn transform_origin_is_element_center() {
+        let box_model = ui_layout::BoxModel {
+            sticky_edges: None,
+            border_box: ui_rect(10.0, 20.0, 100.0, 50.0),
+            padding_box: ui_rect(12.0, 22.0, 96.0, 46.0),
+            content_box: ui_rect(12.0, 22.0, 96.0, 46.0),
+            children_box: ui_rect(12.0, 22.0, 96.0, 46.0),
+        };
+        let style = ContainerStyle {
+            transform: Some(AffineTransform::rotate(std::f32::consts::FRAC_PI_2)),
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        let state = push_box_model(
+            &mut buf,
+            &box_model,
+            &style,
+            0.0,
+            0.0,
+            false,
+            true,
+            true,
+            true,
+            1.0,
+            BackgroundContext::default(),
+        );
+        pop_box_model(&mut buf, state);
+
+        // Commands: [border translate(10,20), centered transform, content translate(..)].
+        let transforms: Vec<&AffineTransform> = buf
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::PushTransform { transform } => Some(transform),
+                _ => None,
+            })
+            .collect();
+        assert!(transforms.len() >= 2);
+        let centered = transforms[1];
+
+        // Expected: translate(50, 25) * rotate(90deg) * translate(-50, -25).
+        let expected = AffineTransform::translate(50.0, 25.0)
+            .then(&AffineTransform::rotate(std::f32::consts::FRAC_PI_2))
+            .then(&AffineTransform::translate(-50.0, -25.0));
+        assert!((centered.m11 - expected.m11).abs() < 1e-5);
+        assert!((centered.m12 - expected.m12).abs() < 1e-5);
+        assert!((centered.m21 - expected.m21).abs() < 1e-5);
+        assert!((centered.m22 - expected.m22).abs() < 1e-5);
+        assert!((centered.dx - expected.dx).abs() < 1e-5);
+        assert!((centered.dy - expected.dy).abs() < 1e-5);
+
+        // The element's center (local (50, 25)) must stay fixed under rotation.
+        let (cx, cy) = centered.apply(50.0, 25.0);
+        assert!((cx - 50.0).abs() < 1e-5, "center x = {cx}");
+        assert!((cy - 25.0).abs() < 1e-5, "center y = {cy}");
     }
 
     #[test]
@@ -1660,6 +3096,7 @@ mod tests {
             true,
             true,
             1.0,
+            BackgroundContext::default(),
         );
         assert!(
             !commands
@@ -1692,6 +3129,7 @@ mod tests {
             true,
             true,
             1.0,
+            BackgroundContext::default(),
         );
         let inner = push_box_model(
             &mut buf,
@@ -1704,6 +3142,7 @@ mod tests {
             true,
             true,
             1.0,
+            BackgroundContext::default(),
         );
         // Sanity: inner push generated commands (border + background + clip).
         assert!(!buf.is_empty());
@@ -1748,7 +3187,10 @@ mod tests {
 
     fn visible_container_info(children: Vec<InfoNode>) -> InfoNode {
         let style = ContainerStyle {
-            background: Background::Color(Color(255, 0, 0, 255)),
+            background: Background {
+                color: Some(Color(255, 0, 0, 255)),
+                layers: Vec::new(),
+            },
             ..ContainerStyle::default()
         };
         mk_info_node(
@@ -1954,7 +3396,10 @@ mod tests {
                     scroll_offset_x: 0.0,
                     scroll_offset_y: 0.0,
                     style: ContainerStyle {
-                        background: Background::Color(color),
+                        background: Background {
+                            color: Some(color),
+                            layers: Vec::new(),
+                        },
                         z_index,
                         ..ContainerStyle::default()
                     },
@@ -2424,6 +3869,320 @@ mod tests {
                 .filter(|cmd| matches!(cmd, DrawCommand::Fill { .. }))
                 .count(),
             0
+        );
+    }
+
+    #[test]
+    fn canvas_background_inherits_from_body_when_html_has_none() {
+        // html has no background, body has red → canvas paints red.
+        let body_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle {
+                    background: Background {
+                        color: Some(Color(255, 0, 0, 255)),
+                        layers: Vec::new(),
+                    },
+                    tag: Some("body".to_string()),
+                    ..ContainerStyle::default()
+                },
+                role: ContainerRole::Normal,
+            },
+            Vec::new(),
+        );
+        let html_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle {
+                    background: Background::default(),
+                    tag: Some("html".to_string()),
+                    ..ContainerStyle::default()
+                },
+                role: ContainerRole::Normal,
+            },
+            vec![body_info],
+        );
+        let root_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle::default(),
+                role: ContainerRole::Normal,
+            },
+            vec![html_info],
+        );
+
+        let mut commands = Vec::new();
+        generate_draw_commands(
+            &mut commands,
+            &LayoutNode::new(Style::default()),
+            &root_info,
+            (100.0, 100.0),
+        );
+
+        let fills: Vec<_> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Fill {
+                    paint:
+                        Paint {
+                            brush: Brush::Solid(color),
+                            ..
+                        },
+                    ..
+                } => Some(*color),
+                _ => None,
+            })
+            .collect();
+
+        // Canvas paints body's red, then html paints (none), then body paints red again.
+        assert!(
+            fills.contains(&Color(255, 0, 0, 255)),
+            "canvas should paint body's red background, got {fills:?}"
+        );
+    }
+
+    #[test]
+    fn canvas_background_uses_html_when_both_specified() {
+        // html has green, body has red → canvas paints html's green (html wins).
+        let body_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle {
+                    background: Background {
+                        color: Some(Color(255, 0, 0, 255)),
+                        layers: Vec::new(),
+                    },
+                    tag: Some("body".to_string()),
+                    ..ContainerStyle::default()
+                },
+                role: ContainerRole::Normal,
+            },
+            Vec::new(),
+        );
+        let html_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle {
+                    background: Background {
+                        color: Some(Color(0, 255, 0, 255)),
+                        layers: Vec::new(),
+                    },
+                    tag: Some("html".to_string()),
+                    ..ContainerStyle::default()
+                },
+                role: ContainerRole::Normal,
+            },
+            vec![body_info],
+        );
+        let root_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle::default(),
+                role: ContainerRole::Normal,
+            },
+            vec![html_info],
+        );
+
+        let mut commands = Vec::new();
+        generate_draw_commands(
+            &mut commands,
+            &LayoutNode::new(Style::default()),
+            &root_info,
+            (100.0, 100.0),
+        );
+
+        let fills: Vec<_> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Fill {
+                    paint:
+                        Paint {
+                            brush: Brush::Solid(color),
+                            ..
+                        },
+                    ..
+                } => Some(*color),
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            fills.contains(&Color(0, 255, 0, 255)),
+            "canvas should paint html's green background, got {fills:?}"
+        );
+        assert!(
+            fills[0] == Color(0, 255, 0, 255),
+            "first canvas fill should be html's green background"
+        );
+    }
+
+    #[test]
+    fn canvas_background_transparent_when_neither_html_nor_body_has_background() {
+        let body_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle {
+                    tag: Some("body".to_string()),
+                    ..ContainerStyle::default()
+                },
+                role: ContainerRole::Normal,
+            },
+            Vec::new(),
+        );
+        let html_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle {
+                    tag: Some("html".to_string()),
+                    ..ContainerStyle::default()
+                },
+                role: ContainerRole::Normal,
+            },
+            vec![body_info],
+        );
+        let root_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle::default(),
+                role: ContainerRole::Normal,
+            },
+            vec![html_info],
+        );
+
+        let mut commands = Vec::new();
+        generate_draw_commands(
+            &mut commands,
+            &LayoutNode::new(Style::default()),
+            &root_info,
+            (100.0, 100.0),
+        );
+
+        let fill_count = commands
+            .iter()
+            .filter(|cmd| matches!(cmd, DrawCommand::Fill { .. }))
+            .count();
+        assert_eq!(
+            fill_count, 0,
+            "no canvas background fill when neither html nor body has background"
+        );
+    }
+
+    #[test]
+    fn canvas_background_inherits_body_gradient_when_html_has_none() {
+        use crate::engine::layouter::types::{Gradient, GradientKind, GradientSpread};
+
+        let gradient = Gradient {
+            kind: GradientKind::Linear { angle: 0.0 },
+            stops: Vec::new(),
+            spread: GradientSpread::Pad,
+        };
+        let body_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle {
+                    background: Background {
+                        color: None,
+                        layers: vec![crate::engine::layouter::types::BackgroundLayer {
+                            image: Some(crate::engine::layouter::types::BackgroundImage::Gradient(
+                                gradient,
+                            )),
+                            position: Default::default(),
+                            size: Default::default(),
+                            repeat: Default::default(),
+                            ..Default::default()
+                        }],
+                    },
+                    tag: Some("body".to_string()),
+                    ..ContainerStyle::default()
+                },
+                role: ContainerRole::Normal,
+            },
+            Vec::new(),
+        );
+        let html_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle {
+                    background: Background::default(),
+                    tag: Some("html".to_string()),
+                    ..ContainerStyle::default()
+                },
+                role: ContainerRole::Normal,
+            },
+            vec![body_info],
+        );
+        let root_info = mk_info_node(
+            NodeKind::Container {
+                scroll_x: false,
+                scroll_y: false,
+                scroll_offset_x: 0.0,
+                scroll_offset_y: 0.0,
+                style: ContainerStyle::default(),
+                role: ContainerRole::Normal,
+            },
+            vec![html_info],
+        );
+
+        let mut commands = Vec::new();
+        generate_draw_commands(
+            &mut commands,
+            &LayoutNode::new(Style::default()),
+            &root_info,
+            (100.0, 100.0),
+        );
+
+        let gradient_count = commands
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    DrawCommand::Fill {
+                        paint: Paint {
+                            brush: Brush::Gradient(_),
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+            .count();
+
+        assert!(
+            gradient_count > 0,
+            "canvas should paint body's gradient layer"
         );
     }
 }

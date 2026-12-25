@@ -6,8 +6,8 @@
 //! returned [`LayoutBox`].
 
 use ui_layout::{
-    BoxModel, CustomLayouter, Display, InlineBox, LayoutBox, LayoutContext, OuterDisplay, Rect,
-    Style,
+    AutoSizeBehavior, BoxModel, CustomLayouter, Display, InlineBox, LayoutBox, LayoutContext,
+    OuterDisplay, Rect, SizeStyle, Style,
 };
 
 use crate::engine::ui::custom_node::{ContentSize, CustomNode};
@@ -43,6 +43,61 @@ impl CustomNodeBridge {
         Self { node, layout_style }
     }
 
+    /// Builds the intrinsic-content child of a styled custom element.
+    ///
+    /// The containing `LayoutNode` owns the element's CSS sizing and spacing;
+    /// applying them again to this bridge would duplicate padding and borders.
+    pub fn new_content(node: std::sync::Arc<dyn CustomNode>, element_style: &Style) -> Self {
+        let mut content_style = element_style.clone();
+        // Keep the image's constraints for intrinsic measurement, before
+        // the parent has assigned a content box.
+        if !node.preserves_intrinsic_aspect_ratio() {
+            content_style.size = SizeStyle::default();
+        } else if element_style.box_sizing == ui_layout::BoxSizing::BorderBox {
+            // Convert the outer constraints before dropping the spacing.
+            // The bridge measures only the content of the replaced element.
+            use ui_layout::{Length, LengthOrAuto};
+            let edges = &element_style.spacing;
+            let inset = |value: &mut LengthOrAuto, sides: [&Length; 4]| {
+                if let LengthOrAuto::Length(length) = value {
+                    for side in sides {
+                        if *side != Length::Px(0.0) {
+                            *length = Length::Sub(Box::new(length.clone()), Box::new(side.clone()));
+                        }
+                    }
+                    *length = Length::Max(Box::new(length.clone()), Box::new(Length::Px(0.0)));
+                }
+            };
+            let size = &mut content_style.size;
+            for width in [&mut size.width, &mut size.min_width, &mut size.max_width] {
+                inset(
+                    width,
+                    [
+                        &edges.padding_left,
+                        &edges.padding_right,
+                        &edges.border_left,
+                        &edges.border_right,
+                    ],
+                );
+            }
+            for height in [&mut size.height, &mut size.min_height, &mut size.max_height] {
+                inset(
+                    height,
+                    [
+                        &edges.padding_top,
+                        &edges.padding_bottom,
+                        &edges.border_top,
+                        &edges.border_bottom,
+                    ],
+                );
+            }
+        }
+        content_style.size.auto_behavior = AutoSizeBehavior::ShrinkToFit;
+        content_style.box_sizing = Default::default();
+        content_style.spacing = Default::default();
+        Self::new(node, content_style)
+    }
+
     /// Returns the resolved [`Style`] that drives this element's layout.
     ///
     /// The layout engine reads [`Display`](ui_layout::Display) from it, exactly
@@ -69,75 +124,114 @@ impl CustomNodeBridge {
     }
 }
 
+fn resolve_len(len: &ui_layout::Length, container: Option<f32>, viewport: f32) -> f32 {
+    len.resolve_with(container, viewport, 0.0).unwrap_or(0.0)
+}
+
+fn spacing_px(
+    style: &Style,
+    cw: Option<f32>,
+    ch: Option<f32>,
+    vw: f32,
+    vh: f32,
+) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    let cbw = cw.unwrap_or(vw);
+    let cbh = ch.unwrap_or(vh);
+    (
+        resolve_len(&style.spacing.border_left, Some(cbw), vw),
+        resolve_len(&style.spacing.border_top, Some(cbh), vh),
+        resolve_len(&style.spacing.border_right, Some(cbw), vw),
+        resolve_len(&style.spacing.border_bottom, Some(cbh), vh),
+        resolve_len(&style.spacing.padding_left, Some(cbw), vw),
+        resolve_len(&style.spacing.padding_top, Some(cbh), vh),
+        resolve_len(&style.spacing.padding_right, Some(cbw), vw),
+        resolve_len(&style.spacing.padding_bottom, Some(cbh), vh),
+    )
+}
+
+/// Geometry parameters for building a box model.
+struct BoxGeometry {
+    x: f32,
+    y: f32,
+    border_w: f32,
+    border_h: f32,
+    cw: Option<f32>,
+    ch: Option<f32>,
+    vw: f32,
+    vh: f32,
+}
+
+fn make_box_model(geometry: &BoxGeometry, style: &Style) -> BoxModel {
+    let (bl, bt, br, bb, pl, pt, pr, pb) =
+        spacing_px(style, geometry.cw, geometry.ch, geometry.vw, geometry.vh);
+    let border_box = Rect {
+        x: geometry.x,
+        y: geometry.y,
+        width: geometry.border_w.max(0.0),
+        height: geometry.border_h.max(0.0),
+    };
+    let padding_box = Rect {
+        x: geometry.x + bl,
+        y: geometry.y + bt,
+        width: (geometry.border_w - bl - br).max(0.0),
+        height: (geometry.border_h - bt - bb).max(0.0),
+    };
+    let content_box = Rect {
+        x: geometry.x + bl + pl,
+        y: geometry.y + bt + pt,
+        width: (geometry.border_w - bl - br - pl - pr).max(0.0),
+        height: (geometry.border_h - bt - bb - pt - pb).max(0.0),
+    };
+    BoxModel {
+        sticky_edges: None,
+        border_box,
+        padding_box,
+        content_box,
+        children_box: content_box,
+    }
+}
+
 impl CustomLayouter for CustomNodeBridge {
     fn layout(&mut self, ctx: &LayoutContext) -> LayoutBox {
-        match self.layout_style.display {
-            Display::OutsideInner {
-                outer: OuterDisplay::Inline,
-                ..
-            } => {
-                let x = ctx.start_pos.0;
-                let y = ctx.start_pos.1;
-
-                let resolved = self.resolve_size(
-                    Some(ctx.available_inline_size),
-                    None,
-                    ctx.viewport_width,
-                    ctx.viewport_height,
-                );
-                let (use_width, use_height) = (resolved.width, resolved.height);
-
-                let rect = Rect {
-                    x,
-                    y,
-                    width: use_width,
-                    height: use_height,
-                };
-                let box_model = BoxModel {
-                    sticky_edges: None,
-                    border_box: rect,
-                    padding_box: rect,
-                    content_box: rect,
-                    children_box: rect,
-                };
-
-                LayoutBox::InlineBox(InlineBox {
-                    box_model,
-                    // Atomic inline replaced elements leave positioning to
-                    // the flow engine. A pre-populated span is interpreted as
-                    // text-flow output and only contributes `line-height`,
-                    // which collapses a tall image's containing inline-block.
-                    line_spans: Vec::new(),
-                })
-            }
-            Display::OutsideInner {
-                outer: OuterDisplay::Block,
-                ..
-            } => {
-                let resolved = self.resolve_size(
-                    ctx.containing_block_width,
-                    ctx.containing_block_height,
-                    ctx.viewport_width,
-                    ctx.viewport_height,
-                );
-
-                let rect = Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: resolved.width,
-                    height: resolved.height,
-                };
-                let box_model = BoxModel {
-                    sticky_edges: None,
-                    border_box: rect,
-                    padding_box: rect,
-                    content_box: rect,
-                    children_box: rect,
-                };
-
-                LayoutBox::BlockBox(box_model)
-            }
-            Display::None | Display::Contents => LayoutBox::None,
+        let Display::OutsideInner { outer, .. } = self.layout_style.display else {
+            return LayoutBox::None;
+        };
+        let inline = outer == OuterDisplay::Inline;
+        let (cw, ch) = if inline && self.layout_style.aspect_ratio.is_none() {
+            (Some(ctx.available_inline_size), None)
+        } else {
+            (ctx.containing_block_width, ctx.containing_block_height)
+        };
+        // Once the outer box has resolved both axes, the image occupies
+        // that exact content box. Reapplying CSS here would resolve percentages
+        // twice and lose the size assigned by a flex or grid parent.
+        let resolved = match (self.layout_style.aspect_ratio, cw, ch) {
+            (Some(_), Some(width), Some(height)) => ContentSize { width, height },
+            _ => self.resolve_size(cw, ch, ctx.viewport_width, ctx.viewport_height),
+        };
+        let (x, y) = if inline { ctx.start_pos } else { (0.0, 0.0) };
+        let box_model = make_box_model(
+            &BoxGeometry {
+                x,
+                y,
+                border_w: resolved.width,
+                border_h: resolved.height,
+                cw,
+                ch,
+                vw: ctx.viewport_width,
+                vh: ctx.viewport_height,
+            },
+            &self.layout_style,
+        );
+        if inline {
+            LayoutBox::InlineBox(InlineBox {
+                box_model,
+                // Let the flow engine position the atomic inline and
+                // account for its full height instead of only line-height.
+                line_spans: Vec::new(),
+            })
+        } else {
+            LayoutBox::BlockBox(box_model)
         }
     }
 
@@ -283,6 +377,52 @@ mod tests {
                 assert_eq!(inline.box_model.border_box.width, 200.0);
                 assert_eq!(inline.box_model.border_box.height, 100.0);
                 assert!(inline.line_spans.is_empty());
+            }
+            other => panic!("expected InlineBox, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn content_bridge_does_not_apply_element_spacing_or_size_twice() {
+        use ui_layout::{Length, LengthOrAuto};
+
+        let style = Style {
+            display: Display::OutsideInner {
+                outer: OuterDisplay::Inline,
+                inner: InnerDisplay::FlowRoot,
+            },
+            size: SizeStyle {
+                width: LengthOrAuto::Length(Length::Px(300.0)),
+                height: LengthOrAuto::Length(Length::Px(200.0)),
+                ..Default::default()
+            },
+            spacing: ui_layout::Spacing {
+                padding_left: Length::Px(13.0),
+                padding_right: Length::Px(13.0),
+                border_left: Length::Px(1.0),
+                border_right: Length::Px(1.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bridge = CustomNodeBridge::new_content(
+            std::sync::Arc::new(TestNode {
+                width: 40.0,
+                height: 20.0,
+            }),
+            &style,
+        );
+        let ctx = LayoutContext {
+            available_inline_size: 500.0,
+            viewport_width: 800.0,
+            viewport_height: 600.0,
+            ..LayoutContext::default()
+        };
+
+        match bridge.layout(&ctx) {
+            LayoutBox::InlineBox(inline) => {
+                assert_eq!(inline.box_model.border_box.size(), (40.0, 20.0));
+                assert_eq!(inline.box_model.content_box.size(), (40.0, 20.0));
             }
             other => panic!("expected InlineBox, got {:?}", other),
         }

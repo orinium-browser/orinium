@@ -20,9 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ui_layout::LayoutNode;
 
-use super::builder::{InheritedCss, build_layout_and_info_from_snapshot};
+use super::builder::{InheritedCss, build_layout_and_info_from_snapshot_with_viewport};
 use super::css_resolver::{MediaEnvironment, ResolvedStyles};
 use super::dom_snapshot::{DomSnapshot, NodeId};
+use super::match_cache::SelectorMatchCache;
 use super::types::InfoNode;
 use crate::engine::background_worker::BackgroundWorker;
 use crate::engine::bridge::audio::AudioSinkFactory;
@@ -31,7 +32,9 @@ use crate::engine::css::matcher::ElementChain;
 use crate::engine::html::ScriptingMode;
 use crate::engine::layouter::css_resolver::RuleSet;
 use crate::engine::layouter::types::ColorScheme;
+use crate::engine::layouter::types::InteractionState;
 use crate::engine::renderer_model::Image;
+use crate::engine::ui::custom_node::CustomNode;
 use crate::engine::ui::registry::DomWriteBack;
 use crate::{perf_scope, profile_log};
 
@@ -54,21 +57,30 @@ pub struct LayoutTask {
     /// by the UI thread; see [`LayoutProcessor`] for how it drives the
     /// [`RuleSet`] cache.
     pub styles_version: u64,
+    /// Monotonic version of the DOM snapshot handed to the task. Selector match
+    /// results are only reused across tasks with the same version.
+    pub dom_version: u64,
     /// Monotonic sequence number used to coalesce stale tasks. Assigned by
     /// [`LayoutProcessor::send`], ignore when constructing a task.
     pub version: u64,
+    /// Pointer interaction state (hover/active) for CSS pseudo-class matching.
+    pub interaction: Arc<InteractionState>,
+    /// Monotonic version of `interaction`; selector match results depend on it.
+    pub interaction_version: u64,
+    /// Existing custom node instances keyed by snapshot DOM node id, reused
+    /// across relayouts to preserve component-local UI state.
+    pub existing_custom_nodes: HashMap<u32, Arc<dyn CustomNode>>,
+    /// Per-element animated style overrides applied on top of cascaded/base styles.
+    pub animated_overrides: crate::engine::animation::AnimatedOverrides,
 }
 
-/// Per-worker cache of the last built [`RuleSet`].
+/// Per-worker caches reused across layout tasks.
 ///
-/// Building a `RuleSet` (`@media` filtering, selector grouping and subject
-/// indexing) is the dominant fixed cost of every layout build. The styles
-/// only change on CSS application, so the rule set is reusable across the
-/// numerous visual-update tasks in between. The UI thread bumps
-/// [`LayoutTask::styles_version`] on every mutation of the styles, so the
-/// worker can tell a stale rule set from the current one even when the
-/// styles were changed in place (`Arc::make_mut`).
-struct RuleSetCache {
+/// The rule set and the selector match results are both derived from the
+/// resolved styles and the DOM snapshot, so they stay valid until the UI
+/// thread reports a newer [`LayoutTask::styles_version`] or
+/// [`LayoutTask::dom_version`].
+struct WorkerCache {
     /// Styles version the cached rule set was built from.
     styles_version: u64,
     /// Media environment the cached rule set was built against.
@@ -77,15 +89,24 @@ struct RuleSetCache {
     rule_set: RuleSet,
     /// Whether `rule_set` has been populated at least once.
     have_rule_set: bool,
+    /// Memoized selector match results for the current rule set and DOM.
+    match_cache: SelectorMatchCache,
+    /// DOM version the match cache entries are valid for.
+    match_cache_dom_version: u64,
+    /// Interaction version the match cache entries are valid for.
+    match_cache_interaction_version: u64,
 }
 
-impl Default for RuleSetCache {
+impl Default for WorkerCache {
     fn default() -> Self {
         Self {
             styles_version: 0,
             media_environment: MediaEnvironment::new((0.0, 0.0), ColorScheme::Light),
             rule_set: RuleSet::default(),
             have_rule_set: false,
+            match_cache: SelectorMatchCache::new(),
+            match_cache_dom_version: 0,
+            match_cache_interaction_version: 0,
         }
     }
 }
@@ -94,6 +115,8 @@ impl Default for RuleSetCache {
 pub struct LayoutResult {
     pub layout: LayoutNode,
     pub info: InfoNode,
+    /// Per-element animation inputs collected during style build.
+    pub animation_inputs: crate::engine::animation::AnimationInputs,
     /// Sequence number of the task that produced this result.
     pub version: u64,
 }
@@ -155,7 +178,7 @@ impl LayoutProcessor {
     pub fn new() -> Self {
         let latest = Arc::new(AtomicU64::new(0));
         let latest_clone = Arc::clone(&latest);
-        let cache = Arc::new(Mutex::new(RuleSetCache::default()));
+        let cache = Arc::new(Mutex::new(WorkerCache::default()));
 
         let worker = BackgroundWorker::new(1, move |cmd: LayoutCommand| {
             match cmd {
@@ -166,13 +189,15 @@ impl LayoutProcessor {
                     if task.version < latest_clone.load(Ordering::SeqCst) {
                         return None;
                     }
-                    let version = task.version;
+                    let _version = task.version;
                     perf_scope!(worker_total);
 
-                    let mut cache = cache.lock().expect("layout rule-set cache poisoned");
+                    let mut cache = cache.lock().expect("layout worker cache poisoned");
+                    let media_environment_changed =
+                        cache.media_environment != task.media_environment;
                     let cache_hit = cache.have_rule_set
                         && cache.styles_version == task.styles_version
-                        && cache.media_environment == task.media_environment;
+                        && !media_environment_changed;
 
                     #[cfg(any(feature = "profile", debug_assertions))]
                     let ruleset_build_time;
@@ -182,12 +207,19 @@ impl LayoutProcessor {
                             ruleset_build_time = std::time::Duration::ZERO;
                         }
                     } else {
-                        // TODO: Add incremental RuleSet updates
                         perf_scope!(ruleset_build);
-                        cache.rule_set = RuleSet::from_declarations(
-                            &task.resolved_styles,
-                            &task.media_environment,
-                        );
+                        let selectors_preserved = cache.have_rule_set
+                            && cache.rule_set.update_from_declarations(
+                                &task.resolved_styles,
+                                &task.media_environment,
+                                media_environment_changed,
+                            );
+                        if !cache.have_rule_set {
+                            cache.rule_set = RuleSet::from_declarations(
+                                &task.resolved_styles,
+                                &task.media_environment,
+                            );
+                        }
                         #[cfg(any(feature = "profile", debug_assertions))]
                         {
                             ruleset_build_time = ruleset_build.elapsed();
@@ -195,35 +227,68 @@ impl LayoutProcessor {
                         cache.styles_version = task.styles_version;
                         cache.media_environment = task.media_environment;
                         cache.have_rule_set = true;
+                        // Cached matches are keyed by selector allocation and
+                        // node id; clear them only when selectors were rebuilt.
+                        if !selectors_preserved {
+                            cache.match_cache.clear();
+                        }
                     }
 
-                    let (layout, info) = build_layout_and_info_from_snapshot(
-                        &task.snapshot,
-                        task.root,
-                        &cache.rule_set,
-                        task.measurer,
-                        task.audio_sinks,
-                        task.parent,
-                        task.chain,
-                        task.system_color_scheme,
-                        task.scripting_mode,
-                        &task.images,
-                        &task.audio,
-                        task.write_back_sender,
-                    );
+                    // Selector match results also embed the DOM (ancestors,
+                    // siblings, :checked, …), so a new snapshot invalidates
+                    // them even when the rule set is unchanged. Interaction state
+                    // affects :hover/:active matching, so it must invalidate too.
+                    if cache.match_cache_dom_version != task.dom_version
+                        || cache.match_cache_interaction_version != task.interaction_version
+                    {
+                        cache.match_cache.clear();
+                        cache.match_cache_dom_version = task.dom_version;
+                        cache.match_cache_interaction_version = task.interaction_version;
+                    }
+
+                    let WorkerCache {
+                        rule_set,
+                        match_cache,
+                        ..
+                    } = &mut *cache;
+                    let (layout, info, animation_inputs) =
+                        build_layout_and_info_from_snapshot_with_viewport(
+                            &task.snapshot,
+                            task.root,
+                            rule_set,
+                            task.measurer,
+                            task.audio_sinks,
+                            task.parent,
+                            task.chain,
+                            task.system_color_scheme,
+                            task.scripting_mode,
+                            &task.images,
+                            &task.audio,
+                            task.write_back_sender,
+                            Some(match_cache),
+                            &task.interaction,
+                            &task.existing_custom_nodes,
+                            &task.animated_overrides,
+                            task.media_environment.viewport(),
+                        );
                     let result = LayoutResult {
                         layout,
                         info,
-                        version,
+                        animation_inputs,
+                        version: task.version,
                     };
 
                     profile_log!(
                         target: "LayoutRun",
                         log::Level::Info,
-                        "[LayoutRun] build: total {:?} | ruleset_build: {:?} | cache_hit: {}",
+                        "[LayoutRun] build: total {:?} | ruleset_build: {:?} | cache_hit: {} | {} | selector_match_cache: {}/{} (skips {})",
                         worker_total.elapsed(),
                         ruleset_build_time,
                         cache_hit,
+                        cache.match_cache.stats(),
+                        cache.match_cache.len(),
+                        cache.match_cache.capacity(),
+                        cache.match_cache.stats().skips,
                     );
                     Some(SendableResult(Box::into_raw(Box::new(result))))
                 }
@@ -289,7 +354,12 @@ mod tests {
             chain: ElementChain::default(),
             write_back_sender,
             styles_version: 0,
+            dom_version: 0,
             version: 0,
+            interaction: Arc::new(InteractionState::default()),
+            interaction_version: 0,
+            existing_custom_nodes: HashMap::new(),
+            animated_overrides: HashMap::new(),
         }
     }
 
@@ -331,7 +401,7 @@ mod tests {
 
     #[test]
     fn input_edits_are_reported_through_write_back_channel() {
-        let (tx, rx) = mpsc::channel::<(u32, String)>();
+        let (tx, rx) = mpsc::channel::<(u32, crate::engine::ui::registry::DomWrite)>();
         let processor = LayoutProcessor::new();
         processor.send(sample_task(Some(tx)));
 
@@ -341,10 +411,13 @@ mod tests {
 
         input.handle_text_input(InputTextEvent::Insert("hello".into()));
 
-        let (node_id, value) = rx
+        let (node_id, write) = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("write-back was never sent");
         assert!(node_id > 0, "input node id is invalid");
-        assert_eq!(value, "ahello");
+        assert_eq!(
+            write,
+            crate::engine::ui::registry::DomWrite::Value("ahello".into())
+        );
     }
 }

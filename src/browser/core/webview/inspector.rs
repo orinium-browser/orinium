@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 
 use serde_json::{Value, json};
 
-use crate::engine::css::values::CssValue;
+use crate::engine::css::values::SeparatedCssValues;
 use crate::engine::html::HtmlNodeType;
 use crate::engine::layouter::css_resolver::{MediaEnvironment, RuleSet};
 use crate::engine::layouter::dom_snapshot::NodeId;
@@ -44,7 +44,7 @@ impl DomIdRegistry {
 
     /// Returns the id previously assigned to `node`, assigning a fresh one
     /// if this is its first visit.
-    fn intern(&mut self, node: &NodeRef<HtmlNodeType>) -> u64 {
+    pub(super) fn intern(&mut self, node: &NodeRef<HtmlNodeType>) -> u64 {
         let address = Rc::as_ptr(node) as usize;
         if let Some(&id) = self.ids.get(&address) {
             return id;
@@ -147,6 +147,7 @@ fn style_inspection_target(
     dom_id: u64,
 ) -> Result<(NodeId, Option<String>), String> {
     let info = webview
+        .loader
         .docment_info
         .as_ref()
         .ok_or_else(|| "no document".to_string())?;
@@ -158,6 +159,7 @@ fn style_inspection_target(
     let address = Rc::as_ptr(&node) as usize;
 
     let cache = webview
+        .layout
         .snapshot_cache
         .as_ref()
         .ok_or_else(|| "no layout snapshot yet".to_string())?;
@@ -166,6 +168,7 @@ fn style_inspection_target(
     }
 
     let node_id = webview
+        .layout
         .layout_dom_refs
         .iter()
         .position(|weak| {
@@ -184,16 +187,21 @@ fn style_inspection_target(
 
 /// One style-inspection answer: every matched rule plus the computed map of
 /// winning properties.
-type StyleInspection = (Vec<MatchedRule>, Vec<(String, CssValue)>);
+type StyleInspection = (Vec<MatchedRule>, Vec<(String, SeparatedCssValues)>);
 
 /// Replays the cascade for `dom_id`: every matched rule plus the computed
 /// (winning) property map.
 fn inspect_styles(webview: &WebView, dom_id: u64) -> Result<StyleInspection, String> {
     let (node_id, inline_style) = style_inspection_target(webview, dom_id)?;
-    let cache = webview.snapshot_cache.as_ref().expect("checked above");
+    let cache = webview
+        .layout
+        .snapshot_cache
+        .as_ref()
+        .expect("checked above");
 
-    let media_environment = MediaEnvironment::new(webview.viewport, webview.system_color_scheme);
-    let rule_set = RuleSet::from_declarations(&webview.resolved_styles, &media_environment);
+    let media_environment =
+        MediaEnvironment::new(webview.layout.viewport, webview.layout.system_color_scheme);
+    let rule_set = RuleSet::from_declarations(&webview.layout.resolved_styles, &media_environment);
     let rules = collect_matched_rules(&cache.snapshot, node_id, &rule_set, inline_style.as_deref());
 
     // Computed view: the applied declaration per property. Custom property
@@ -278,16 +286,27 @@ fn find_layout_target<'a>(
 fn layout_target(webview: &mut WebView, dom_id: u64) -> Result<(NodeId, LayoutTarget<'_>), String> {
     let (node_id, _) = style_inspection_target(webview, dom_id)?;
     let (layout, _) = webview
+        .layout
         .layout_and_info
         .as_mut()
         .ok_or_else(|| "no layout yet".to_string())?;
     if matches!(layout.layout_box, ui_layout::LayoutBox::None) {
-        ui_layout::LayoutEngine::layout(layout, webview.viewport.0, webview.viewport.1);
-        if crate::engine::layouter::constrain_auto_grid_track_items(layout) {
-            ui_layout::LayoutEngine::layout(layout, webview.viewport.0, webview.viewport.1);
+        for _ in 0..3 {
+            ui_layout::LayoutEngine::layout(
+                layout,
+                webview.layout.viewport.0,
+                webview.layout.viewport.1,
+            );
+            if !crate::engine::layouter::constrain_auto_grid_track_items(layout) {
+                break;
+            }
         }
     }
-    let (layout, info) = webview.layout_and_info.as_ref().expect("borrowed above");
+    let (layout, info) = webview
+        .layout
+        .layout_and_info
+        .as_ref()
+        .expect("borrowed above");
     find_layout_target(layout, info, node_id, (0.0, 0.0))
         .map(|target| (node_id, target))
         .ok_or_else(|| format!("domId {dom_id} has no layout box"))
@@ -323,7 +342,7 @@ fn ring_between(outer: &Rect, inner: &Rect) -> [f32; 4] {
 }
 
 fn serialize_box_model(target: &LayoutTarget<'_>) -> Value {
-    let spacing = &target.layout.style.spacing;
+    let spacing = &target.layout.style().spacing;
     json!({
         "margin": [
             length_text(&spacing.margin_top),
@@ -344,7 +363,7 @@ fn serialize_box_model(target: &LayoutTarget<'_>) -> Value {
 /// Curated layout summary for a node: display/position kind, declared size,
 /// scroll state and child count.
 fn serialize_layout_info(info: &InfoNode, target: &LayoutTarget<'_>) -> Value {
-    let style = &target.layout.style;
+    let style = &target.layout.style();
     let size = &style.size;
     let scroll = info.kind.scroll_offsets();
     json!({
@@ -357,22 +376,141 @@ fn serialize_layout_info(info: &InfoNode, target: &LayoutTarget<'_>) -> Value {
     })
 }
 
+fn serialize_trace_event(
+    event: &crate::engine::js::JsTraceEvent,
+    fallback_source: Option<&str>,
+) -> Value {
+    let source = event.source.as_deref().or_else(|| {
+        (event.error.is_some() || event.label.starts_with("console."))
+            .then_some(fallback_source)
+            .flatten()
+    });
+    json!({
+        "seq": event.seq,
+        "atMs": event.at_ms,
+        "kind": event.kind.as_str(),
+        "label": &event.label,
+        "detail": &event.detail,
+        "durationUs": event.duration_us,
+        "error": &event.error,
+        "stack": &event.stack,
+        "source": source,
+        "sourceIsFallback": event.source_is_fallback || (event.source.is_none() && source.is_some()),
+        "variables": &event.variables,
+        "programCounter": event.program_counter,
+    })
+}
+
+fn serialize_active_trace(active: &crate::engine::js::JsActiveTrace) -> Value {
+    json!({
+        "kind": active.kind.as_str(),
+        "label": &active.label,
+        "detail": &active.detail,
+        "elapsedMs": active.elapsed_ms,
+        "stack": &active.stack,
+        "source": &active.source,
+    })
+}
+
 /// Answers a DevTools inspection query against this page's state.
 pub(super) fn handle(webview: &mut WebView, method: &str, params: &str) -> Result<Value, String> {
-    let Some(info) = webview.docment_info.as_ref() else {
+    // Trace requests are JavaScript-runtime state, not document inspection, and
+    // must keep working while a navigation has temporarily cleared the document.
+    match method {
+        "getConsoleResult" => {
+            let parsed: Value = serde_json::from_str(params).map_err(|error| error.to_string())?;
+            let id = parsed
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "params must include an integer id".to_string())?;
+            return Ok(match webview.js_console_results.remove(&id) {
+                Some(value) => json!({"done": true, "value": value}),
+                None => json!({"done": false}),
+            });
+        }
+        "getTrace" => {
+            let fallback_source = webview
+                .document_info()
+                .and_then(|info| info.dom.collect_inline_scripts().into_iter().last());
+            return Ok(json!({
+                "enabled": webview.js_trace_enabled,
+                "total": webview.js_trace_total,
+                "dropped": webview.js_trace_dropped,
+                "pendingTasks": webview.script.pending_tasks(),
+                "timerInFlight": webview.script.timer_in_flight(),
+                "active": webview
+                    .js_trace_active
+                    .iter()
+                    .map(serialize_active_trace)
+                    .collect::<Vec<_>>(),
+                "events": webview
+                    .js_trace_events
+                    .iter()
+                    .map(|event| serialize_trace_event(event, fallback_source.as_deref()))
+                    .collect::<Vec<_>>(),
+            }));
+        }
+        "getActiveScripts" => {
+            return Ok(json!({
+                "pendingTasks": webview.script.pending_tasks(),
+                "timerInFlight": webview.script.timer_in_flight(),
+                "active": webview
+                    .js_trace_active
+                    .iter()
+                    .map(serialize_active_trace)
+                    .collect::<Vec<_>>(),
+            }));
+        }
+        "setTracing" => {
+            let parsed: Value = serde_json::from_str(params).map_err(|e| e.to_string())?;
+            let enabled = parsed
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "params must include a boolean enabled".to_string())?;
+            webview.set_js_tracing(enabled);
+            return Ok(json!({ "enabled": webview.js_trace_enabled }));
+        }
+        "clearTrace" => {
+            webview.clear_js_trace();
+            return Ok(json!({ "enabled": webview.js_trace_enabled }));
+        }
+        "selectElement" => {
+            let parsed: Value = serde_json::from_str(params).map_err(|e| e.to_string())?;
+            let dom_id = parsed
+                .get("domId")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "params must include a numeric domId".to_string())?;
+            // Verify the node exists.
+            webview
+                .inspector_ids
+                .borrow()
+                .node(dom_id)
+                .ok_or_else(|| format!("unknown domId: {dom_id}"))?;
+            webview.selected_dom_id = Some(dom_id);
+            return Ok(json!({ "ok": true }));
+        }
+        _ => {}
+    }
+
+    let Some(info) = webview.loader.docment_info.as_ref() else {
         return Err("no document".to_string());
     };
     match method {
         "getVersion" => Ok(json!({
             // The DOM version resets when a script mutation commits a rebuilt
             // tree, so pair it with the monotonic layout version to detect
-            // every kind of change from the frontend's polling loop.
+            // every kind of change from the frontend's polling loop. The URL
+            // lets the frontend detect cross-document navigation even when the
+            // version counters happen to coincide.
             "domVersion": info.dom.version(),
-            "layoutVersion": webview.layout_applied_version,
+            "layoutVersion": webview.layout.layout_applied_version,
+            "url": info.document_url.to_string(),
+            "selectedDomId": webview.selected_dom_id,
         })),
         "getDocument" => {
             let root = Rc::clone(&info.dom.root);
-            Ok(webview.inspector_ids.borrow_mut().serialize_subtree(&root))
+            let mut registry = webview.inspector_ids.borrow_mut();
+            Ok(registry.serialize_subtree(&root))
         }
         "getAttributes" => {
             let parsed: Value = serde_json::from_str(params).map_err(|e| e.to_string())?;

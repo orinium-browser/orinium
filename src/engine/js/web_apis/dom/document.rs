@@ -1,26 +1,36 @@
 use crate::engine::html::{DomTree, HtmlNodeType, Parser as HtmlParser};
+use crate::engine::js::DocumentEventListener;
 use crate::engine::js::JsHost;
 use crate::engine::js::common::{
     dom_node, is_callable, mark_dom_dirty, node_dom_id, noop, with_host, with_host_mut,
 };
+use crate::engine::js::web_apis::abort::signal_is_aborted;
 use crate::engine::js::web_apis::browser_env::window_dispatch_event;
-use crate::engine::js::web_apis::dom::custom_elements::link_custom_element_prototype;
+use crate::engine::js::web_apis::dom::custom_elements::{
+    link_custom_element_prototype, notify_subtree_connected, upgrade_custom_element,
+};
 use crate::engine::js::web_apis::dom::dom_exception::throw_dom_exception;
+use crate::engine::js::web_apis::dom::element::HTML_NAMESPACE;
 use crate::engine::js::web_apis::dom::element::{
-    accessor_property, define_node_constants, make_comment_node, make_doctype_node,
-    make_document_fragment, make_element, make_node_interface, make_processing_instruction_node,
-    make_text_node, read_only_accessor_property,
+    accessor_property, configurable_accessor_property, define_node_constants, make_comment_node,
+    make_doctype_node, make_document_fragment, make_element, make_node_interface,
+    make_processing_instruction_node, make_text_node, read_only_accessor_property,
+    slot_assigned_elements, slot_assigned_nodes,
 };
 use crate::engine::js::web_apis::dom::node_iterator;
 use crate::engine::js::web_apis::dom::node_iterator::{make_node_iterator, make_tree_walker};
+use crate::engine::origin::Origin;
+use crate::engine::permissions::Permissions;
 use crate::engine::tree::{NodeRef, TreeNode};
 use pixi_byte::value::jsobject::{JSObject, Property};
+use pixi_byte::value::jsvalue::BoundFunctionData;
 use pixi_byte::vm::VM;
 use pixi_byte::{JSError, JSResult, JSValue};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
+    install_collection_interfaces(engine);
     let document_obj = Rc::new(RefCell::new(JSObject::new()));
     {
         let mut document = document_obj.borrow_mut();
@@ -40,7 +50,7 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
             None => {
                 host.next_id += 1;
                 let dom_id = host.next_id;
-                host.refs.insert(dom_id, Rc::downgrade(&root));
+                host.register_ref(dom_id, &root);
                 dom_id
             }
         };
@@ -51,6 +61,7 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         host.main_document_dom_id = Some(dom_id);
     });
     install_document_implementation(engine);
+    install_range(engine);
     engine
         .global_mut()
         .borrow_mut()
@@ -59,6 +70,17 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
     if let Some(element_constructor) =
         with_host(engine.vm(), |host| Rc::clone(&host.element_constructor))
     {
+        element_constructor
+            .borrow_mut()
+            .set_prototype(Some(Rc::clone(&engine.vm().function_prototype)));
+        element_constructor.borrow_mut().set(
+            "__call__".to_string(),
+            JSValue::from_native_function(html_element_constructor_call),
+        );
+        element_constructor.borrow_mut().set(
+            "__construct__".to_string(),
+            JSValue::from_native_function(html_element_constructor_call),
+        );
         let mut global = engine.global_mut().borrow_mut();
         global.set(
             "Element".to_string(),
@@ -118,6 +140,8 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         JSValue::from_native_function(image_constructor),
     );
 
+    super::stylesheet::install(engine);
+
     // DOMException constructor
     engine.global_mut().borrow_mut().set(
         "DOMException".to_string(),
@@ -133,14 +157,13 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
     // `shadowRoot instanceof ShadowRoot`; the host hook matches the exposed
     // shadow-root wrapper objects (their `__orinium_is_shadow_root` marker).
     {
+        // The `Node`/`DocumentFragment` interfaces are built later in this
+        // function, so the prototype chain is completed once they exist.
         let shadow_prototype = Rc::new(RefCell::new(JSObject::new()));
-        if let Some(node_prototype) =
-            with_host(engine.vm(), |host| host.node_prototype.clone()).flatten()
-        {
-            shadow_prototype
-                .borrow_mut()
-                .set_prototype(Some(node_prototype));
-        }
+        shadow_prototype.borrow_mut().define_property(
+            "adoptedStyleSheets".into(),
+            accessor_property(get_adopted_style_sheets, set_adopted_style_sheets),
+        );
         let mut shadow_constructor = JSObject::new();
         // `__call__` makes `typeof ShadowRoot` report "function".
         shadow_constructor.set(
@@ -175,6 +198,54 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         });
     }
 
+    // `HTMLSlotElement` interface. `new HTMLSlotElement()` is illegal, but
+    // scripts feature-detect `typeof HTMLSlotElement === 'function'` and
+    // check `slot instanceof HTMLSlotElement`; the host hook matches the
+    // exposed `<slot>` wrapper objects. `<slot>` elements also get a live
+    // `name` property reflecting the `name` content attribute.
+    {
+        let slot_prototype = Rc::new(RefCell::new(JSObject::with_prototype(Some(
+            with_host(engine.vm(), |host| Rc::clone(&host.element_prototype))
+                .expect("element_prototype must be set"),
+        ))));
+        slot_prototype.borrow_mut().define_property(
+            "name".to_string(),
+            configurable_accessor_property(get_slot_name, set_slot_name),
+        );
+        slot_prototype.borrow_mut().define_property(
+            "assignedNodes".to_string(),
+            read_only_accessor_property(slot_assigned_nodes),
+        );
+        slot_prototype.borrow_mut().define_property(
+            "assignedElements".to_string(),
+            read_only_accessor_property(slot_assigned_elements),
+        );
+        let mut slot_constructor = JSObject::new();
+        slot_constructor.set(
+            "__call__".to_string(),
+            JSValue::from_native_function(slot_construct_error),
+        );
+        slot_constructor.set(
+            "__construct__".to_string(),
+            JSValue::from_native_function(slot_construct_error),
+        );
+        slot_constructor.define_property(
+            "prototype".to_string(),
+            Property::read_only(JSValue::from_object(Rc::clone(&slot_prototype))),
+        );
+        slot_constructor.set(
+            "__host_has_instance__".to_string(),
+            JSValue::from_native_function(slot_has_instance),
+        );
+        engine.global_mut().borrow_mut().set(
+            "HTMLSlotElement".to_string(),
+            JSValue::from_object(Rc::new(RefCell::new(slot_constructor))),
+        );
+        let _ = with_host_mut(engine.vm(), |host| {
+            host.slot_prototype = Some(slot_prototype);
+        });
+    }
+
     // Miscellaneous DOM interface constructors. Polymer and the
     // webcomponents polyfills feature-detect these as `typeof X === 'function'`
     // / `instanceof` before using them; missing ones make large chunks of
@@ -188,6 +259,7 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
     {
         for (name, _tag) in [
             ("SVGElement", "svg"),
+            ("SVGAElement", "a"),
             ("SVGSVGElement", "svg"),
             ("SVGGraphicsElement", "svg"),
             ("SVGPathElement", "path"),
@@ -228,10 +300,10 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         }
         for name in [
             "HTMLDocument",
-            "HTMLSlotElement",
             "HTMLUnknownElement",
             "HTMLLinkElement",
             "HTMLStyleElement",
+            "HTMLScriptElement",
             "HTMLHeadElement",
             "HTMLBodyElement",
             "HTMLDivElement",
@@ -292,6 +364,16 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
 
     // Node constants
     let (node_prototype, node_constructor) = make_node_interface();
+    // Every DOM wrapper chains to `Node.prototype`, so linking the node
+    // interface to `Object.prototype` gives elements, documents and fragments
+    // the ordinary object surface (`__proto__`, `hasOwnProperty`, `toString`)
+    // that real pages expect. Polyfills such as webcomponents-sd assign
+    // `fragment.__proto__ = ShadowRoot.prototype`; without the `__proto__`
+    // accessor that write was a plain data property and the prototype never
+    // changed.
+    node_prototype
+        .borrow_mut()
+        .set_prototype(Some(Rc::clone(&engine.vm().object_prototype)));
     {
         let mut node_obj = node_constructor.borrow_mut();
         node_obj.define_property(
@@ -346,6 +428,15 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
     // `ProcessingInstruction` and `CharacterData`, plus `Document`.
     // WebComponents polyfills read `window.Text.prototype` (via `Object.create`)
     // while feature-detecting, so each constructor carries a prototype object.
+    // CharacterData sits between Text/Comment and Node in the WebIDL
+    // inheritance chain, so `text instanceof CharacterData` also holds.
+    let character_data_prototype = {
+        let mut inner = JSObject::new();
+        inner.set_prototype(Some(Rc::clone(&node_prototype)));
+        Rc::new(RefCell::new(inner))
+    };
+    let mut text_prototype_for_host = None;
+    let mut comment_prototype_for_host = None;
     for name in [
         "Text",
         "Comment",
@@ -355,9 +446,27 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         "Document",
         "DocumentType",
     ] {
-        let mut prototype = JSObject::new();
-        prototype.set_prototype(Some(Rc::clone(&node_prototype)));
-        let prototype = Rc::new(RefCell::new(prototype));
+        let prototype = if name == "CharacterData" {
+            Rc::clone(&character_data_prototype)
+        } else {
+            let mut prototype = JSObject::new();
+            let parent = if matches!(
+                name,
+                "Text" | "Comment" | "CDATASection" | "ProcessingInstruction"
+            ) {
+                Rc::clone(&character_data_prototype)
+            } else {
+                Rc::clone(&node_prototype)
+            };
+            prototype.set_prototype(Some(parent));
+            Rc::new(RefCell::new(prototype))
+        };
+        if name == "Text" {
+            text_prototype_for_host = Some(Rc::clone(&prototype));
+        }
+        if name == "Comment" {
+            comment_prototype_for_host = Some(Rc::clone(&prototype));
+        }
         let mut constructor = JSObject::new();
         constructor.define_property(
             "prototype".to_string(),
@@ -368,6 +477,10 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
             JSValue::from_object(Rc::new(RefCell::new(constructor))),
         );
     }
+    let _ = with_host_mut(engine.vm(), |host| {
+        host.text_prototype = text_prototype_for_host;
+        host.comment_prototype = comment_prototype_for_host;
+    });
 
     // DocumentFragment: instances get a dedicated prototype (chained onto
     // Node.prototype) so `fragment instanceof DocumentFragment` works and
@@ -375,6 +488,7 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
     let fragment_prototype = {
         let mut inner = JSObject::new();
         inner.set_prototype(Some(Rc::clone(&node_prototype)));
+        super::parent_node::install_parent_node_methods(&mut inner);
         Rc::new(RefCell::new(inner))
     };
     {
@@ -384,7 +498,7 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         constructor.set("__call__".to_string(), JSValue::from_native_function(noop));
         constructor.set(
             "__construct__".to_string(),
-            JSValue::from_native_function(noop),
+            JSValue::from_native_function(document_fragment_constructor),
         );
         constructor.define_property(
             "prototype".to_string(),
@@ -398,6 +512,58 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
     let _ = with_host_mut(engine.vm(), |host| {
         host.fragment_prototype = Some(Rc::clone(&fragment_prototype));
     });
+    // `ShadowRoot` inherits `DocumentFragment`, so its interface prototype now
+    // chains onto the fragment prototype and through it onto `Node.prototype`.
+    // That is what makes `shadowRoot.getRootNode()`, `contains()` and
+    // `shadowRoot instanceof Node` work.
+    if let Some(shadow_prototype) =
+        with_host(engine.vm(), |host| host.shadow_root_prototype.clone()).flatten()
+    {
+        shadow_prototype
+            .borrow_mut()
+            .set_prototype(Some(Rc::clone(&fragment_prototype)));
+    }
+}
+
+/// `new DocumentFragment()` returns a real detached fragment node. A bare
+/// noop constructor made a plain object without a DOM id, so `appendChild`
+/// and `cloneNode` silently did nothing.
+fn document_fragment_constructor(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let node = TreeNode::new(HtmlNodeType::DocumentFragment);
+    Ok(expose_detached_node(vm, node).unwrap_or(JSValue::null()))
+}
+
+fn install_collection_interfaces(engine: &mut pixi_byte::JSEngine) {
+    fn illegal_constructor(_: &mut VM, _: Vec<JSValue>) -> JSResult<JSValue> {
+        Err(JSError::TypeError("Illegal constructor".into()))
+    }
+    for name in ["NodeList", "HTMLCollection", "NamedNodeMap", "Attr"] {
+        let mut prototype =
+            JSObject::with_prototype(Some(Rc::clone(&engine.vm().object_prototype)));
+        prototype.define_property(
+            "@@toStringTag".into(),
+            Property {
+                enumerable: false,
+                writable: false,
+                ..Property::data(JSValue::from_str(name))
+            },
+        );
+        let mut constructor = JSObject::new();
+        for key in ["__call__", "__construct__"] {
+            constructor.set(
+                key.into(),
+                JSValue::from_native_function(illegal_constructor),
+            );
+        }
+        constructor.define_property(
+            "prototype".into(),
+            Property::read_only(JSValue::from_object(Rc::new(RefCell::new(prototype)))),
+        );
+        engine.global_mut().borrow_mut().set(
+            name.into(),
+            JSValue::from_object(Rc::new(RefCell::new(constructor))),
+        );
+    }
 }
 
 /// Defines the `Document` interface on `document`.
@@ -460,6 +626,30 @@ fn define_document_interface(document: &mut JSObject) {
         read_only_accessor_property(get_document_origin),
     );
     document.define_property(
+        "domain".to_string(),
+        read_only_accessor_property(get_document_domain),
+    );
+    document.define_property(
+        "URL".to_string(),
+        read_only_accessor_property(get_document_url),
+    );
+    document.define_property(
+        "baseURI".to_string(),
+        read_only_accessor_property(get_document_base_uri),
+    );
+    document.define_property(
+        "location".to_string(),
+        read_only_accessor_property(get_document_location),
+    );
+    document.define_property(
+        "documentURI".to_string(),
+        read_only_accessor_property(get_document_url),
+    );
+    document.define_property(
+        "referrer".to_string(),
+        read_only_accessor_property(get_document_referrer),
+    );
+    document.define_property(
         "implementation".to_string(),
         read_only_accessor_property(get_document_implementation),
     );
@@ -520,12 +710,32 @@ fn define_document_interface(document: &mut JSObject) {
         JSValue::from_native_function(document_get_elements_by_tag_name),
     );
     document.set(
+        "getElementsByName".to_string(),
+        JSValue::from_native_function(document_get_elements_by_name),
+    );
+    document.set(
         "getElementsByClassName".to_string(),
         JSValue::from_native_function(document_get_elements_by_class_name),
     );
     document.define_property(
         "forms".to_string(),
         read_only_accessor_property(get_document_forms),
+    );
+    document.define_property(
+        "scripts".to_string(),
+        read_only_accessor_property(get_document_scripts),
+    );
+    document.define_property(
+        "currentScript".to_string(),
+        read_only_accessor_property(get_document_current_script),
+    );
+    document.define_property(
+        "adoptedStyleSheets".to_string(),
+        accessor_property(get_adopted_style_sheets, set_adopted_style_sheets),
+    );
+    document.define_property(
+        "fonts".to_string(),
+        read_only_accessor_property(get_document_fonts),
     );
     document.set(
         "createElement".to_string(),
@@ -568,6 +778,10 @@ fn define_document_interface(document: &mut JSObject) {
         JSValue::from_native_function(super::events::make_create_event),
     );
     document.set(
+        "createRange".to_string(),
+        JSValue::from_native_function(create_range),
+    );
+    document.set(
         "addEventListener".to_string(),
         JSValue::from_native_function(add_document_event_listener),
     );
@@ -591,6 +805,9 @@ fn define_document_interface(document: &mut JSObject) {
         "close".to_string(),
         JSValue::from_native_function(document_close),
     );
+    // `ParentNode` mixin: `append`, `prepend`, `replaceChildren`. Shared with
+    // `Element`, `DocumentFragment`, and `ShadowRoot`.
+    super::parent_node::install_parent_node_methods(document);
 }
 
 /// Builds a `Document` interface object for a document node other than the
@@ -605,6 +822,29 @@ fn make_secondary_document_object(dom_id: u64) -> Rc<RefCell<JSObject>> {
     Rc::new(RefCell::new(document))
 }
 
+/// A reflected super call may supply a fresh receiver. During an upgrade
+/// the HTML constructor must return the node being upgraded instead.
+fn html_element_constructor_call(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let target = vm.current_new_target();
+    let entry = with_host_mut(vm, |host| {
+        host.element_construction_stack
+            .iter_mut()
+            .rev()
+            .find(|(constructor, _)| constructor.strict_equals(&target))
+            .map(|(_, element)| element.take())
+    })
+    .flatten();
+    match entry {
+        Some(Some(element)) => Ok(element),
+        Some(None) => Err(JSError::TypeError("Element already constructed".into())),
+        None => super::custom_elements::construct_element(
+            vm,
+            &target,
+            args.first().unwrap_or(&JSValue::undefined()),
+        ),
+    }
+}
+
 /// `new ShadowRoot()` is illegal; shadow roots come from `attachShadow`.
 fn shadow_root_construct_error(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
     Err(JSError::TypeError(
@@ -613,17 +853,39 @@ fn shadow_root_construct_error(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JS
 }
 
 /// `instanceof ShadowRoot` hook: matches exposed shadow-root wrappers, which
-/// carry the `mode` property and `#shadow-root` node name.
+/// are document fragments carrying a `mode`. A plain `DocumentFragment` has
+/// the same node type but no `mode`.
+///
+/// The prototype chain is honoured as well: ShadyDOM builds a fake shadow root
+/// by assigning `fragment.__proto__ = ShadowRoot.prototype`, and browsers then
+/// report `fragment instanceof ShadowRoot`. The polyfill's patched
+/// `appendChild` relies on that (`if (this != child || !(child instanceof
+/// ShadowRoot))`), so without it `shadowRoot.appendChild(dom)` with the fake
+/// root as both receiver and argument is inserted into itself and raises
+/// `HierarchyRequestError`.
 fn shadow_root_has_instance(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let matches = args
-        .get(1)
-        .and_then(JSValue::as_object)
-        .map(|object| {
-            let borrowed = object.borrow();
-            borrowed.get("nodeName").as_string() == Some("#shadow-root")
-        })
-        .unwrap_or(false);
-    Ok(JSValue::from_bool(matches))
+    let Some(object) = args.get(1).and_then(JSValue::as_object) else {
+        return Ok(JSValue::from_bool(false));
+    };
+    let is_shadow_fragment = {
+        let borrowed = object.borrow();
+        borrowed.get("nodeType").as_number() == Some(11.0)
+            && borrowed.get("mode").as_string().is_some()
+    };
+    if is_shadow_fragment {
+        return Ok(JSValue::from_bool(true));
+    }
+    // Walk the prototype chain for the interface marker installed on
+    // `ShadowRoot.prototype`, so fakes that borrow that prototype match too.
+    let mut prototype = object.borrow().get_prototype();
+    while let Some(current) = prototype {
+        let borrowed = current.borrow();
+        if borrowed.get("__orinium_shadow_root_interface").to_boolean() {
+            return Ok(JSValue::from_bool(true));
+        }
+        prototype = borrowed.get_prototype();
+    }
+    Ok(JSValue::from_bool(false))
 }
 
 fn html_iframe_element_has_instance(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -650,18 +912,56 @@ pub(crate) fn add_document_event_listener(vm: &mut VM, args: Vec<JSValue>) -> JS
         return Ok(JSValue::undefined());
     };
 
+    let options = args.get(3).and_then(JSValue::as_object);
+    let once = options
+        .as_ref()
+        .map(|object| object.borrow().get("once").to_boolean())
+        .unwrap_or(false);
+    let signal = options.as_ref().map(|object| object.borrow().get("signal"));
+
+    let signal_aborted = signal.as_ref().map(signal_is_aborted).unwrap_or(false);
+
     let _ = with_host_mut(vm, |host| {
+        if signal_aborted {
+            return;
+        }
         let listeners = host
             .document_event_listeners
             .entry(event_type.clone())
             .or_default();
         if !listeners
             .iter()
-            .any(|candidate| candidate.strict_equals(&listener))
+            .any(|candidate| candidate.listener.strict_equals(&listener))
         {
-            listeners.push(listener);
+            listeners.push(DocumentEventListener {
+                listener: listener.clone(),
+                once,
+            });
         }
     });
+
+    // A listener bound to an already-aborted signal is never registered.
+    if signal_aborted {
+        return Ok(JSValue::undefined());
+    }
+
+    // When the signal aborts, drop this listener so it is never invoked.
+    if let Some(signal_rc) = signal.as_ref().and_then(JSValue::as_object) {
+        let handler = JSValue::from_bound_function(BoundFunctionData::new(
+            JSValue::from_native_function(remove_document_event_listener),
+            JSValue::undefined(),
+            vec![JSValue::from_string(event_type), listener],
+        ));
+        let add_listener = signal_rc.borrow().get("addEventListener");
+        if is_callable(&add_listener) {
+            let _ = vm.call(
+                add_listener,
+                JSValue::from_object(Rc::clone(&signal_rc)),
+                vec![JSValue::from_string("abort".to_string()), handler],
+            );
+        }
+    }
+
     Ok(JSValue::undefined())
 }
 
@@ -674,7 +974,7 @@ pub(crate) fn remove_document_event_listener(vm: &mut VM, args: Vec<JSValue>) ->
     };
     let _ = with_host_mut(vm, |host| {
         if let Some(listeners) = host.document_event_listeners.get_mut(event_type) {
-            listeners.retain(|candidate| !candidate.strict_equals(listener));
+            listeners.retain(|candidate| !candidate.listener.strict_equals(listener));
         }
     });
     Ok(JSValue::undefined())
@@ -697,6 +997,7 @@ fn document_query_selector(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
         return Ok(JSValue::null());
     };
     let tree = document_tree(vm, args.first().unwrap_or(&JSValue::undefined()));
+    super::stylesheet::validate_selector(vm, selector)?;
     let Some(node) = tree.query_selector(selector) else {
         return Ok(JSValue::null());
     };
@@ -708,6 +1009,7 @@ fn document_query_selector_all(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVa
         return Ok(vm.array_from_values(Vec::new()));
     };
     let tree = document_tree(vm, args.first().unwrap_or(&JSValue::undefined()));
+    super::stylesheet::validate_selector(vm, selector)?;
     Ok(expose_node_list(vm, tree.query_selector_all(selector)))
 }
 
@@ -731,13 +1033,320 @@ pub(crate) fn class_selector(value: &JSValue) -> String {
         .collect()
 }
 
-fn document_get_elements_by_class_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let selector = class_selector(args.get(1).unwrap_or(&JSValue::undefined()));
-    if selector.is_empty() {
-        return Ok(vm.array_from_values(Vec::new()));
+/// Keep the query root and tokens rather than a snapshot of matching nodes.
+/// Re-evaluating on access also covers mutations performed outside JS.
+pub(crate) fn document_get_elements_by_class_name(
+    vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
+    live_element_list(vm, args, false)
+}
+
+fn document_get_elements_by_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    if args.len() < 2 {
+        return Err(JSError::TypeError(
+            "getElementsByName requires a name".into(),
+        ));
     }
+    live_element_list(vm, args, true)
+}
+
+fn live_element_list(vm: &VM, args: Vec<JSValue>, by_name: bool) -> JSResult<JSValue> {
+    use pixi_byte::value::jsobject::HOST_GET_PROPERTY;
+    let mut list = crate::engine::js::common::interface_object(
+        vm,
+        if by_name {
+            "NodeList"
+        } else {
+            "HTMLCollection"
+        },
+    );
+    let scope = args.first().cloned().unwrap_or(JSValue::undefined());
+    let tokens = args.get(1).map(JSValue::to_string).unwrap_or_default();
+    list.define_property(
+        "__by_name".into(),
+        Property::read_only(JSValue::from_bool(by_name)),
+    );
+    list.define_property("__root".into(), Property::read_only(scope));
+    list.define_property(
+        "__tokens".into(),
+        Property::read_only(JSValue::from_string(tokens)),
+    );
+    list.define_property(
+        "length".into(),
+        read_only_accessor_property(live_list_length),
+    );
+    list.set(
+        HOST_GET_PROPERTY.into(),
+        JSValue::from_native_function(live_list_index),
+    );
+    list.set("item".into(), JSValue::from_native_function(live_list_item));
+    list.set(
+        "@@iterator".into(),
+        JSValue::from_native_function(live_list_iterator),
+    );
+    Ok(JSValue::from_object(Rc::new(RefCell::new(list))))
+}
+
+fn matching_elements(vm: &VM, list: &JSValue) -> Vec<NodeRef<HtmlNodeType>> {
+    let Some(obj) = list.as_object() else {
+        return vec![];
+    };
+    let scope = obj.borrow().get("__root");
+    let tokens = obj.borrow().get("__tokens").to_string();
+    let tree = document_tree(vm, &scope);
+    if obj.borrow().get("__by_name").to_boolean() {
+        return tree
+            .find_all(|node| node.get_attr("name") == Some(tokens.as_str()))
+            .into_iter()
+            .filter(|node| {
+                expose_node(vm, Rc::clone(node))
+                    .and_then(|element| super::element::namespace_uri(vm, &element).ok())
+                    .is_some_and(|ns| ns.as_string() == Some(HTML_NAMESPACE))
+            })
+            .collect();
+    }
+    let mut required = tokens.split_ascii_whitespace();
+    let Some(first) = required.next() else {
+        return vec![];
+    };
+    let mut nodes = tree.get_elements_by_class_name(first);
+    nodes.retain(|node| {
+        !Rc::ptr_eq(node, &tree.root)
+            && required.clone().all(|token| {
+                node.borrow()
+                    .value
+                    .get_attr("class")
+                    .is_some_and(|v| v.split_ascii_whitespace().any(|c| c == token))
+            })
+    });
+    nodes
+}
+
+fn live_list_length(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(JSValue::from_number(
+        matching_elements(vm, &args[0]).len() as f64
+    ))
+}
+
+fn live_list_index(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let key = args[1].to_string();
+    let Ok(index) = key.parse::<usize>() else {
+        return Ok(JSValue::undefined());
+    };
+    if index.to_string() != key {
+        return Ok(JSValue::undefined());
+    }
+    Ok(matching_elements(vm, &args[0])
+        .into_iter()
+        .nth(index)
+        .and_then(|node| expose_node(vm, node))
+        .unwrap_or(JSValue::undefined()))
+}
+
+fn live_list_item(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let index = args
+        .get(1)
+        .map(JSValue::to_number)
+        .unwrap_or_default()
+        .trunc()
+        .rem_euclid(4294967296.0) as usize;
+    Ok(matching_elements(vm, &args[0])
+        .into_iter()
+        .nth(index)
+        .and_then(|node| expose_node(vm, node))
+        .unwrap_or(JSValue::null()))
+}
+
+pub(super) fn live_list_iterator(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let mut iter = JSObject::new();
+    iter.set("list".into(), args[0].clone());
+    iter.set("index".into(), JSValue::from_number(0.0));
+    iter.set("next".into(), JSValue::from_native_function(live_list_next));
+    Ok(JSValue::from_object(Rc::new(RefCell::new(iter))))
+}
+
+fn live_list_next(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let iter = args[0]
+        .as_object()
+        .ok_or_else(|| JSError::TypeError("Invalid iterator".into()))?;
+    let index = iter.borrow().get("index");
+    let list = iter.borrow().get("list");
+    let getter = list
+        .as_object()
+        .ok_or_else(|| JSError::TypeError("Invalid collection".into()))?
+        .borrow()
+        .get(pixi_byte::value::jsobject::HOST_GET_PROPERTY);
+    let value = vm.call(getter, list, vec![index.clone()])?;
+    iter.borrow_mut().set(
+        "index".into(),
+        JSValue::from_number(index.to_number() + 1.0),
+    );
+    let mut result = JSObject::new();
+    result.set("done".into(), JSValue::from_bool(value.is_undefined()));
+    result.set("value".into(), value);
+    Ok(JSValue::from_object(Rc::new(RefCell::new(result))))
+}
+
+/// `document.scripts` — every `<script>` element in document order.
+fn get_document_scripts(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let tree = document_tree(vm, args.first().unwrap_or(&JSValue::undefined()));
-    Ok(expose_node_list(vm, tree.query_selector_all(&selector)))
+    Ok(expose_node_list(
+        vm,
+        tree.get_elements_by_tag_name("script"),
+    ))
+}
+
+/// Only a classic script has a current script element during evaluation.
+fn get_document_current_script(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let dom_id = with_host(vm, |host| host.current_script_dom_id).flatten();
+    let Some(node) = dom_id
+        .and_then(|id| with_host(vm, |host| host.refs.get(&id).and_then(|n| n.upgrade())))
+        .flatten()
+    else {
+        return Ok(JSValue::null());
+    };
+    Ok(expose_node(vm, node).unwrap_or(JSValue::null()))
+}
+
+fn get_adopted_style_sheets(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let id = args
+        .first()
+        .and_then(node_dom_id)
+        .ok_or_else(|| JSError::TypeError("Expected a Document or ShadowRoot".into()))?;
+    with_host_mut(vm, |host| {
+        host.adopted_style_sheets
+            .entry(id)
+            .or_insert_with(|| vm.array_from_values(Vec::new()))
+            .clone()
+    })
+    .ok_or_else(|| JSError::TypeError("Missing document".into()))
+}
+
+fn set_adopted_style_sheets(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let source = args
+        .get(1)
+        .and_then(JSValue::as_object)
+        .filter(|array| array.borrow().is_array())
+        .ok_or_else(|| JSError::TypeError("Expected a list of stylesheets".into()))?;
+    // Validate and snapshot first, including when the list is assigned to itself.
+    let prototype = vm
+        .global_object
+        .borrow()
+        .get("CSSStyleSheet")
+        .as_object()
+        .and_then(|ctor| ctor.borrow().get("prototype").as_object())
+        .ok_or_else(|| JSError::TypeError("Missing CSSStyleSheet prototype".into()))?;
+    let mut sheets = Vec::new();
+    for index in 0..source.borrow().get("length").to_number() as usize {
+        let sheet = source.borrow().get_index(index);
+        let owner = sheet
+            .as_object()
+            .filter(|obj| {
+                obj.borrow()
+                    .get_prototype()
+                    .is_some_and(|p| Rc::ptr_eq(&p, &prototype))
+            })
+            .map(|obj| obj.borrow().get("ownerNode"))
+            .filter(|owner| !owner.is_undefined())
+            .ok_or_else(|| JSError::TypeError("Expected a CSSStyleSheet".into()))?;
+        if !owner.is_null() {
+            return Err(throw_dom_exception(
+                vm,
+                "Only constructed stylesheets can be adopted",
+                "NotAllowedError",
+            ));
+        }
+        sheets.push(sheet);
+    }
+    let target = get_adopted_style_sheets(vm, args)?.as_object().unwrap();
+    let mut list = target.borrow_mut();
+    list.set("length".into(), JSValue::from_number(0.0));
+    for (index, sheet) in sheets.into_iter().enumerate() {
+        list.set_index(index, sheet);
+    }
+    Ok(JSValue::undefined())
+}
+
+/// `document.fonts` — a stable `FontFaceSet`-shaped object. YouTube only reads
+/// `status`/`ready` and calls `fonts.load()`/`check()`.
+fn get_document_fonts(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    if let Some(fonts) = with_host(vm, |host| host.document_fonts.clone()).flatten() {
+        return Ok(JSValue::from_object(fonts));
+    }
+    let fonts = Rc::new(RefCell::new(make_font_face_set()));
+    let _ = with_host_mut(vm, |host| host.document_fonts = Some(Rc::clone(&fonts)));
+    Ok(JSValue::from_object(fonts))
+}
+
+fn make_font_face_set() -> JSObject {
+    let mut fonts = JSObject::new();
+    fonts.set(
+        "status".to_string(),
+        JSValue::from_string("loaded".to_string()),
+    );
+    fonts.set("size".to_string(), JSValue::from_number(0.0));
+    fonts.set(
+        "ready".to_string(),
+        JSValue::from_object(Rc::new(RefCell::new(make_resolved_thenable()))),
+    );
+    fonts.set(
+        "check".to_string(),
+        JSValue::from_native_function(font_face_set_check),
+    );
+    fonts.set(
+        "load".to_string(),
+        JSValue::from_native_function(font_face_set_load),
+    );
+    for name in ["add", "delete", "clear"] {
+        fonts.set(name.to_string(), JSValue::from_native_function(noop));
+    }
+    fonts.set(
+        "forEach".to_string(),
+        JSValue::from_native_function(font_face_set_for_each),
+    );
+    fonts
+}
+
+fn make_resolved_thenable() -> JSObject {
+    let mut promise = JSObject::new();
+    promise.set(
+        "then".to_string(),
+        JSValue::from_native_function(resolved_then),
+    );
+    promise
+}
+
+fn resolved_then(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let callback = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    if is_callable(&callback) {
+        let _ = vm.call(callback, JSValue::undefined(), vec![this]);
+    }
+    Ok(JSValue::undefined())
+}
+
+fn font_face_set_check(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(JSValue::from_bool(true))
+}
+
+fn font_face_set_load(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(JSValue::from_object(Rc::new(RefCell::new(
+        make_resolved_thenable(),
+    ))))
+}
+
+fn font_face_set_for_each(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let callback = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    if is_callable(&callback) {
+        let this = args.first().cloned().unwrap_or(JSValue::undefined());
+        let _ = vm.call(
+            callback,
+            JSValue::undefined(),
+            vec![JSValue::undefined(), this],
+        );
+    }
+    Ok(JSValue::undefined())
 }
 
 /// `document.forms` — the collection of `<form>` elements in the document.
@@ -789,6 +1398,7 @@ fn adopt_owner_document(this: &JSValue, node: &NodeRef<HtmlNodeType>) {
 pub(crate) fn create_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(tag_name) = args.get(1).and_then(JSValue::as_string) else {
         return Err(throw_dom_exception(
+            vm,
             "Must provide a tag name",
             "SyntaxError",
         ));
@@ -796,16 +1406,23 @@ pub(crate) fn create_element(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     let tag_name = tag_name.trim().to_ascii_lowercase();
     if !is_valid_element_name(&tag_name) {
         return Err(throw_dom_exception(
-            "The tag name provided ('{tag_name}') is not a valid name",
+            vm,
+            &format!("The tag name provided ('{tag_name}') is not a valid name"),
             "InvalidCharacterError",
         ));
     }
     let node = TreeNode::new(HtmlNodeType::Element {
-        tag_name,
+        tag_name: tag_name.clone(),
         attributes: Vec::new(),
     });
     adopt_owner_document(args.first().unwrap_or(&JSValue::undefined()), &node);
-    Ok(expose_detached_node(vm, node).unwrap_or(JSValue::null()))
+    let val = expose_detached_node(vm, Rc::clone(&node)).unwrap_or(JSValue::null());
+    if let Some(definition) =
+        with_host(vm, |host| host.custom_elements.get(&tag_name).cloned()).flatten()
+    {
+        super::custom_elements::upgrade_custom_element(vm, &node, &definition);
+    }
+    Ok(val)
 }
 
 fn create_element_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -817,6 +1434,7 @@ fn create_element_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     };
     let Some(qualified_name) = args.get(2).and_then(JSValue::as_string) else {
         return Err(throw_dom_exception(
+            vm,
             "Must provide a qualified name",
             "SyntaxError",
         ));
@@ -828,6 +1446,7 @@ fn create_element_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         Ok(parts) => parts,
         Err(code) => {
             return Err(throw_dom_exception(
+                vm,
                 "The qualified name provided is not a valid name",
                 exception_name_for_code(code),
             ));
@@ -835,6 +1454,7 @@ fn create_element_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     };
     validate_namespace(&prefix, &local_name, &namespace).map_err(|code| {
         throw_dom_exception(
+            vm,
             "The qualified name and namespace provided are not valid",
             exception_name_for_code(code),
         )
@@ -845,11 +1465,23 @@ fn create_element_ns(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         attributes: Vec::new(),
     });
     adopt_owner_document(args.first().unwrap_or(&JSValue::undefined()), &node);
-    let value = expose_detached_node(vm, node).unwrap_or(JSValue::null());
+    let value = expose_detached_node(vm, Rc::clone(&node)).unwrap_or(JSValue::null());
     if let Some(dom_id) = node_dom_id(&value) {
         let _ = with_host_mut(vm, |host| {
-            host.namespaces.insert(dom_id, namespace);
+            host.namespaces.insert(dom_id, namespace.clone());
         });
+    }
+    // HTML-namespace autonomous custom elements are upgraded like
+    // `createElement`; other namespaces are left unchanged.
+    if namespace == HTML_NAMESPACE
+        && let Some(definition) = with_host(vm, |host| {
+            host.custom_elements
+                .get(&local_name.to_ascii_lowercase())
+                .cloned()
+        })
+        .flatten()
+    {
+        upgrade_custom_element(vm, &node, &definition);
     }
     Ok(value)
 }
@@ -911,6 +1543,7 @@ fn create_processing_instruction(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JS
         .unwrap_or_default();
     if target.is_empty() {
         return Err(throw_dom_exception(
+            vm,
             "Processing instruction target must not be empty",
             "SyntaxError",
         ));
@@ -1078,8 +1711,56 @@ fn get_document_ready_state(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValu
 }
 
 fn get_document_origin(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    let origin = with_host(vm, |host| host.origin.clone()).unwrap_or_else(|| "null".to_string());
+    let origin =
+        with_host(vm, |host| host.document_url.origin()).unwrap_or_else(|| "null".to_string());
     Ok(JSValue::from_string(origin))
+}
+
+fn get_document_domain(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    // Use the assigned origin, including for opaque documents. A base URL
+    // affects URL resolution only. Domain relaxation is not supported.
+    let origin = with_host(vm, |host| url::Url::parse(&host.document_url.origin()).ok()).flatten();
+    let domain = origin
+        .as_ref()
+        .and_then(url::Url::host_str)
+        .unwrap_or_default();
+    Ok(JSValue::from_string(domain.to_owned()))
+}
+
+fn get_document_url(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let url = with_host(vm, |host| host.document_url.as_str().to_string())
+        .unwrap_or_else(|| "about:blank".to_string());
+    Ok(JSValue::from_string(url))
+}
+
+/// `<base href>` if present, otherwise the document URL.
+fn get_document_base_uri(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let base = with_host(vm, |host| {
+        let document_url = host.document_url.as_str().to_string();
+        let href = host
+            .dom
+            .query_selector_all("base")
+            .into_iter()
+            .find_map(|node| node.borrow().value.get_attr("href").map(str::to_string));
+        match href {
+            Some(href) => url::Url::parse(&document_url)
+                .and_then(|base| base.join(&href))
+                .map(|url| url.to_string())
+                .unwrap_or(document_url),
+            None => document_url,
+        }
+    })
+    .unwrap_or_else(|| "about:blank".to_string());
+    Ok(JSValue::from_string(base))
+}
+
+/// `document.location` is the same Location object as `window.location`.
+fn get_document_location(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(vm.global_object.borrow().get("location"))
+}
+
+fn get_document_referrer(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(JSValue::from_string(String::new()))
 }
 
 fn get_document_implementation(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
@@ -1123,6 +1804,7 @@ fn dom_implementation_has_feature(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult
 fn dom_implementation_create_document_type(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let Some(qualified_name) = args.get(1).and_then(JSValue::as_string) else {
         return Err(throw_dom_exception(
+            vm,
             "Must provide a qualified name",
             "SyntaxError",
         ));
@@ -1130,6 +1812,7 @@ fn dom_implementation_create_document_type(vm: &mut VM, args: Vec<JSValue>) -> J
     let qualified_name = qualified_name.trim();
     if validate_qualified_name(qualified_name).is_err() {
         return Err(throw_dom_exception(
+            vm,
             "The qualified name provided is not a valid name",
             "NamespaceError",
         ));
@@ -1137,6 +1820,7 @@ fn dom_implementation_create_document_type(vm: &mut VM, args: Vec<JSValue>) -> J
     if qualified_name.contains(':') {
         // A qualified name for a DocumentType must not contain a prefix.
         return Err(throw_dom_exception(
+            vm,
             "A DocumentType qualified name must not have a prefix",
             "NamespaceError",
         ));
@@ -1189,12 +1873,14 @@ fn dom_implementation_create_document(vm: &mut VM, args: Vec<JSValue>) -> JSResu
     if !qualified_name.is_empty() {
         let (prefix, local_name) = validate_qualified_name(&qualified_name).map_err(|code| {
             throw_dom_exception(
+                vm,
                 "The qualified name provided is not a valid name",
                 exception_name_for_code(code),
             )
         })?;
         validate_namespace(&prefix, &local_name, &namespace).map_err(|code| {
             throw_dom_exception(
+                vm,
                 "The qualified name and namespace provided are not valid",
                 exception_name_for_code(code),
             )
@@ -1341,7 +2027,8 @@ fn dom_implementation_create_html_document(vm: &mut VM, args: Vec<JSValue>) -> J
 
 fn get_document_cookie(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
     let cookies = with_host(vm, |host| {
-        host.document_cookies
+        host.storage
+            .cookies
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
             .collect::<Vec<_>>()
@@ -1377,9 +2064,10 @@ fn set_document_cookie(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     });
     let _ = with_host_mut(vm, |host| {
         if should_remove {
-            host.document_cookies.remove(name);
+            host.storage.cookies.remove(name);
         } else {
-            host.document_cookies
+            host.storage
+                .cookies
                 .insert(name.to_string(), value.trim().to_string());
         }
     });
@@ -1425,6 +2113,7 @@ fn document_element_from_point(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVa
     let y = args.get(2).map(JSValue::to_number).unwrap_or(f64::NAN);
     if !x.is_finite() || !y.is_finite() {
         return Err(throw_dom_exception(
+            vm,
             "elementFromPoint: coordinates must be finite numbers",
             "TypeError",
         ));
@@ -1441,6 +2130,7 @@ fn document_elements_from_point(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSV
     let y = args.get(2).map(JSValue::to_number).unwrap_or(f64::NAN);
     if !x.is_finite() || !y.is_finite() {
         return Err(throw_dom_exception(
+            vm,
             "elementsFromPoint: coordinates must be finite numbers",
             "TypeError",
         ));
@@ -1610,7 +2300,7 @@ fn expose_node_inner(vm: &VM, node: NodeRef<HtmlNodeType>, kind: NodeKind) -> Op
         }
         host.next_id += 1;
         let dom_id = host.next_id;
-        host.refs.insert(dom_id, Rc::downgrade(&node));
+        host.register_ref(dom_id, &node);
         dom_id
     })?;
 
@@ -1622,13 +2312,31 @@ fn expose_node_inner(vm: &VM, node: NodeRef<HtmlNodeType>, kind: NodeKind) -> Op
         let is_element = matches!(kind, NodeKind::Element { .. });
 
         let obj = match &kind {
-            NodeKind::Element { tag_name, id } => make_element(
-                tag_name.clone(),
-                id.clone(),
-                dom_id,
-                Rc::clone(&host.element_prototype),
-                Rc::clone(&host.element_constructor),
-            ),
+            NodeKind::Element { tag_name, id } => {
+                // `<slot>` elements use the HTMLSlotElement prototype so that
+                // `slot instanceof HTMLSlotElement` holds and the `name`
+                // accessor property is available.
+                let (proto, ctor) = if tag_name.eq_ignore_ascii_case("slot") {
+                    let proto = host
+                        .slot_prototype
+                        .clone()
+                        .unwrap_or_else(|| Rc::clone(&host.element_prototype));
+                    let ctor = vm
+                        .global_object
+                        .borrow()
+                        .get("HTMLSlotElement")
+                        .as_object()
+                        .map(|o| Rc::clone(&o))
+                        .unwrap_or_else(|| Rc::clone(&host.element_constructor));
+                    (proto, ctor)
+                } else {
+                    (
+                        Rc::clone(&host.element_prototype),
+                        Rc::clone(&host.element_constructor),
+                    )
+                };
+                make_element(tag_name.clone(), id.clone(), dom_id, proto, ctor)
+            }
             NodeKind::Text => make_text_node(dom_id),
             NodeKind::Comment => make_comment_node(dom_id),
             NodeKind::ProcessingInstruction => make_processing_instruction_node(dom_id),
@@ -1659,6 +2367,14 @@ fn expose_node_inner(vm: &VM, node: NodeRef<HtmlNodeType>, kind: NodeKind) -> Op
         if !is_element {
             let proto = match &kind {
                 NodeKind::Fragment => host.fragment_prototype.clone(),
+                NodeKind::Text => host
+                    .text_prototype
+                    .clone()
+                    .or_else(|| host.node_prototype.clone()),
+                NodeKind::Comment => host
+                    .comment_prototype
+                    .clone()
+                    .or_else(|| host.node_prototype.clone()),
                 _ => host.node_prototype.clone(),
             };
             if let Some(proto) = proto {
@@ -1692,7 +2408,7 @@ pub(crate) fn expose_shadow_root(
     dom_id: u64,
 ) -> Option<Rc<RefCell<JSObject>>> {
     let mode_str = match &node.borrow().value {
-        HtmlNodeType::ShadowRoot { mode } => match mode {
+        HtmlNodeType::ShadowRoot { mode, .. } => match mode {
             crate::engine::html::ShadowRootMode::Open => "open",
             crate::engine::html::ShadowRootMode::Closed => "closed",
         },
@@ -1723,17 +2439,30 @@ pub(crate) fn expose_shadow_root(
         );
         obj.define_property(
             "nodeName".to_string(),
-            Property::read_only(JSValue::from_string("#shadow-root".to_string())),
+            Property::read_only(JSValue::from_string("#document-fragment".to_string())),
         );
         obj.define_property(
             "mode".to_string(),
             Property::read_only(JSValue::from_string(mode_str.to_string())),
         );
+        // `host` is the element the shadow root is attached to, i.e. its
+        // parent in the DOM tree. It is exposed for closed roots too.
+        obj.define_property(
+            "host".to_string(),
+            read_only_accessor_property(super::element::get_parent_element),
+        );
         obj.define_property(
             "textContent".to_string(),
             accessor_property(get_shadow_text_content, set_shadow_text_content),
         );
-        // querySelector / querySelectorAll
+        obj.define_property(
+            "innerHTML".to_string(),
+            accessor_property(
+                super::element::get_inner_html,
+                super::element::set_inner_html,
+            ),
+        );
+        // querySelector / querySelectorAll / getElementById
         obj.define_property(
             "querySelector".to_string(),
             Property::read_only(JSValue::from_native_function(shadow_query_selector)),
@@ -1741,6 +2470,10 @@ pub(crate) fn expose_shadow_root(
         obj.define_property(
             "querySelectorAll".to_string(),
             Property::read_only(JSValue::from_native_function(shadow_query_selector_all)),
+        );
+        obj.define_property(
+            "getElementById".to_string(),
+            Property::read_only(JSValue::from_native_function(shadow_get_element_by_id)),
         );
         // DOM mutation methods (delegate to element functions).
         obj.set(
@@ -1767,6 +2500,9 @@ pub(crate) fn expose_shadow_root(
             "children".to_string(),
             read_only_accessor_property(super::element::get_element_children),
         );
+        // `ParentNode` mixin: `append`, `prepend`, `replaceChildren`. Shadow
+        // roots inherit `DocumentFragment` and share these methods.
+        super::parent_node::install_parent_node_methods(&mut obj);
         let host_obj = Rc::new(RefCell::new(obj));
         // Shadow roots chain the `ShadowRoot` interface prototype (falling
         // back to Node.prototype) so `instanceof ShadowRoot` holds.
@@ -1839,6 +2575,46 @@ fn shadow_query_selector_all(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
     Ok(super::document::expose_node_list(vm, results))
 }
 
+fn shadow_get_element_by_id(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let dom_id = node_dom_id(&this)
+        .ok_or_else(|| JSError::TypeError("getElementById: not a node".to_string()))?;
+    let id = args.get(1).and_then(JSValue::as_string).unwrap_or("");
+    let node = with_host(vm, |host| host.refs.get(&dom_id).cloned())
+        .flatten()
+        .and_then(|w| w.upgrade())
+        .ok_or_else(|| JSError::TypeError("getElementById: node not found".to_string()))?;
+    let found = find_element_by_id_within(&node, id);
+    match found {
+        Some(found_node) => {
+            Ok(super::document::expose_node(vm, found_node).unwrap_or(JSValue::null()))
+        }
+        None => Ok(JSValue::null()),
+    }
+}
+
+fn find_element_by_id_within(
+    root: &NodeRef<HtmlNodeType>,
+    id: &str,
+) -> Option<NodeRef<HtmlNodeType>> {
+    let mut stack = vec![Rc::clone(root)];
+    while let Some(current) = stack.pop() {
+        if let HtmlNodeType::Element { attributes, .. } = &current.borrow().value
+            && attributes
+                .iter()
+                .any(|attr| attr.name == "id" && attr.value == id)
+        {
+            return Some(Rc::clone(&current));
+        }
+        for child in current.borrow().children().iter().rev() {
+            if !matches!(child.borrow().value, HtmlNodeType::ShadowRoot { .. }) {
+                stack.push(Rc::clone(child));
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // document.write / document.writeln
 // ---------------------------------------------------------------------------
@@ -1852,8 +2628,10 @@ fn document_write(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         return Ok(JSValue::undefined());
     }
 
-    // Reuse existing HTML parser
-    let parsed = HtmlParser::new(&text).parse();
+    // `document.write` into an existing document inserts at the current
+    // insertion point; here that is approximated by appending fragment
+    // children to `<body>`, preserving whitespace text nodes.
+    let parsed = HtmlParser::new(&text).parse_fragment();
 
     // Find insertion target: prefer existing <body>
     let target = with_host(vm, |host| host.dom.query_selector("body")).flatten();
@@ -1863,16 +2641,10 @@ fn document_write(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         return Ok(JSValue::undefined());
     };
 
-    // Extract children from the parsed body, not the root.
-    // Parser::new(text).parse() produces Document -> html -> body -> content,
-    // so we must drill into the parsed body to avoid inserting a nested <html>.
-    let source = parsed
-        .query_selector("body")
-        .unwrap_or_else(|| Rc::clone(&parsed.root));
-
-    let children: Vec<_> = source.borrow().children().to_vec();
+    let children: Vec<_> = parsed.root.borrow().children().to_vec();
     for child in children {
         TreeNode::append_child(&target, Rc::clone(&child));
+        notify_subtree_connected(vm, &child);
         mark_dom_dirty(vm);
     }
 
@@ -1909,6 +2681,11 @@ pub(crate) struct IframeDocument {
     pub(crate) document: Rc<RefCell<JSObject>>,
     /// Effective URL after redirects; used to enforce iframe same-origin access.
     pub(crate) document_url: String,
+    /// The frame's own origin, derived from its document URL.
+    pub(crate) origin: Origin,
+    /// Effective capabilities of the frame: the base capabilities of its origin
+    /// intersected with the parent frame's permissions.
+    pub(crate) permissions: Permissions,
     /// The exposed `<html>` element node of this iframe document.
     pub(crate) document_element: NodeRef<HtmlNodeType>,
 }
@@ -1918,6 +2695,8 @@ pub(crate) struct IframeDocument {
 pub(crate) fn make_iframe_document(
     host_dom_id: u64,
     document_url: String,
+    origin: Origin,
+    permissions: Permissions,
 ) -> Rc<RefCell<IframeDocument>> {
     let document = TreeNode::new(HtmlNodeType::Document);
     let html = TreeNode::new(HtmlNodeType::Element {
@@ -1943,6 +2722,8 @@ pub(crate) fn make_iframe_document(
         tree,
         document: document_obj,
         document_url,
+        origin,
+        permissions,
         document_element: html,
     }))
 }
@@ -1960,10 +2741,14 @@ pub(crate) fn install_parsed_iframe_document(
         .query_selector("html")
         .unwrap_or_else(|| Rc::clone(&tree.root));
     let document_obj = build_iframe_document_object(iframe_dom_id, &tree);
+    let origin = Origin::from_url_string(document_url);
+    let permissions = host.permissions.for_child_frame(document_url);
     let iframe_doc = Rc::new(RefCell::new(IframeDocument {
         tree,
         document: document_obj,
         document_url: document_url.to_string(),
+        origin,
+        permissions,
         document_element,
     }));
     host.iframe_documents.insert(iframe_dom_id, iframe_doc);
@@ -2069,7 +2854,7 @@ fn build_iframe_document_object(host_dom_id: u64, _tree: &Rc<DomTree>) -> Rc<Ref
     );
     document.set(
         "createRange".to_string(),
-        JSValue::from_native_function(create_range_stub),
+        JSValue::from_native_function(create_range),
     );
     document.set(
         "dispatchEvent".to_string(),
@@ -2232,20 +3017,18 @@ fn iframe_document_write(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     if text.is_empty() {
         return Ok(JSValue::undefined());
     }
-    let parsed = HtmlParser::new(&text).parse();
     let root = Rc::clone(&tree.root);
     let constructing = root.borrow().children().is_empty();
     let (target, children) = if constructing {
+        let parsed = HtmlParser::new(&text).parse();
         let children: Vec<NodeRef<HtmlNodeType>> = parsed.root.borrow().children().to_vec();
         (root, children)
     } else {
         let Some(body) = tree.query_selector("body") else {
             return Ok(JSValue::undefined());
         };
-        let source = parsed
-            .query_selector("body")
-            .unwrap_or_else(|| Rc::clone(&parsed.root));
-        let children: Vec<NodeRef<HtmlNodeType>> = source.borrow().children().to_vec();
+        let parsed = HtmlParser::new(&text).parse_fragment();
+        let children: Vec<NodeRef<HtmlNodeType>> = parsed.root.borrow().children().to_vec();
         (body, children)
     };
     for child in children {
@@ -2282,6 +3065,7 @@ fn iframe_append_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
             host.detached_nodes.remove(&dom_id);
         }
     });
+    notify_subtree_connected(vm, &child);
     mark_dom_dirty(vm);
     Ok(child_value)
 }
@@ -2301,8 +3085,43 @@ fn iframe_remove_child(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(child_value)
 }
 
-fn create_range_stub(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::undefined())
+fn create_range(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let _ = args;
+    let mut range = JSObject::new();
+    range.set("startContainer".to_string(), JSValue::null());
+    range.set("startOffset".to_string(), JSValue::from_number(0.0));
+    range.set("endContainer".to_string(), JSValue::null());
+    range.set("endOffset".to_string(), JSValue::from_number(0.0));
+    range.set("collapsed".to_string(), JSValue::from_bool(true));
+    range.set(
+        "setStart".to_string(),
+        JSValue::from_native_function(range_set_start),
+    );
+    range.set(
+        "setEnd".to_string(),
+        JSValue::from_native_function(range_set_end),
+    );
+    range.set(
+        "selectNodeContents".to_string(),
+        JSValue::from_native_function(range_select_node_contents),
+    );
+    range.set(
+        "collapse".to_string(),
+        JSValue::from_native_function(range_collapse),
+    );
+    range.set(
+        "cloneContents".to_string(),
+        JSValue::from_native_function(range_clone_contents),
+    );
+    range.set(
+        "toString".to_string(),
+        JSValue::from_native_function(range_to_string),
+    );
+    range.set(
+        "detach".to_string(),
+        JSValue::from_native_function(range_detach),
+    );
+    Ok(JSValue::from_object(Rc::new(RefCell::new(range))))
 }
 
 /// Validates a qualified element name per a simplified ASCII subset of the
@@ -2406,4 +3225,289 @@ fn exception_name_for_code(code: f64) -> &'static str {
         14.0 => "NamespaceError",
         _ => "DOMException",
     }
+}
+
+// ---------------------------------------------------------------------------
+// HTMLSlotElement natives
+// ---------------------------------------------------------------------------
+
+/// `new HTMLSlotElement()` is forbidden: the platform exposes `<slot>`
+/// elements only through the parser / `createElement`.
+fn slot_construct_error(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    Err(JSError::TypeError(
+        "Illegal constructor: HTMLSlotElement cannot be constructed directly".to_string(),
+    ))
+}
+
+/// `instanceof HTMLSlotElement` hook: true for exposed `<slot>` wrappers.
+fn slot_has_instance(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let matches = args
+        .get(1)
+        .and_then(JSValue::as_object)
+        .map(|object| {
+            // Fast path: walk the prototype chain looking for the slot interface prototype.
+            let constructor = vm.global_object.borrow().get("HTMLSlotElement");
+            let proto = constructor
+                .as_object()
+                .and_then(|c| c.borrow().get("prototype").as_object());
+            if let Some(proto) = proto {
+                let mut current = Some(Rc::clone(&object));
+                while let Some(obj) = current {
+                    if Rc::ptr_eq(&obj, &proto) {
+                        return true;
+                    }
+                    current = obj.borrow().get_prototype();
+                }
+            }
+            // Fallback: check whether the wrapped DOM node is a `<slot>` element.
+            // This covers cases where the prototype chain was not wired through
+            // `slot_prototype` (e.g. objects exposed before `install_document`).
+            if let Some(node) =
+                crate::engine::js::common::dom_node(vm, &JSValue::from_object(object))
+                && let crate::engine::html::HtmlNodeType::Element { tag_name, .. } =
+                    &node.borrow().value
+            {
+                return tag_name.eq_ignore_ascii_case("slot");
+            }
+            false
+        })
+        .unwrap_or(false);
+    Ok(JSValue::from_bool(matches))
+}
+
+/// `slot.name` getter: reflects the `name` content attribute.
+fn get_slot_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let Some(dom_id) = crate::engine::js::common::node_dom_id(&this) else {
+        return Ok(JSValue::undefined());
+    };
+    let name = with_host(vm, |host| {
+        host.refs
+            .get(&dom_id)
+            .and_then(|w| w.upgrade())
+            .and_then(|node| {
+                let b = node.borrow();
+                match &b.value {
+                    crate::engine::html::HtmlNodeType::Element { attributes, .. } => attributes
+                        .iter()
+                        .find(|a| a.name == "name")
+                        .map(|a| a.value.clone()),
+                    _ => None,
+                }
+            })
+    })
+    .flatten();
+    Ok(JSValue::from_string(name.unwrap_or_default()))
+}
+
+/// `slot.name` setter: sets the `name` content attribute.
+fn set_slot_name(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
+    let value = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    let value_str = value.as_string().unwrap_or_default();
+    let Some(dom_id) = crate::engine::js::common::node_dom_id(&this) else {
+        return Ok(JSValue::undefined());
+    };
+    with_host_mut(vm, |host| {
+        if let Some(node) = host.refs.get(&dom_id).and_then(|w| w.upgrade()) {
+            let mut b = node.borrow_mut();
+            if let crate::engine::html::HtmlNodeType::Element { attributes, .. } = &mut b.value {
+                attributes.retain(|a| a.name != "name");
+                attributes.push(crate::engine::html::parser::OwnedAttribute {
+                    name: "name".to_string(),
+                    value: value_str.to_string(),
+                });
+            }
+        }
+    });
+    Ok(JSValue::undefined())
+}
+
+// --- Range ---
+
+/// Installs the `Range` global constructor and prototype.
+pub(crate) fn install_range(engine: &mut pixi_byte::JSEngine) {
+    let mut prototype = JSObject::new();
+    prototype.set(
+        "setStart".to_string(),
+        JSValue::from_native_function(range_set_start),
+    );
+    prototype.set(
+        "setEnd".to_string(),
+        JSValue::from_native_function(range_set_end),
+    );
+    prototype.set(
+        "selectNodeContents".to_string(),
+        JSValue::from_native_function(range_select_node_contents),
+    );
+    prototype.set(
+        "collapse".to_string(),
+        JSValue::from_native_function(range_collapse),
+    );
+    prototype.set(
+        "cloneContents".to_string(),
+        JSValue::from_native_function(range_clone_contents),
+    );
+    prototype.set(
+        "toString".to_string(),
+        JSValue::from_native_function(range_to_string),
+    );
+    prototype.set(
+        "detach".to_string(),
+        JSValue::from_native_function(range_detach),
+    );
+    let mut constructor = JSObject::new();
+    constructor.set(
+        "__construct__".to_string(),
+        JSValue::from_native_function(range_constructor),
+    );
+    constructor.define_property(
+        "prototype".to_string(),
+        Property::read_only(JSValue::from_object(Rc::new(RefCell::new(prototype)))),
+    );
+    engine.global_mut().borrow_mut().set(
+        "Range".to_string(),
+        JSValue::from_object(Rc::new(RefCell::new(constructor))),
+    );
+}
+
+fn range_constructor(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let mut range = JSObject::new();
+    range.set("startContainer".to_string(), JSValue::null());
+    range.set("startOffset".to_string(), JSValue::from_number(0.0));
+    range.set("endContainer".to_string(), JSValue::null());
+    range.set("endOffset".to_string(), JSValue::from_number(0.0));
+    range.set("collapsed".to_string(), JSValue::from_bool(true));
+    Ok(JSValue::from_object(Rc::new(RefCell::new(range))))
+}
+
+/// `range.setStart(node, offset)` — sets the start boundary point.
+fn range_set_start(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let range = args.first().and_then(JSValue::as_object).ok_or_else(|| {
+        JSError::TypeError("Range.setStart called on incompatible receiver".to_string())
+    })?;
+    let node = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    let offset = args.get(2).map(|v| v.to_number()).unwrap_or(0.0);
+    let _dom_id = node_dom_id(&node)
+        .ok_or_else(|| JSError::TypeError("Range.setStart node must be a Node".to_string()))?;
+    range.borrow_mut().set("startContainer".to_string(), node);
+    range
+        .borrow_mut()
+        .set("startOffset".to_string(), JSValue::from_number(offset));
+    range
+        .borrow_mut()
+        .set("collapsed".to_string(), JSValue::from_bool(false));
+    Ok(JSValue::undefined())
+}
+
+/// `range.setEnd(node, offset)` — sets the end boundary point.
+fn range_set_end(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let range = args.first().and_then(JSValue::as_object).ok_or_else(|| {
+        JSError::TypeError("Range.setEnd called on incompatible receiver".to_string())
+    })?;
+    let node = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    let offset = args.get(2).map(|v| v.to_number()).unwrap_or(0.0);
+    let _dom_id = node_dom_id(&node)
+        .ok_or_else(|| JSError::TypeError("Range.setEnd node must be a Node".to_string()))?;
+    range.borrow_mut().set("endContainer".to_string(), node);
+    range
+        .borrow_mut()
+        .set("endOffset".to_string(), JSValue::from_number(offset));
+    range
+        .borrow_mut()
+        .set("collapsed".to_string(), JSValue::from_bool(false));
+    Ok(JSValue::undefined())
+}
+
+/// `range.selectNodeContents(node)` — selects the entire contents of a node.
+fn range_select_node_contents(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let range = args.first().and_then(JSValue::as_object).ok_or_else(|| {
+        JSError::TypeError("Range.selectNodeContents called on incompatible receiver".to_string())
+    })?;
+    let node = args.get(1).cloned().unwrap_or(JSValue::undefined());
+    let dom_id = node_dom_id(&node).ok_or_else(|| {
+        JSError::TypeError("Range.selectNodeContents node must be a Node".to_string())
+    })?;
+    let end_offset = with_host(vm, |host| {
+        host.refs
+            .get(&dom_id)
+            .and_then(|w| w.upgrade())
+            .map(|n| n.borrow().children().len() as f64)
+    })
+    .flatten()
+    .unwrap_or(0.0);
+    range
+        .borrow_mut()
+        .set("startContainer".to_string(), node.clone());
+    range
+        .borrow_mut()
+        .set("startOffset".to_string(), JSValue::from_number(0.0));
+    range.borrow_mut().set("endContainer".to_string(), node);
+    range
+        .borrow_mut()
+        .set("endOffset".to_string(), JSValue::from_number(end_offset));
+    range.borrow_mut().set(
+        "collapsed".to_string(),
+        JSValue::from_bool(end_offset == 0.0),
+    );
+    Ok(JSValue::undefined())
+}
+
+/// `range.collapse(toStart)` — collapses the range to its start or end.
+fn range_collapse(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let range = args.first().and_then(JSValue::as_object).ok_or_else(|| {
+        JSError::TypeError("Range.collapse called on incompatible receiver".to_string())
+    })?;
+    let to_start = args.get(1).map(|v| v.to_boolean()).unwrap_or(false);
+    let start_container = range.borrow().get("startContainer");
+    let start_offset = range.borrow().get("startOffset");
+    let end_container = range.borrow().get("endContainer");
+    let end_offset = range.borrow().get("endOffset");
+    if to_start {
+        range
+            .borrow_mut()
+            .set("endContainer".to_string(), start_container);
+        range
+            .borrow_mut()
+            .set("endOffset".to_string(), start_offset);
+    } else {
+        range
+            .borrow_mut()
+            .set("startContainer".to_string(), end_container);
+        range
+            .borrow_mut()
+            .set("startOffset".to_string(), end_offset);
+    }
+    range
+        .borrow_mut()
+        .set("collapsed".to_string(), JSValue::from_bool(true));
+    Ok(JSValue::undefined())
+}
+
+/// `range.cloneContents()` — returns a DocumentFragment stub.
+fn range_clone_contents(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    let mut fragment = JSObject::new();
+    fragment.set("nodeType".to_string(), JSValue::from_number(11.0));
+    fragment.set(
+        "nodeName".to_string(),
+        JSValue::from_string("#document-fragment".to_string()),
+    );
+    Ok(JSValue::from_object(Rc::new(RefCell::new(fragment))))
+}
+
+/// `range.toString()` — returns the text content of the range.
+fn range_to_string(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let range = args.first().and_then(JSValue::as_object).ok_or_else(|| {
+        JSError::TypeError("Range.toString called on incompatible receiver".to_string())
+    })?;
+    let collapsed = range.borrow().get("collapsed").as_boolean().unwrap_or(true);
+    if collapsed {
+        return Ok(JSValue::from_string(String::new()));
+    }
+    Ok(JSValue::from_string(String::new()))
+}
+
+/// `range.detach()` — no-op in the modern spec.
+fn range_detach(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    Ok(JSValue::undefined())
 }

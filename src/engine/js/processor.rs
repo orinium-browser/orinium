@@ -16,30 +16,78 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 use super::{
-    IframeContentSnapshot, JsDevToolsRequest, JsDynamicImageRequest, JsDynamicScriptRequest,
-    JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse, JsIframeFetchRequest, JsLayoutMetrics,
-    JsRuntime,
+    ChannelModuleFetcher, IframeContentSnapshot, JsDevToolsRequest, JsDynamicImageRequest,
+    JsDynamicScriptRequest, JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse,
+    JsIframeFetchRequest, JsLayoutMetrics, JsModuleFetchRequest, JsRuntime, JsTraceBatch,
 };
 use crate::engine::layouter::dom_snapshot::DomSnapshot;
+use crate::engine::permissions::Permissions;
 
 /// What the background JS thread should do next.
 #[derive(Debug)]
 pub enum JsTask {
     /// Set the URL exposed through `document` and related browser APIs.
-    SetDocumentUrl { url: String },
-    /// Set the serialized origin exposed through `window`/`location`/`document`.
-    SetOrigin { origin: String },
+    SetDocumentUrl {
+        url: String,
+    },
+    /// Install the effective capabilities of the top-level document, inherited
+    /// by any child frame.
+    SetPermissions {
+        permissions: Permissions,
+    },
     /// Update CSS-pixel dimensions exposed through the Window API.
-    SetViewport { width: f32, height: f32 },
+    SetViewport {
+        width: f32,
+        height: f32,
+    },
     /// Update the language preferences exposed through `navigator`.
-    SetLanguage { language: String },
+    SetLanguage {
+        language: String,
+    },
     /// Replace DOM geometry and computed styles exposed by measurement APIs.
+    ///
+    /// Either half may be omitted when it is unchanged since the previous
+    /// update; the JS runtime then keeps the map it already has. A frame that
+    /// only scrolled still needs fresh geometry but not fresh computed styles.
     SetLayoutMetrics {
-        metrics: HashMap<u64, JsLayoutMetrics>,
-        computed_styles: HashMap<u64, Vec<(String, String)>>,
+        metrics: Option<HashMap<u64, JsLayoutMetrics>>,
+        computed_styles: Option<HashMap<u64, Vec<(String, String)>>>,
+        /// Whether to run the post-layout observer stage after applying the
+        /// snapshot. False for the final geometry publish after the automatic
+        /// re-pass budget is spent.
+        evaluate_observers: bool,
     },
     /// Execute a classic (blocking or deferred) script.
-    RunScript { source: String },
+    RunScript {
+        source: String,
+        /// Human-readable source label shown in DevTools (e.g. script URL).
+        label: Option<String>,
+    },
+    /// Execute an ES module script whose source the UI already fetched.
+    /// Dependencies still go through the module fetcher.
+    RunModuleScript {
+        url: String,
+        source: String,
+    },
+    RunElementScript {
+        source: String,
+        label: Option<String>,
+        node_id: Option<u64>,
+    },
+    RegisterImportMap {
+        source: String,
+        base: url::Url,
+    },
+    /// Prepare the module graph on the JS thread, sharing the page's fetch pipeline.
+    LoadModule {
+        source: crate::engine::html::parser::ClassicScriptSource,
+        base: url::Url,
+        node_id: Option<u64>,
+        deferred: Option<usize>,
+    },
+    EvaluateModule {
+        index: usize,
+    },
     /// Dispatch `DOMContentLoaded` to document listeners.
     DispatchDomContentLoaded,
     /// Dispatch the window `load` event (fires `window.onload`).
@@ -47,17 +95,38 @@ pub enum JsTask {
     /// Run timer callbacks whose deadlines have elapsed (coalescable).
     RunTimers,
     /// Dispatch a click on the element with the given JS-facing dom id.
-    Click { dom_id: u64 },
+    Click {
+        dom_id: u64,
+    },
     /// Dispatch a `scroll` event on the element with the given JS-facing dom id.
-    Scroll { dom_id: u64 },
+    Scroll {
+        dom_id: u64,
+    },
     /// Dispatch an event on the element with the given JS-facing dom id.
-    DispatchElementEvent { dom_id: u64, event_type: String },
+    DispatchElementEvent {
+        dom_id: u64,
+        event_type: String,
+    },
+    /// Complete image requests after fetching and decoding their resource.
+    FinishImage {
+        source: String,
+        success: bool,
+    },
     /// Resolve a pending JavaScript `fetch()` with a network response.
-    ResolveFetch { id: u64, response: JsFetchResponse },
+    ResolveFetch {
+        id: u64,
+        response: JsFetchResponse,
+    },
     /// Reject a pending JavaScript `fetch()` after a network failure.
-    RejectFetch { id: u64, reason: String },
+    RejectFetch {
+        id: u64,
+        reason: String,
+    },
     /// Settle a pending DevTools inspection request with its JSON envelope.
-    ResolveDevTools { id: u64, result: String },
+    ResolveDevTools {
+        id: u64,
+        result: String,
+    },
     /// Parse fetched iframe HTML and install it as the host element's
     /// `contentDocument`, recording the effective URL, then fire its `load` event.
     ResolveIframe {
@@ -67,9 +136,24 @@ pub enum JsTask {
     },
     /// Mark an iframe load as failed so later `contentDocument` accesses do not
     /// keep re-queuing a fetch.
-    RejectIframe { dom_id: u64 },
+    RejectIframe {
+        dom_id: u64,
+    },
+    /// Start or stop JavaScript execution tracing.
+    SetTracing {
+        enabled: bool,
+    },
+    /// Clear the buffered JavaScript execution trace.
+    ClearTrace,
+    /// Evaluate a DevTools console expression in the page's JavaScript runtime.
+    EvaluateConsole {
+        id: u64,
+        source: String,
+    },
     /// Replace the JS thread's mirror DOM with the UI's tree (write-backs).
-    UpdateDom { snapshot: DomSnapshot },
+    UpdateDom {
+        snapshot: DomSnapshot,
+    },
 }
 
 /// A task stamped with its position in the ordered stream.
@@ -81,6 +165,8 @@ enum JsCommand {
 /// The outcome of a JS task, ready to be applied on the UI thread.
 #[derive(Debug)]
 pub struct JsTaskResult {
+    pub(crate) ready_modules: Vec<usize>,
+    pub(crate) pending_module_scripts: bool,
     /// The JS thread's mirror DOM, present only when a script mutated it.
     pub dom: Option<DomSnapshot>,
     /// The serialized content documents of any `<iframe>`s, present alongside
@@ -90,10 +176,15 @@ pub struct JsTaskResult {
     pub needs_redraw: bool,
     /// `fetch()` requests queued by scripts while running this task.
     pub fetch_requests: Vec<JsFetchRequest>,
+    pub module_requests: Vec<JsModuleFetchRequest>,
     /// `<iframe src="...">` fetch requests queued while running this task.
     pub iframe_fetch_requests: Vec<JsIframeFetchRequest>,
     /// DevTools inspection requests queued by scripts while running this task.
     pub devtools_requests: Vec<JsDevToolsRequest>,
+    /// JavaScript execution trace events recorded while running this task.
+    pub js_trace: JsTraceBatch,
+    /// Results of DevTools console evaluations completed by this task.
+    pub console_results: Vec<(u64, String)>,
     /// Dynamically inserted script elements discovered while running this task.
     pub(crate) dynamic_script_requests: Vec<JsDynamicScriptRequest>,
     /// Dynamically inserted stylesheet links discovered while running this task.
@@ -101,7 +192,10 @@ pub struct JsTaskResult {
     /// Images created or populated while running this task.
     pub(crate) dynamic_image_requests: Vec<JsDynamicImageRequest>,
     /// Top-level navigation URLs requested by scripts while running this task.
-    pub(crate) navigation_requests: Vec<String>,
+    pub(crate) navigation_requests: Vec<super::JsNavigation>,
+    /// Milliseconds until the JS runtime's next timer deadline, or `None` when
+    /// no timers are scheduled. `Some(0)` means a timer is already due.
+    pub next_timer_due_in_ms: Option<u64>,
     /// The sequence number of the task that produced this result.
     pub version: u64,
 }
@@ -111,6 +205,8 @@ pub struct JsTaskResult {
 pub struct JsProcessor {
     cmd_tx: mpsc::Sender<JsCommand>,
     result_rx: mpsc::Receiver<JsTaskResult>,
+    module_request_rx: mpsc::Receiver<JsModuleFetchRequest>,
+    module_response_tx: mpsc::Sender<(u64, Result<String, String>)>,
     /// Latest task sequence number; shared with the background thread so it can
     /// detect and skip superseded timer pokes.
     latest: Arc<AtomicU64>,
@@ -128,6 +224,9 @@ impl JsProcessor {
     pub fn new(initial: DomSnapshot) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<JsCommand>();
         let (result_tx, result_rx) = mpsc::channel::<JsTaskResult>();
+        let (module_request_tx, module_request_rx) = mpsc::channel::<JsModuleFetchRequest>();
+        let (module_response_tx, module_response_rx) =
+            mpsc::channel::<(u64, Result<String, String>)>();
 
         let latest = Arc::new(AtomicU64::new(0));
         let thread_latest = Arc::clone(&latest);
@@ -136,6 +235,14 @@ impl JsProcessor {
             perf_scope!(init);
             let (tree, _dom_ids) = initial.into_tree();
             let mut runtime = JsRuntime::new(Rc::new(tree));
+            // WebView resolves imports asynchronously via its regular fetch queue.
+            super::modules::install(&mut runtime.engine);
+            // Without a fetcher, `import()` and static module imports fail with
+            // "no module fetcher configured" and the page never mounts.
+            runtime.set_module_fetcher(Box::new(ChannelModuleFetcher::new(
+                module_request_tx,
+                module_response_rx,
+            )));
             perf_scope!(apply_dom);
             runtime.apply_dom(&initial);
             profile_log!(
@@ -169,18 +276,35 @@ impl JsProcessor {
                 if tree_may_have_new_iframes || did_work {
                     runtime.queue_markup_iframe_loads();
                 }
+                // Settle the page after every task, not just scripts: an event,
+                // timer or fetch response can resolve a promise whose
+                // continuation imports modules and mounts the app. A single
+                // checkpoint stops at the first `await`, which left SPAs like
+                // SvelteKit's half-bootstrapped in the GUI path while the
+                // headless harness (which settles in a loop) finished the load.
+                runtime.settle();
+                let (ready_modules, pending_module_scripts) = runtime.poll_modules();
                 #[cfg(any(feature = "profile", debug_assertions))]
                 let run_time = run.elapsed();
 
                 perf_scope!(collect);
                 let needs_redraw = runtime.take_needs_redraw();
                 let fetch_requests = runtime.take_fetch_requests();
+                // Module requests block the JS thread, so they never arrive
+                // here; this stays empty until a non-blocking path exists.
+                let module_requests = Vec::new();
                 let iframe_fetch_requests = runtime.take_iframe_fetch_requests();
                 let devtools_requests = runtime.take_devtools_requests();
+                let js_trace = runtime.take_trace_batch();
+                let console_results = runtime.take_console_results();
                 let dynamic_script_requests = runtime.take_dynamic_script_requests();
                 let dynamic_style_requests = runtime.take_dynamic_style_requests();
                 let dynamic_image_requests = runtime.take_dynamic_image_requests();
-                let navigation_requests = runtime.take_navigation_requests();
+                let navigation_requests = runtime.take_navigations();
+                // A host callback run while collecting (or a reaction queued by
+                // one) can also queue follow-up work; settle once more so the
+                // next task starts from an idle page.
+                runtime.settle();
                 let dom = if needs_redraw {
                     Some(runtime.snapshot())
                 } else {
@@ -195,16 +319,22 @@ impl JsProcessor {
                 let collect_time = collect.elapsed();
 
                 let _ = result_tx.send(JsTaskResult {
+                    ready_modules,
+                    pending_module_scripts,
                     dom,
                     iframe_documents,
                     needs_redraw,
                     fetch_requests,
+                    module_requests,
                     iframe_fetch_requests,
                     devtools_requests,
+                    js_trace,
+                    console_results,
                     dynamic_script_requests,
                     dynamic_style_requests,
                     dynamic_image_requests,
                     navigation_requests,
+                    next_timer_due_in_ms: runtime.next_timer_due_in_ms(),
                     version,
                 });
                 profile_log!(
@@ -225,6 +355,8 @@ impl JsProcessor {
         Self {
             cmd_tx,
             result_rx,
+            module_request_rx,
+            module_response_tx,
             latest,
         }
     }
@@ -242,6 +374,20 @@ impl JsProcessor {
     pub fn try_receive(&self) -> Option<JsTaskResult> {
         self.result_rx.try_recv().ok()
     }
+
+    /// Drains module fetch requests the JS thread is blocked on.
+    pub fn try_receive_module_requests(&self) -> Vec<JsModuleFetchRequest> {
+        let mut requests = Vec::new();
+        while let Ok(request) = self.module_request_rx.try_recv() {
+            requests.push(request);
+        }
+        requests
+    }
+
+    /// Answers a module fetch request with the fetched source (or an error).
+    pub fn provide_module_source(&self, id: u64, result: Result<String, String>) {
+        let _ = self.module_response_tx.send((id, result));
+    }
 }
 
 /// Executes a task on the runtime, reporting whether page JavaScript ran.
@@ -254,8 +400,8 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
             runtime.set_document_url(&url);
             false
         }
-        JsTask::SetOrigin { origin } => {
-            runtime.set_page_origin(&origin);
+        JsTask::SetPermissions { permissions } => {
+            runtime.set_page_permissions(permissions);
             false
         }
         JsTask::SetViewport { width, height } => {
@@ -269,13 +415,57 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
         JsTask::SetLayoutMetrics {
             metrics,
             computed_styles,
+            evaluate_observers,
         } => {
-            runtime.set_layout_metrics_by_dom_id(metrics);
-            runtime.set_computed_styles_by_dom_id(computed_styles);
+            if let Some(metrics) = metrics {
+                runtime.set_layout_metrics_by_dom_id(metrics);
+            }
+            if let Some(computed_styles) = computed_styles {
+                runtime.set_computed_styles_by_dom_id(computed_styles);
+            }
+            // Post-layout observer stage: judge observers against the geometry
+            // that was just applied. Their callbacks run when the runtime
+            // settles jobs after this task, before any queued `Scroll` task
+            // is processed. The final publish after the re-pass budget is
+            // spent skips this stage.
+            if evaluate_observers {
+                runtime.evaluate_post_layout_observers();
+            }
             false
         }
-        JsTask::RunScript { source } => {
-            runtime.run_script(&source);
+        JsTask::RunScript { source, label } => {
+            runtime.run_script(&source, label.as_deref());
+            true
+        }
+        JsTask::RunModuleScript { url, source } => {
+            if let Err(error) = runtime.run_module_script(&url, &source) {
+                log::warn!("module script failed ({url}): {error}");
+            }
+            true
+        }
+        JsTask::RunElementScript {
+            source,
+            label,
+            node_id,
+        } => {
+            runtime.run_element_script(&source, label.as_deref(), node_id);
+            true
+        }
+        JsTask::RegisterImportMap { source, base } => {
+            runtime.register_import_map(&source, &base);
+            false
+        }
+        JsTask::LoadModule {
+            source,
+            base,
+            node_id,
+            deferred,
+        } => {
+            runtime.queue_module(source, base, node_id, deferred);
+            true
+        }
+        JsTask::EvaluateModule { index } => {
+            runtime.evaluate_deferred_module(index);
             true
         }
         JsTask::DispatchDomContentLoaded => runtime.dispatch_dom_content_loaded(),
@@ -285,6 +475,10 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
         JsTask::Scroll { dom_id } => runtime.scroll_dom_id(dom_id),
         JsTask::DispatchElementEvent { dom_id, event_type } => {
             runtime.dispatch_element_event(dom_id, &event_type);
+            true
+        }
+        JsTask::FinishImage { source, success } => {
+            runtime.finish_image(source, success);
             true
         }
         JsTask::ResolveFetch { id, response } => {
@@ -305,6 +499,18 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
         }
         JsTask::RejectIframe { dom_id } => {
             runtime.reject_iframe_fetch(dom_id);
+            true
+        }
+        JsTask::SetTracing { enabled } => {
+            runtime.set_js_tracing(enabled);
+            false
+        }
+        JsTask::ClearTrace => {
+            runtime.clear_js_trace();
+            false
+        }
+        JsTask::EvaluateConsole { id, source } => {
+            runtime.evaluate_console(id, &source);
             true
         }
         JsTask::UpdateDom { snapshot } => {
@@ -362,6 +568,7 @@ mod tests {
             JsProcessor::new(snapshot_of("<html><body><div id='x'></div></body></html>"));
         processor.send(JsTask::RunScript {
             source: r#"document.getElementById("x").setAttribute("data-a", "1");"#.to_string(),
+            label: None,
         });
 
         let result = wait_for_result(&processor);
@@ -378,6 +585,7 @@ mod tests {
             JsProcessor::new(snapshot_of("<html><body><div id='x'></div></body></html>"));
         processor.send(JsTask::RunScript {
             source: r#"globalThis.__s = "a";"#.to_string(),
+            label: None,
         });
         processor.send(JsTask::RunScript {
             source: r#"
@@ -385,6 +593,7 @@ mod tests {
                 document.getElementById("x").setAttribute("data-s", globalThis.__s);
             "#
             .to_string(),
+            label: None,
         });
 
         // Only the last script mutates the DOM; its snapshot must reflect both.
@@ -418,6 +627,7 @@ mod tests {
                 el.setAttribute("data-read", el.getAttribute("data-v"));
             "#
             .to_string(),
+            label: None,
         });
 
         // UpdateDom applies first (FIFO), so the script reads the new value.

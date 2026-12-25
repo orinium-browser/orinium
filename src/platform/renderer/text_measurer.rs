@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::engine::bridge::text::{
     GlyphCluster, MeasuredFragment, TextMeasureError, TextMeasureRequest, TextMeasurer,
 };
@@ -78,11 +80,12 @@ impl TextMeasurer for PlatformTextMeasurer {
         let shaped = if let Some(shaped) = self.cache.get(&req.text, &ori_style) {
             shaped
         } else {
-            let shaped = global_font::with_global_font_system(|fs| {
+            let shaped = Arc::new(global_font::with_global_font_system(|fs| {
                 layouter.shape_text(fs, &req.text, &ori_style)
-            });
+            }));
 
-            self.cache.insert(&req.text, &ori_style, shaped.clone());
+            self.cache
+                .insert(&req.text, &ori_style, Arc::clone(&shaped));
             shaped
         };
         #[cfg(any(feature = "profile", debug_assertions))]
@@ -123,7 +126,7 @@ impl TextMeasurer for PlatformTextMeasurer {
         profile_log!(
             target: "TextMeasurer",
             log::Level::Info,
-            "measure: text={:?} len={} font_size={}  shape={:?}  layout={:?}  total={:?}  fragments={}",
+            "measure: text={:?} len={} font_size={}  shape={:?}  layout={:?}  total={:?}  fragments={}  cache={}",
             crate::profile::text_preview(&req.text),
             req.text.len(),
             font_size,
@@ -131,6 +134,7 @@ impl TextMeasurer for PlatformTextMeasurer {
             layout_time,
             total.elapsed(),
             fragments.len(),
+            self.cache.stats(),
         );
         Ok(fragments)
     }
@@ -175,11 +179,12 @@ impl TextMeasurer for PlatformTextMeasurer {
         let shaped = if let Some(shaped) = self.cache.get(&req.text, &ori_style) {
             shaped
         } else {
-            let shaped = global_font::with_global_font_system(|fs| {
+            let shaped = Arc::new(global_font::with_global_font_system(|fs| {
                 layouter.shape_text(fs, &req.text, &ori_style)
-            });
+            }));
 
-            self.cache.insert(&req.text, &ori_style, shaped.clone());
+            self.cache
+                .insert(&req.text, &ori_style, Arc::clone(&shaped));
             shaped
         };
 
@@ -196,12 +201,13 @@ impl TextMeasurer for PlatformTextMeasurer {
         profile_log!(
             target: "TextMeasurer",
             log::Level::Info,
-            "measure_shaped: text={:?} len={} font_size={}  total={:?}  clusters={}",
+            "measure_shaped: text={:?} len={} font_size={}  total={:?}  clusters={}  cache={}",
             crate::profile::text_preview(&req.text),
             req.text.len(),
             font_size,
             total.elapsed(),
             clusters.len(),
+            self.cache.stats(),
         );
 
         Ok(clusters)

@@ -6,13 +6,16 @@ use std::sync::{Arc, mpsc};
 use crate::engine::bridge::audio::AudioSinkFactory;
 use crate::engine::bridge::text;
 use crate::engine::layouter::normalize_whitespace;
-use crate::engine::layouter::types::{Color, ContainerStyle, TextStyle, WhiteSpace};
+use crate::engine::layouter::types::{ContainerStyle, TextStyle, WhiteSpace};
 use crate::engine::layouter::{DomSnapshot, NodeId};
-use crate::engine::renderer_model::Image;
+use crate::engine::renderer_model::{Image, ImageElement};
 use crate::engine::ui::audio::AudioComponent;
 use crate::engine::ui::button::ButtonComponent;
 use crate::engine::ui::canvas::CanvasComponent;
+use crate::engine::ui::components::input_checkbox::InputCheckboxComponent;
 use crate::engine::ui::components::input_hidden::InputHiddenComponent;
+use crate::engine::ui::components::input_radio::InputRadioComponent;
+use crate::engine::ui::components::input_range::InputRangeComponent;
 use crate::engine::ui::custom_node::CustomNode;
 use crate::engine::ui::image::ImageComponent;
 use crate::engine::ui::input_text::InputTextComponent;
@@ -25,7 +28,14 @@ use crate::engine::ui::select::{OnSelectChange, SelectComponent, SelectOption};
 /// builder cannot touch the real DOM. Text inputs instead report
 /// `(snapshot node id, new value)` through this channel; the UI thread drains
 /// it and applies the value to the live tree.
-pub type DomWriteBack = mpsc::Sender<(u32, String)>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomWrite {
+    Value(String),
+    Checked(bool),
+    Submit,
+}
+
+pub type DomWriteBack = mpsc::Sender<(u32, DomWrite)>;
 
 /// Context handed to a [`CustomNodeFactory`] to construct a component.
 pub struct CustomNodeContext<'a> {
@@ -139,17 +149,11 @@ impl CustomNodeFactory for ButtonFactory {
     }
 
     fn create(&self, _tag: &str, ctx: &CustomNodeContext) -> Option<Arc<dyn CustomNode>> {
-        let default_bg = Color(240, 240, 240, 255);
-        let bg = match &ctx.container_style.background {
-            crate::engine::layouter::types::Background::Color(c) => *c,
-            _ => default_bg,
-        };
         let label =
-            normalize_whitespace(&ctx.dom_snapshot.inner_text(ctx.dom_id), WhiteSpace::Normal);
+            normalize_whitespace(&ctx.dom_snapshot.inner_text(ctx.dom_id), WhiteSpace::Normal)
+                .into_owned();
         Some(Arc::new(ButtonComponent::new(
             label,
-            bg,
-            ctx.text_style.color,
             Arc::clone(&ctx.measurer),
         )))
     }
@@ -186,12 +190,15 @@ impl CustomNodeFactory for ImageFactory {
 
     fn create(&self, _tag: &str, ctx: &CustomNodeContext) -> Option<Arc<dyn CustomNode>> {
         let image = (ctx.get_attr)("src")
-            .and_then(|source| ctx.images.get(&source))
-            .cloned();
-        Some(Arc::new(ImageComponent::new(
+            .and_then(|source| ctx.images.get(source.trim()))
+            .cloned()
+            .map(ImageElement::Image);
+        Some(Arc::new(ImageComponent {
             image,
-            (ctx.get_attr)("alt").unwrap_or_default(),
-        )))
+            alt: (ctx.get_attr)("alt").unwrap_or_default(),
+            object_fit: ctx.container_style.object_fit,
+            object_position: ctx.container_style.object_position,
+        }))
     }
 }
 
@@ -211,21 +218,79 @@ impl CustomNodeFactory for InputTextFactory {
             return Some(Arc::new(InputHiddenComponent::new(value)));
         }
 
+        if type_.eq_ignore_ascii_case("checkbox") {
+            let checked = ctx.dom_snapshot.node(ctx.dom_id).checked;
+            let disabled = (ctx.get_attr)("disabled").is_some();
+            let on_change = ctx.write_back.as_ref().map(|(sender, node_id)| {
+                let sender = sender.clone();
+                let node_id = *node_id;
+                Arc::new(move |checked: bool| {
+                    let _ = sender.send((node_id, DomWrite::Checked(checked)));
+                })
+                    as Arc<crate::engine::ui::components::input_checkbox::OnCheckedChange>
+            });
+            return Some(Arc::new(if let Some(on_change) = on_change {
+                InputCheckboxComponent::with_on_change(checked, disabled, on_change)
+            } else {
+                InputCheckboxComponent::new(checked, disabled)
+            }));
+        }
+
+        if type_.eq_ignore_ascii_case("radio") {
+            let checked = ctx.dom_snapshot.node(ctx.dom_id).checked;
+            let disabled = (ctx.get_attr)("disabled").is_some();
+            let on_select = ctx.write_back.as_ref().map(|(sender, node_id)| {
+                let sender = sender.clone();
+                let node_id = *node_id;
+                Arc::new(move || {
+                    let _ = sender.send((node_id, DomWrite::Checked(true)));
+                }) as Arc<crate::engine::ui::components::input_radio::OnRadioSelect>
+            });
+            return Some(Arc::new(if let Some(on_select) = on_select {
+                InputRadioComponent::with_on_select(checked, disabled, on_select)
+            } else {
+                InputRadioComponent::new(checked, disabled)
+            }));
+        }
+
+        if type_.eq_ignore_ascii_case("range") {
+            let disabled = (ctx.get_attr)("disabled").is_some();
+            let parse = |name: &str| (ctx.get_attr)(name).and_then(|v| v.parse::<f64>().ok());
+            let on_change = ctx.write_back.as_ref().map(|(sender, node_id)| {
+                let sender = sender.clone();
+                let node_id = *node_id;
+                Arc::new(move |new_value: &str| {
+                    let _ = sender.send((node_id, DomWrite::Value(new_value.to_string())));
+                }) as Arc<crate::engine::ui::components::input_range::OnRangeChange>
+            });
+            return Some(Arc::new(if let Some(on_change) = on_change {
+                InputRangeComponent::with_on_change(
+                    parse("value"),
+                    parse("min"),
+                    parse("max"),
+                    parse("step"),
+                    disabled,
+                    on_change,
+                )
+            } else {
+                InputRangeComponent::new(
+                    parse("value"),
+                    parse("min"),
+                    parse("max"),
+                    parse("step"),
+                    disabled,
+                )
+            }));
+        }
+
         // `<input type="button|submit|reset">` renders as a button, using the
         // `value` attribute as its label.
         if matches!(
             type_.to_ascii_lowercase().as_str(),
             "button" | "submit" | "reset"
         ) {
-            let default_bg = Color(240, 240, 240, 255);
-            let bg = match &ctx.container_style.background {
-                crate::engine::layouter::types::Background::Color(c) => *c,
-                _ => default_bg,
-            };
             return Some(Arc::new(ButtonComponent::new(
                 value,
-                bg,
-                ctx.text_style.color,
                 Arc::clone(&ctx.measurer),
             )));
         }
@@ -234,15 +299,38 @@ impl CustomNodeFactory for InputTextFactory {
             let sender = sender.clone();
             let node_id = *node_id;
             Arc::new(move |new_value: &str| {
-                let _ = sender.send((node_id, new_value.to_string()));
+                let _ = sender.send((node_id, DomWrite::Value(new_value.to_string())));
             }) as Arc<OnValueChange>
         });
 
-        Some(Arc::new(if let Some(cb) = on_value_change {
+        // Find the nearest <form> ancestor so Enter submits the form.
+        let form_node_id = std::iter::successors(Some(ctx.dom_id), |&current| {
+            ctx.dom_snapshot.parent(current)
+        })
+        .find(|&id| {
+            ctx.dom_snapshot
+                .node(id)
+                .kind
+                .tag_name()
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("form"))
+        });
+
+        let mut input = if let Some(cb) = on_value_change {
             InputTextComponent::with_on_change(value, placeholder, Arc::clone(&ctx.measurer), cb)
         } else {
             InputTextComponent::new(value, placeholder, Arc::clone(&ctx.measurer))
-        }))
+        };
+
+        if let Some(form_node_id) = form_node_id
+            && let Some((sender, _)) = ctx.write_back.as_ref()
+        {
+            let sender = sender.clone();
+            input.set_on_enter(Arc::new(move |_value: &str| {
+                let _ = sender.send((form_node_id, DomWrite::Submit));
+            }));
+        }
+
+        Some(Arc::new(input))
     }
 }
 
@@ -261,7 +349,7 @@ impl CustomNodeFactory for SelectFactory {
             let sender = sender.clone();
             let node_id = *node_id;
             Arc::new(move |new_value: &str| {
-                let _ = sender.send((node_id, new_value.to_string()));
+                let _ = sender.send((node_id, DomWrite::Value(new_value.to_string())));
             }) as Arc<OnSelectChange>
         });
 
@@ -281,28 +369,41 @@ impl CustomNodeFactory for SelectFactory {
                             value: child_node
                                 .kind
                                 .get_attr("value")
-                                .unwrap_or_default()
-                                .to_string(),
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    normalize_whitespace(
+                                        &ctx.dom_snapshot.inner_text(*child),
+                                        WhiteSpace::Pre,
+                                    )
+                                    .into_owned()
+                                }),
                             label: normalize_whitespace(
                                 &ctx.dom_snapshot.inner_text(*child),
                                 WhiteSpace::Pre,
-                            ),
+                            )
+                            .into_owned(),
                             selected: child_node.kind.has_attr("selected"),
                             disabled: group_disabled || child_node.kind.has_attr("disabled"),
                             group: Some(group.clone()),
                         });
                     }
                 }
-                Some("option") => options.push(SelectOption {
-                    value: node.kind.get_attr("value").unwrap_or_default().to_string(),
-                    label: normalize_whitespace(
-                        &ctx.dom_snapshot.inner_text(*id),
-                        WhiteSpace::Normal,
-                    ),
-                    selected: node.kind.has_attr("selected"),
-                    disabled: node.kind.has_attr("disabled"),
-                    group: None,
-                }),
+                Some("option") => {
+                    let label =
+                        normalize_whitespace(&ctx.dom_snapshot.inner_text(*id), WhiteSpace::Normal)
+                            .into_owned();
+                    options.push(SelectOption {
+                        value: node
+                            .kind
+                            .get_attr("value")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| label.clone()),
+                        label,
+                        selected: node.kind.has_attr("selected"),
+                        disabled: node.kind.has_attr("disabled"),
+                        group: None,
+                    });
+                }
                 _ => {}
             }
         }

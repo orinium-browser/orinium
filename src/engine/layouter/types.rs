@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::engine::renderer_model::Image;
+use crate::engine::renderer_model::{AffineTransform, Image};
 use crate::engine::svg::SvgShape;
 use crate::engine::ui::custom_node::CustomNode;
 
@@ -29,7 +29,7 @@ pub enum ContainerRole {
     Table,
     TableRowGroup,
     TableRow,
-    TableCell,
+    TableCell { colspan: usize },
     TableCaption,
 }
 
@@ -115,11 +115,19 @@ impl NodeKind {
 
     pub fn is_container_with_transparent_bg(&self) -> bool {
         matches!(self, NodeKind::Container { style, .. }
-            if style.background == Background::Color(Color(0, 0, 0, 0)))
+        if style.background.color.is_none()
+            || style.background.color == Some(Color(0, 0, 0, 0))
+            && style.background.layers.iter().all(|layer| {
+                matches!(&layer.image, Some(BackgroundImage::Gradient(_)))
+                    || matches!(&layer.image, Some(BackgroundImage::Image { image, .. }) if image.is_none())
+            }))
     }
 
     pub fn container_bg(&self) -> Option<&Background> {
         if let NodeKind::Container { style, .. } = self {
+            if style.background.color.is_some_and(|c| c.3 > 0) {
+                return Some(&style.background);
+            }
             Some(&style.background)
         } else {
             None
@@ -131,6 +139,18 @@ impl NodeKind {
             Some(style)
         } else {
             None
+        }
+    }
+
+    /// このノードの `cursor` プロパティ値を返す。
+    /// コンテナ・カスタム・SVG ノードは `ContainerStyle.cursor` を持ち、
+    /// テキスト・改行ノードはカーソルを持たない。
+    pub fn cursor(&self) -> Option<&CursorStyle> {
+        match self {
+            NodeKind::Container { style, .. }
+            | NodeKind::Custom { style, .. }
+            | NodeKind::Svg { style, .. } => Some(&style.cursor),
+            _ => None,
         }
     }
 
@@ -244,8 +264,17 @@ impl TryFrom<(u8, u8, u8, f32)> for Color {
 //          Cursor
 // =========================
 
+/// A custom cursor image with an optional hotspot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomCursor {
+    /// Image source URL.
+    pub source: String,
+    /// Optional hotspot coordinates (x, y) in pixels.
+    pub hotspot: Option<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum CursorStyle {
+pub enum CursorKeyword {
     #[default]
     Auto,
     /// Platform default
@@ -261,35 +290,128 @@ pub enum CursorStyle {
     Grabbing,
 }
 
+/// A resolved CSS `cursor` value: either a keyword or a list of custom cursor
+/// images with an optional fallback keyword. Per CSS, the first loadable image
+/// wins; if none load, the fallback keyword is used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorStyle {
+    Keyword(CursorKeyword),
+    Custom {
+        images: Vec<CustomCursor>,
+        fallback: CursorKeyword,
+    },
+}
+
+impl Default for CursorStyle {
+    fn default() -> Self {
+        Self::Keyword(CursorKeyword::Auto)
+    }
+}
+
 // =========================
 //        Background
 // =========================
 
+/// A single CSS background image layer: either a gradient or a referenced image.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Background {
-    Color(Color),
+pub enum BackgroundImage {
     Gradient(Gradient),
     Image {
         source: String,
         image: Option<Image>,
-        color: Color,
     },
 }
 
-impl Default for Background {
+/// One background layer: an image/gradient plus its own geometry.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BackgroundLayer {
+    pub image: Option<BackgroundImage>,
+    pub position: BackgroundPosition,
+    pub size: BackgroundSize,
+    pub repeat: BackgroundRepeat,
+    pub clip: BackgroundClip,
+    pub origin: BackgroundOrigin,
+    pub attachment: BackgroundAttachment,
+}
+
+/// The whole background for an element: an independent bottom-most color plus
+/// zero or more image/gradient layers stacked on top of it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Background {
+    /// Bottom-most background color, painted beneath all image/gradient layers.
+    /// `None` means transparent (no color layer).
+    pub color: Option<Color>,
+    /// Image/gradient layers, stored from bottom to top.
+    pub layers: Vec<BackgroundLayer>,
+}
+
+/// Repeat behavior for one axis of a background image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundRepeatAxis {
+    Repeat,
+    Space,
+    Round,
+    NoRepeat,
+}
+
+/// Repeat behavior for both axes of a background image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundRepeat {
+    pub x: BackgroundRepeatAxis,
+    pub y: BackgroundRepeatAxis,
+}
+
+#[allow(non_upper_case_globals)]
+impl BackgroundRepeat {
+    pub const Repeat: Self = Self {
+        x: BackgroundRepeatAxis::Repeat,
+        y: BackgroundRepeatAxis::Repeat,
+    };
+    pub const RepeatX: Self = Self {
+        x: BackgroundRepeatAxis::Repeat,
+        y: BackgroundRepeatAxis::NoRepeat,
+    };
+    pub const RepeatY: Self = Self {
+        x: BackgroundRepeatAxis::NoRepeat,
+        y: BackgroundRepeatAxis::Repeat,
+    };
+    pub const NoRepeat: Self = Self {
+        x: BackgroundRepeatAxis::NoRepeat,
+        y: BackgroundRepeatAxis::NoRepeat,
+    };
+}
+
+impl Default for BackgroundRepeat {
     fn default() -> Self {
-        Self::Color(Color(0, 0, 0, 0))
+        Self::Repeat
     }
 }
 
-/// How a CSS background image is repeated inside its painting area.
+/// Box used to clip a background image layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BackgroundRepeat {
+pub enum BackgroundClip {
     #[default]
-    Repeat,
-    RepeatX,
-    RepeatY,
-    NoRepeat,
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+}
+
+/// Box used to position and size a background image layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundOrigin {
+    BorderBox,
+    #[default]
+    PaddingBox,
+    ContentBox,
+}
+
+/// Scroll attachment of a background image layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundAttachment {
+    #[default]
+    Scroll,
+    Fixed,
+    Local,
 }
 
 /// A component of `background-size`.
@@ -314,26 +436,104 @@ pub enum BackgroundSize {
     },
 }
 
-/// An offset following an edge keyword in `background-position`.
+/// A specified CSS ratio, retained separately from an image's natural ratio.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CssAspectRatio {
+    /// With `auto <ratio>`, a decoded image prefers its natural ratio.
+    pub auto: bool,
+    pub numerator: f32,
+    pub denominator: f32,
+}
+
+impl CssAspectRatio {
+    /// Zero in either component makes the preferred ratio behave as auto.
+    pub(crate) fn preferred(self) -> Option<ui_layout::AspectRatio> {
+        let ratio = self.numerator / self.denominator;
+        (ratio.is_finite() && ratio > 0.0).then(|| ui_layout::AspectRatio::new(ratio))
+    }
+}
+
+/// How a replaced element fits its content into the CSS content box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ObjectFit {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+impl ObjectFit {
+    /// Computes the painted size without changing the element's layout box.
+    pub(crate) fn fitted_size(self, natural: (f32, f32), area: (f32, f32)) -> (f32, f32) {
+        let (w, h) = natural;
+        if w <= 0.0 || h <= 0.0 || area.0 <= 0.0 || area.1 <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let scale = match self {
+            Self::Fill => return area,
+            Self::None => return natural,
+            Self::Contain => (area.0 / w).min(area.1 / h),
+            Self::Cover => (area.0 / w).max(area.1 / h),
+            Self::ScaleDown => (area.0 / w).min(area.1 / h).min(1.0),
+        };
+        (w * scale, h * scale)
+    }
+}
+
+/// An offset following an edge keyword in a CSS position.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum BackgroundOffset {
     #[default]
     Zero,
     Length(f32),
     Percent(f32),
+    /// A linear `calc()` expression, evaluated once the available space is known.
+    Calc {
+        fraction: f32,
+        px: f32,
+    },
 }
 
-/// One horizontal or vertical component of `background-position`.
+/// One horizontal or vertical component of a CSS position.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BackgroundPositionAxis {
     Start(BackgroundOffset),
-    Center(BackgroundOffset),
+    /// An offset measured from the start edge, as produced by `left`/`top`
+    /// keywords with an explicit offset (e.g. `left 10%`). Percentages and
+    /// calc expressions resolve against the positioning area (`offset_basis`),
+    /// not against `available` (area minus image).
+    StartFromPositioningArea(BackgroundOffset),
+    Center,
     End(BackgroundOffset),
 }
 
 impl Default for BackgroundPositionAxis {
     fn default() -> Self {
-        Self::Start(BackgroundOffset::Zero)
+        Self::START
+    }
+}
+
+impl BackgroundPositionAxis {
+    pub const START: Self = Self::Start(BackgroundOffset::Zero);
+    pub const END: Self = Self::End(BackgroundOffset::Zero);
+
+    /// Resolve a position against the space left after sizing the image.
+    /// A percentage edge offset can use a separate positioning area.
+    pub(crate) fn resolve(self, available: f32, offset_basis: f32) -> f32 {
+        let distance = |offset, basis| match offset {
+            BackgroundOffset::Zero => 0.0,
+            BackgroundOffset::Length(px) => px,
+            BackgroundOffset::Percent(fraction) => basis * fraction,
+            BackgroundOffset::Calc { fraction, px } => basis * fraction + px,
+        };
+        match self {
+            Self::Start(offset) => distance(offset, available),
+            Self::StartFromPositioningArea(offset) => distance(offset, offset_basis),
+            Self::Center => available * 0.5,
+            Self::End(offset) => available - distance(offset, offset_basis),
+        }
     }
 }
 
@@ -341,6 +541,14 @@ impl Default for BackgroundPositionAxis {
 pub struct BackgroundPosition {
     pub x: BackgroundPositionAxis,
     pub y: BackgroundPositionAxis,
+}
+
+impl BackgroundPosition {
+    /// The initial value of `object-position` (50% 50%).
+    pub const CENTER: Self = Self {
+        x: BackgroundPositionAxis::Center,
+        y: BackgroundPositionAxis::Center,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -565,14 +773,153 @@ pub enum ClipPath {
     },
 }
 
+/// Inset side an [`AnchorSpec`] was declared on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorInsetSide {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+/// Resolved side of an anchor box referenced by `anchor()`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnchorSide {
+    Top,
+    Right,
+    Bottom,
+    Left,
+    Center,
+    Start,
+    End,
+    SelfStart,
+    SelfEnd,
+    /// Same side as the inset property (inside).
+    Inside,
+    /// Opposite side of the inset property (outside).
+    Outside,
+    /// `<percentage>` along the relevant axis.
+    Percent(f32),
+}
+
+/// A parsed `<anchor()>` function used as the value of an inset property.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnchorSpec {
+    /// Explicit `<dashed-ident>` anchor element, if any.
+    pub element: Option<String>,
+    pub side: AnchorSide,
+    /// Fallback `<length-percentage>` used when the anchor is missing.
+    pub fallback: Option<ui_layout::LengthOrAuto>,
+}
+
+/// Inline text direction (`direction`), used to resolve logical anchor sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Direction {
+    #[default]
+    Ltr,
+    Rtl,
+}
+
+/// Writing mode (`writing-mode`), used to resolve logical anchor sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WritingMode {
+    #[default]
+    HorizontalTb,
+    VerticalRl,
+    VerticalLr,
+}
+
+/// CSS Anchor Positioning state for a container.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AnchorStyle {
+    /// `anchor-name` — names this element can be referenced by.
+    pub anchors: Vec<String>,
+    /// `position-anchor` — the default anchor this element positions against.
+    pub position_anchor: Option<String>,
+    /// `anchor-scope` — limits anchor name lookup scope.
+    pub anchor_scope: Option<String>,
+    pub top: Option<AnchorSpec>,
+    pub right: Option<AnchorSpec>,
+    pub bottom: Option<AnchorSpec>,
+    pub left: Option<AnchorSpec>,
+}
+
+impl AnchorStyle {
+    pub fn inset_mut(&mut self, side: AnchorInsetSide) -> &mut Option<AnchorSpec> {
+        match side {
+            AnchorInsetSide::Top => &mut self.top,
+            AnchorInsetSide::Right => &mut self.right,
+            AnchorInsetSide::Bottom => &mut self.bottom,
+            AnchorInsetSide::Left => &mut self.left,
+        }
+    }
+
+    pub fn inset(&self, side: AnchorInsetSide) -> Option<&AnchorSpec> {
+        match side {
+            AnchorInsetSide::Top => self.top.as_ref(),
+            AnchorInsetSide::Right => self.right.as_ref(),
+            AnchorInsetSide::Bottom => self.bottom.as_ref(),
+            AnchorInsetSide::Left => self.left.as_ref(),
+        }
+    }
+}
+
+/// CSS `transform-origin` position within the element's border box.
+///
+/// Percentages resolve against the border-box width/height.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformOrigin {
+    pub x: ui_layout::Length,
+    pub y: ui_layout::Length,
+}
+
+impl Default for TransformOrigin {
+    fn default() -> Self {
+        Self {
+            x: ui_layout::Length::Percent(50.0),
+            y: ui_layout::Length::Percent(50.0),
+        }
+    }
+}
+
+/// One CSS `box-shadow` layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxShadow {
+    pub offset_x: ui_layout::Length,
+    pub offset_y: ui_layout::Length,
+    pub blur: ui_layout::Length,
+    pub spread: ui_layout::Length,
+    pub color: Color,
+    pub inset: bool,
+}
+
+/// Content-based sizing for one grid column track.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GridColumnSizing {
+    Normal,
+    MinContent,
+    MaxContent,
+    FitContent(ui_layout::LengthOrAuto),
+    MinMax(Box<GridColumnSizing>, Box<GridColumnSizing>),
+    Repeat(ui_layout::GridRepeat, Vec<GridColumnSizing>),
+}
+
+impl Default for GridColumnSizing {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContainerStyle {
     pub cursor: CursorStyle,
+    /// The declared ratio before a replaced element's intrinsic size is known.
+    pub aspect_ratio: Option<CssAspectRatio>,
+    pub object_fit: ObjectFit,
+    pub object_position: BackgroundPosition,
 
+    /// The whole background: independent bottom-most color plus image/gradient layers.
     pub background: Background,
-    pub background_repeat: BackgroundRepeat,
-    pub background_size: BackgroundSize,
-    pub background_position: BackgroundPosition,
     /// Integer stacking level. `None` represents CSS `auto`.
     pub z_index: Option<i32>,
     pub visibility: Visibility,
@@ -588,16 +935,46 @@ pub struct ContainerStyle {
     pub text_align: TextAlign,
     /// CSS `clip-path` applied to the element's border box.
     pub clip_path: ClipPath,
+    /// CSS `direction` (inherited). Resolves logical anchor sides.
+    pub direction: Direction,
+    /// CSS `writing-mode` (inherited). Resolves logical anchor sides.
+    pub writing_mode: WritingMode,
+    /// CSS Anchor Positioning declarations.
+    pub anchor: AnchorStyle,
+    /// CSS `transform` applied to the element's border box.
+    pub transform: Option<AffineTransform>,
+    /// CSS `transform-origin` (default `50% 50%`).
+    pub transform_origin: TransformOrigin,
+    /// CSS `outline-style` (default `none`).
+    pub outline_style: BorderStyle,
+    /// CSS `outline-width` (default `medium`, 3px).
+    pub outline_width: ui_layout::Length,
+    /// CSS `outline-color` (default black; `currentColor` resolves at parse time).
+    pub outline_color: Color,
+    /// CSS `outline-offset` (default 0).
+    pub outline_offset: ui_layout::Length,
+    /// CSS `box-shadow` layers, first listed = topmost.
+    pub box_shadows: Vec<BoxShadow>,
+    /// HTML tag name (e.g. "html", "body", "div"), used for canvas background
+    /// inheritance (root element → body) and other tag-specific behaviors.
+    pub tag: Option<String>,
+    /// Named CSS grid column lines and the explicit line indices they denote.
+    pub grid_column_lines: Vec<(String, Vec<usize>)>,
+    /// Content-based sizing resolved after the layout tree is built.
+    pub grid_column_sizing: Vec<GridColumnSizing>,
+    /// Named grid-column placement retained until the parent grid is known.
+    pub grid_column_start_name: Option<String>,
+    pub grid_column_end_name: Option<String>,
 }
 
 impl Default for ContainerStyle {
     fn default() -> Self {
         Self {
             cursor: Default::default(),
+            aspect_ratio: None,
+            object_fit: ObjectFit::Fill,
+            object_position: BackgroundPosition::CENTER,
             background: Default::default(),
-            background_repeat: Default::default(),
-            background_size: Default::default(),
-            background_position: Default::default(),
             z_index: Default::default(),
             visibility: Default::default(),
             opacity: 1.0,
@@ -608,6 +985,21 @@ impl Default for ContainerStyle {
             border_radius: Default::default(),
             text_align: Default::default(),
             clip_path: Default::default(),
+            direction: Default::default(),
+            writing_mode: Default::default(),
+            anchor: Default::default(),
+            transform: None,
+            transform_origin: Default::default(),
+            outline_style: BorderStyle::None,
+            outline_width: ui_layout::Length::Px(3.0),
+            outline_color: Color(0, 0, 0, 255),
+            outline_offset: ui_layout::Length::Px(0.0),
+            box_shadows: Vec::new(),
+            tag: None,
+            grid_column_lines: Vec::new(),
+            grid_column_sizing: Vec::new(),
+            grid_column_start_name: None,
+            grid_column_end_name: None,
         }
     }
 }
@@ -750,4 +1142,14 @@ impl Default for TextFlowStyle {
             white_space: Default::default(),
         }
     }
+}
+
+/// Pointer interaction state passed into layout/style resolution.
+///
+/// Paths are stored root-to-target and may contain duplicate-free DOM
+/// snapshot node ids for the hit target and its ancestors.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionState {
+    pub hovered_path: Vec<NodeId>,
+    pub active_path: Vec<NodeId>,
 }

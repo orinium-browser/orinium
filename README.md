@@ -55,12 +55,15 @@ Cargo を使って実行可能です。
 cargo run
 ```
 
-> [!NOTE]
-> Ubuntu で以下のパッケージのインストールが必要になることが確認されています。
->
-> ```bash
-> sudo apt install pkg-config libasound2-dev
-> ```
+### 使い方
+
+URL を指定して、以下のようにコマンドを実行します。
+
+```bash
+cargo run [URL]
+```
+
+引数を空にすると、URL に [`resource:///test/test.html`](./resource/test/test.html) が指定されたものとして読み込まれます。
 
 ### 開発用テスト
 
@@ -72,9 +75,40 @@ cargo run --example tests help
 
 # URLを指定してDOMをパース
 cargo run --example tests parse_dom https://example.com
+```
 
-# フルレンダリング（ウィンドウ表示）
-cargo run --example tests simple_render https://example.com
+### セキュリティ監査
+
+リポジトリのルートで `cargo security-audit` を実行すると、ブラウザの `Cargo.lock` を [RustSec](https://rustsec.org/) と照合し、TLS の既定設定やフレームの権限などの回帰テストを実行します。さらに、Orinium でローカルのテストページを開き、JavaScript が読める応答と拒否される応答を動的に検証します。初回はビルドとアドバイザリの取得にネットワーク接続が必要です。
+
+```sh
+cargo security-audit
+cargo security-audit --dynamic-only
+cargo security-audit --browser-only
+cargo security-audit --dependencies-only --offline
+cargo security-audit --json > target/security-audit.json
+```
+
+終了コードは合格が `0`、既知の脆弱性の検出またはテスト失敗が `1`、監査未完了または引数エラーが `2` です。[監査範囲と結果の読み方](./tools/security-audit/README.md)を参照してください。
+
+### GitHub と X の動作確認
+
+公開ページの HTTPS 取得と HTML 解析は、次のコマンドで個別に確認できます。外部アクセスを伴うため、通常のテスト実行ではスキップします。
+
+```sh
+cargo test --locked --test site_document_test -- --ignored --nocapture
+```
+
+この検査ではログインやページ内スクリプトの実行は行いません。フォーム送信とタイムライン形式の JSON 取得は `cargo security-audit --dynamic-only` でローカルの模擬サイトを使って確認できます。[現在の対応範囲と実用化の判定基準](./docs/ja/site-compatibility.md)を参照してください。
+
+### Web Platform Tests
+
+既定では `.local/wpt` の公式 WPT を全件読み込みます。初回の取得手順と対応範囲は [WPT ランナー](./tests/wpt/README.md) を参照してください。
+
+```bash
+cargo run --release --example wpt -- --list
+cargo run --release --example wpt -- --json target/wpt.json
+cargo run --example wpt -- --root tests/wpt
 ```
 
 ## 貢献

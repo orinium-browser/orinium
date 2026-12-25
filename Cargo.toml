@@ -4,62 +4,76 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
-[workspace]
-resolver = "3"
+[features]
+default = ["css_unknown_prop"]
+
+css_unknown_prop = []
+dhat-heap = ["dep:dhat"]
+# Compiles in timing instrumentation and its log output
+# (`[LayoutMetrics]`, `[JsMetrics]`, `TextMeasurer`, `TextRenderer`, …).
+profile = []
+
+[[bench]]
+harness = false
+name = "cache_bench"
+
+[[bench]]
+harness = false
+name = "page_bench"
 
 [dependencies]
-dhat = "0.3.3"
+dhat = { version = "0.3.3", optional = true }
 
 orinium_text = { git = "https://github.com/orinium-browser/orinium_text", rev = "e647a94996f72caacaaa06322ddb75cde06077f5" }
 
-ab_glyph = "0.2"
 anyhow = "1.0"
+arboard = "3.7"
 base64 = "0.23"
-brotli-decompressor = "4"
+brotli-decompressor = "6.0"
 bytemuck = { version = "1.25", features = ["derive"] }
+cookie_store = { version = "0.22.1", default-features = false }
 cpal = "0.18.1"
 dark-light = "3.0"
 entities = "1.0.1"
 env_logger = "0.11.10"
 etagere = "0.3.0"
 flate2 = "1.1.10"
-fontdue = "0.9.3"
-getrandom = "0.3"
+getrandom = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 image = "0.25.10"
 ipc-channel = "0.23.0"
 log = "0.4.32"
-lru = "0.18"
-once_cell = "1.21.4"
-pixi_byte = { git = "https://github.com/orinium-browser/pixi_byte", rev = "74468af" }
+lru = "0.19"
+pixi_byte = { git = "https://github.com/orinium-browser/pixi_byte", rev = "74fdd333555bada0ea3ff435837f004b42dae3a1" }
 pollster = "1.0"
 rustls = { version = "0.23.40", default-features = false, features = ["tls12"] }
 rustls-native-certs = "0.8.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smol_str = "0.3.6"
+stacker = "0.1.25"
 swash = { version = "0.2.10", features = ["render", "scale"] }
 symphonia = { version = "0.6.0", features = ["aac", "flac", "mp3", "vorbis", "wav"] }
 tokio = { version = "1.52", features = ["fs", "io-std", "net", "rt", "time"] }
 tokio-rustls = "0.26.4"
 ttf-parser = "0.25.1"
-ui_layout = { git = "https://github.com/098orin/ui_layout-rs", rev = "65b288349863ab568924f6cf75bde79ce1a45c60" }
+ui_layout = { git = "https://github.com/098orin/ui_layout-rs.git", rev = "8da9837c71e030cb826f0545c25b8f0064671516" }
+unicode-segmentation = "1.14.0"
 url = "2.5"
-wgpu = "30.0.1"
-wgpu-types = "30.0.1"
+wgpu = "31.0.1"
 winit = "0.30.13"
 
 [dev-dependencies]
 colored = "3.1.1"  # コマンドラインハイライト用
+criterion = "0.8"
+percent-encoding = "2.3"
+serde_yaml_ng = "0.10"
 strsim = "0.11.1"
 
-[features]
-dhat-heap = []
-# Compiles in timing instrumentation and its log output
-# (`[LayoutMetrics]`, `[JsMetrics]`, `TextMeasurer`, `TextRenderer`, …).
-profile = []
+[workspace]
+resolver = "3"
 
 [profile.dev.package.pixi_byte]
 opt-level = 3

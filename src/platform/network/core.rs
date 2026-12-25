@@ -26,6 +26,11 @@ use std::sync::{Arc, RwLock};
 use tokio::{net::TcpStream, runtime::Runtime, task::LocalSet};
 use tokio_rustls::TlsConnector;
 
+/// Upper bound on a decoded response body (before or after decompression),
+/// guarding against memory exhaustion from oversized or decompression-bomb
+/// responses.
+const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Per-thread driver for the shared network state.
 ///
 /// The tokio runtime and its [`LocalSet`] are `!Send`, so each pool worker
@@ -73,7 +78,7 @@ impl AsyncNetworkCore {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct StatusCode(pub(crate) u16);
+pub struct StatusCode(pub u16);
 
 impl From<hyper::StatusCode> for StatusCode {
     fn from(value: hyper::StatusCode) -> Self {
@@ -122,6 +127,7 @@ pub struct SharedNetState {
     insecure_tls_config: Arc<ClientConfig>,
     network_config: RwLock<Arc<NetworkConfig>>,
     cache: super::Cache,
+    cookies: super::CookieStore,
 }
 
 impl SharedNetState {
@@ -131,12 +137,17 @@ impl SharedNetState {
             insecure_tls_config: Arc::new(Self::build_tls_config(false)),
             network_config: RwLock::new(Arc::new(NetworkConfig::default())),
             cache: super::Cache::new(),
+            cookies: super::CookieStore::new(),
         }
     }
 
     pub fn set_network_config(&self, config: NetworkConfig) {
+        let mut active = self.network_config.write().unwrap();
         self.cache.set_enabled(config.enable_cache);
-        *self.network_config.write().unwrap() = Arc::new(config);
+        if !config.enable_cookies || !config.verify_tls {
+            self.cookies.clear();
+        }
+        *active = Arc::new(config);
     }
 
     /// Removes all cached responses.
@@ -161,21 +172,27 @@ impl SharedNetState {
             let _ = roots.add(cert);
         }
 
+        let provider = CryptoProvider::get_default()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
         let mut config = if verify_certs {
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .expect("rustls default protocol versions must be usable")
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         } else {
-            let provider = CryptoProvider::get_default()
-                .expect("rustls default crypto provider must be installed");
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .expect("rustls default protocol versions must be usable")
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(SkipServerVerification(Arc::clone(
-                    provider,
+                    &provider,
                 ))))
                 .with_no_client_auth()
         };
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         config
     }
 }
@@ -193,12 +210,30 @@ impl AsyncNetworkCore {
             .map_err(|_| NetworkError::HttpRequestFailed)?;
         let mut body = request.body.clone();
         let mut headers = request.headers.clone();
-        let user_agent = self.inner.network_config.read().unwrap().user_agent.clone();
+        let mut use_cookies = request.use_cookies;
         let mut redirects = 0usize;
 
         loop {
-            let cache_headers = effective_cache_headers(&headers, &user_agent);
-            if method == Method::GET
+            let config = self.inner.network_config.read().unwrap().clone();
+            let cookie_url = if use_cookies && config.enable_cookies && config.verify_tls {
+                url::Url::parse(&current.to_string()).ok()
+            } else {
+                None
+            };
+            let mut outgoing = headers.clone();
+            if let Some(url) = &cookie_url
+                && let Some(value) = self.inner.cookies.get_cookie_header(url)
+            {
+                outgoing.push(("Cookie".into(), value));
+            }
+            // Keep session identifiers and personalized bodies out of the shared cache.
+            let cacheable = method == Method::GET
+                && !outgoing.iter().any(|(name, _)| {
+                    name.eq_ignore_ascii_case("cookie")
+                        || name.eq_ignore_ascii_case("authorization")
+                });
+            let cache_headers = effective_cache_headers(&outgoing, &config.user_agent);
+            if cacheable
                 && let Some(cached) = self
                     .inner
                     .cache
@@ -208,15 +243,29 @@ impl AsyncNetworkCore {
                 return Ok(cached);
             }
 
-            let resp = self
-                .send_request(&current, &method, &headers, &body)
-                .await?;
+            let resp = tokio::time::timeout(
+                config.read_timeout,
+                self.send_request(&current, &method, &outgoing, &body),
+            )
+            .await
+            .map_err(|_| NetworkError::Timeout)??;
 
-            if self.inner.network_config.read().unwrap().follow_redirects
-                && hyper::StatusCode::try_from(resp.status.0)
-                    .map_err(|_| NetworkError::InvalidIpcStatusCode)?
-                    .is_redirection()
+            let cookies: Vec<_> = resp
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, value)| value.clone())
+                .collect();
+            if !cookies.is_empty()
+                && let Some(url) = &cookie_url
             {
+                let active = self.inner.network_config.read().unwrap();
+                if Arc::ptr_eq(&active, &config) {
+                    self.inner.cookies.set_cookies(url, &cookies);
+                }
+            }
+            let status = resp.status.as_u16();
+            if config.follow_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if redirects >= 10 {
                     return Err(NetworkError::TooManyRedirects);
                 }
@@ -228,25 +277,37 @@ impl AsyncNetworkCore {
                     .map(|(_, v)| v)
                 {
                     let next = resolve_redirect(&current, loc)?;
-                    strip_origin_bound_headers_on_cross_origin_redirect(
+                    let same_origin = strip_origin_bound_headers_on_cross_origin_redirect(
                         &current,
                         &next,
                         &mut headers,
                     );
+                    use_cookies &= same_origin;
                     current = next;
-                    if resp.status.as_u16() == 303
-                        || ((resp.status.as_u16() == 301 || resp.status.as_u16() == 302)
-                            && method == Method::POST)
+                    if (status == 303 && method != Method::GET && method != Method::HEAD)
+                        || (matches!(status, 301 | 302) && method == Method::POST)
                     {
                         method = Method::GET;
                         body.clear();
+                        headers.retain(|(name, _)| {
+                            !matches!(
+                                name.to_ascii_lowercase().as_str(),
+                                "content-encoding"
+                                    | "content-language"
+                                    | "content-location"
+                                    | "content-type"
+                                    | "content-length"
+                            )
+                        });
+                    } else if !same_origin && !body.is_empty() {
+                        return Err(NetworkError::CrossOriginBodyRedirect);
                     }
                     redirects += 1;
                     continue;
                 }
             }
 
-            if method == Method::GET && resp.status.is_success() {
+            if cacheable && cookies.is_empty() && resp.status.is_success() {
                 self.inner
                     .cache
                     .set_for_request(&current.to_string(), &resp, &cache_headers);
@@ -309,7 +370,17 @@ impl AsyncNetworkCore {
                 self.inner.network_config.read().unwrap().user_agent.clone(),
             );
         if !is_h2 {
-            request = request.header("Host", host);
+            let authority = uri.authority().ok_or(NetworkError::MissingHost)?.as_str();
+            request = request.header("Host", authority.rsplit('@').next().unwrap_or(host));
+        }
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+        {
+            request = request.header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            );
         }
         if !headers
             .iter()
@@ -332,6 +403,14 @@ impl AsyncNetworkCore {
         let req = request
             .body(Full::new(Bytes::copy_from_slice(body)))
             .map_err(|_| NetworkError::HttpRequestFailed)?;
+        log::debug!(
+            target: "network",
+            "request {} {} via {} headers={:?}",
+            method,
+            request_uri,
+            if is_h2 { "h2" } else { "http1" },
+            req.headers().keys().collect::<Vec<_>>()
+        );
 
         let mut res = match &mut sender {
             HttpSender::Http1(s) => s
@@ -371,6 +450,9 @@ impl AsyncNetworkCore {
         while let Some(frame) = res.frame().await {
             let frame = frame.map_err(|_| NetworkError::HttpResponseFailed)?;
             if let Some(chunk) = frame.data_ref() {
+                if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
+                    return Err(NetworkError::ResponseTooLarge);
+                }
                 body.extend_from_slice(chunk);
             }
         }
@@ -380,7 +462,7 @@ impl AsyncNetworkCore {
             .get("content-encoding")
             .and_then(|v| v.to_str().ok())
             .map(|v| v.to_string());
-        let body = Self::decode_content(content_encoding.as_deref(), body);
+        let body = Self::decode_content(content_encoding.as_deref(), body)?;
 
         Ok(Response {
             url,
@@ -393,51 +475,54 @@ impl AsyncNetworkCore {
 
     /// Decodes a response body according to the `Content-Encoding` header value
     /// (e.g. `gzip`, `deflate`, `br`). Unknown or undecodable encodings leave
-    /// the body untouched.
-    fn decode_content(encoding: Option<&str>, mut body: Vec<u8>) -> Vec<u8> {
+    /// the body untouched; a decoded body larger than
+    /// [`MAX_RESPONSE_BODY_BYTES`] is rejected.
+    fn decode_content(encoding: Option<&str>, mut body: Vec<u8>) -> Result<Vec<u8>, NetworkError> {
         let Some(encoding) = encoding else {
-            return body;
+            return Ok(body);
         };
         for part in encoding.split(',').map(|s| s.trim().to_ascii_lowercase()) {
-            body = match part.as_str() {
-                "gzip" | "x-gzip" => Self::gunzip(&body).unwrap_or(body),
-                "deflate" => Self::inflate(&body).unwrap_or(body),
-                "br" => Self::brotli(&body).unwrap_or(body),
-                _ => body,
+            let decoded = match part.as_str() {
+                "gzip" | "x-gzip" => Self::read_decompressed(GzDecoder::new(&body[..]))?,
+                "deflate" => match Self::read_decompressed(ZlibDecoder::new(&body[..]))? {
+                    Some(decoded) => Some(decoded),
+                    None => Self::read_decompressed(RawDeflateDecoder::new(&body[..]))?,
+                },
+                "br" => Self::read_decompressed(BrotliDecompressor::new(&body[..], 1 << 16))?,
+                _ => None,
             };
+            if let Some(decoded) = decoded {
+                body = decoded;
+            }
         }
-        body
+        Ok(body)
     }
 
-    fn gunzip(body: &[u8]) -> Option<Vec<u8>> {
+    /// Reads a decompression stream to completion.
+    ///
+    /// Returns `Ok(None)` when the stream cannot be decoded (matching the
+    /// previous lenient behavior of leaving the body untouched), and
+    /// `Err(ResponseTooLarge)` when the decoded output would exceed
+    /// [`MAX_RESPONSE_BODY_BYTES`].
+    fn read_decompressed<R: std::io::Read>(reader: R) -> Result<Option<Vec<u8>>, NetworkError> {
         let mut output = Vec::new();
-        GzDecoder::new(body).read_to_end(&mut output).ok()?;
-        Some(output)
-    }
-
-    /// HTTP `deflate` is zlib-wrapped in practice; fall back to raw DEFLATE if
-    /// some servers omit the zlib header.
-    fn inflate(body: &[u8]) -> Option<Vec<u8>> {
-        let mut output = Vec::new();
-        if ZlibDecoder::new(body).read_to_end(&mut output).is_ok() {
-            return Some(output);
+        let mut limited = reader.take(MAX_RESPONSE_BODY_BYTES as u64 + 1);
+        match limited.read_to_end(&mut output) {
+            Ok(_) if output.len() > MAX_RESPONSE_BODY_BYTES => Err(NetworkError::ResponseTooLarge),
+            Ok(_) => Ok(Some(output)),
+            Err(_) => Ok(None),
         }
-        let mut output = Vec::new();
-        RawDeflateDecoder::new(body).read_to_end(&mut output).ok()?;
-        Some(output)
-    }
-
-    fn brotli(body: &[u8]) -> Option<Vec<u8>> {
-        let mut output = Vec::new();
-        BrotliDecompressor::new(body, 1 << 16)
-            .read_to_end(&mut output)
-            .ok()?;
-        Some(output)
     }
 
     async fn get_or_create_sender(&self, key: &HostKey) -> Result<HttpSender, NetworkError> {
-        if let Some(s) = self.sender_pool.write().unwrap().get_connection(key) {
-            return Ok(s);
+        loop {
+            let pooled = self.sender_pool.write().unwrap().get_connection(key);
+            let Some(mut sender) = pooled else { break };
+            // Check before dispatch. A request that has already been sent
+            // must never be replayed just because its transport failed.
+            if sender.ready().await.is_ok() {
+                return Ok(sender);
+            }
         }
 
         self.create_connection(key).await
@@ -445,8 +530,10 @@ impl AsyncNetworkCore {
 
     async fn create_connection(&self, key: &HostKey) -> Result<HttpSender, NetworkError> {
         let addr = format!("{}:{}", key.host, key.port);
-        let stream = TcpStream::connect(addr)
+        let connect_timeout = self.inner.network_config.read().unwrap().connect_timeout;
+        let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
             .await
+            .map_err(|_| NetworkError::Timeout)?
             .map_err(|_| NetworkError::ConnectionFailed)?;
 
         if key.scheme == Scheme::HTTPS {
@@ -492,7 +579,8 @@ impl AsyncNetworkCore {
         let pool = Arc::clone(&self.sender_pool);
         tokio::task::spawn_local(async move {
             let _ = conn.await;
-            pool.write().unwrap().remove_connection(&key);
+            // Another connection to the same host may have completed first.
+            pool.write().unwrap().prune_closed(&key);
         });
     }
 }
@@ -578,7 +666,7 @@ fn strip_origin_bound_headers_on_cross_origin_redirect(
     current: &Uri,
     next: &Uri,
     headers: &mut Vec<(String, String)>,
-) {
+) -> bool {
     let origins_match = matches!(
         (uri_origin(current), uri_origin(next)),
         (Some(current), Some(next)) if current == next
@@ -586,6 +674,7 @@ fn strip_origin_bound_headers_on_cross_origin_redirect(
     if !origins_match {
         strip_origin_bound_headers(headers);
     }
+    origins_match
 }
 
 fn effective_cache_headers(
@@ -649,6 +738,39 @@ mod tests {
         assert_eq!(headers.len(), 3);
         strip_origin_bound_headers_on_cross_origin_redirect(&current, &cross_origin, &mut headers);
         assert_eq!(headers, [("X-Request".to_string(), "keep".to_string())]);
+    }
+
+    #[test]
+    fn redirect_never_escalates_scheme_to_file() {
+        let base: Uri = "https://example.test/start".parse().unwrap();
+        let next = resolve_redirect(&base, "file:///etc/passwd").unwrap();
+        assert_eq!(next.scheme_str(), Some("https"));
+        assert_eq!(next.authority().unwrap().as_str(), "example.test");
+    }
+
+    #[test]
+    fn redirect_never_escalates_scheme_to_resource() {
+        let base: Uri = "https://example.test/start".parse().unwrap();
+        let next = resolve_redirect(&base, "resource:///devtools/index.html").unwrap();
+        assert_eq!(next.scheme_str(), Some("https"));
+        assert_eq!(next.authority().unwrap().as_str(), "example.test");
+    }
+
+    #[test]
+    fn redirect_keeps_http_and_https_absolute_locations() {
+        let base: Uri = "https://example.test/start".parse().unwrap();
+        assert_eq!(
+            resolve_redirect(&base, "http://other.test/x")
+                .unwrap()
+                .scheme_str(),
+            Some("http")
+        );
+        assert_eq!(
+            resolve_redirect(&base, "https://other.test/x")
+                .unwrap()
+                .scheme_str(),
+            Some("https")
+        );
     }
 
     fn serve_keep_alive_connection(mut stream: std::net::TcpStream) {
@@ -740,6 +862,7 @@ mod tests {
         let response = core
             .fetch_request_blocking(&NetworkRequest {
                 url: format!("http://{address}/submit"),
+                use_cookies: false,
                 method: "POST".to_string(),
                 headers: vec![("X-Orinium-Test".to_string(), "yes".to_string())],
                 body: b"hello".to_vec(),
@@ -752,6 +875,66 @@ mod tests {
         assert!(request.to_ascii_lowercase().contains("x-orinium-test: yes"));
         assert!(request.to_ascii_lowercase().contains("accept-language: "));
         assert!(request.ends_with("\r\n\r\nhello"));
+    }
+
+    #[test]
+    fn session_requests_bypass_cache_and_disabling_cookies_clears_the_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = spawn_keep_alive_server(listener);
+        let url = url::Url::parse(&format!("http://{address}/feed")).unwrap();
+        let state = Arc::new(SharedNetState::new());
+        let core = AsyncNetworkCore::new(Arc::clone(&state));
+        state
+            .cookies
+            .set_cookies(&url, &["sid=fixture; HttpOnly".into()]);
+        let mut request = NetworkRequest::get(url.as_str());
+        request.use_cookies = true;
+        core.fetch_request_blocking(&request).unwrap();
+        assert!(state.cache.is_empty());
+        state.set_network_config(NetworkConfig {
+            enable_cookies: false,
+            ..Default::default()
+        });
+        assert!(state.cookies.get_cookie_header(&url).is_none());
+        core.fetch_request_blocking(&request).unwrap();
+        assert_eq!(state.cache.len(), 1);
+    }
+
+    #[test]
+    fn same_worker_fetches_again_after_connection_close() {
+        use std::io::{BufRead, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for path in ["page", "script"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    format!("GET /{path} HTTP/1.1")
+                );
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{path}",
+                    path.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let core = AsyncNetworkCore::new(Arc::new(SharedNetState::new()));
+        for path in ["page", "script"] {
+            let response = core
+                .fetch_request_blocking(&NetworkRequest::get(format!("http://{address}/{path}")))
+                .unwrap_or_else(|error| panic!("GET /{path} failed: {error:?}"));
+            assert_eq!(response.body, path.as_bytes());
+        }
+        server.join().unwrap();
     }
 
     #[test]
@@ -769,6 +952,7 @@ mod tests {
             .fetch_request_blocking(&NetworkRequest::get(format!("http://{address}/first")))
             .unwrap();
         assert_eq!(first.body, b"ok:GET /first HTTP/1.1");
+        assert!(!core_a.sender_pool.read().unwrap().is_empty());
 
         // Worker B must open its own connection for the same host instead of
         // checking out the sender parked on A's idle runtime, where nobody
@@ -787,5 +971,41 @@ mod tests {
             .fetch_request_blocking(&NetworkRequest::get(format!("http://{address}/third")))
             .unwrap();
         assert_eq!(third.body, b"ok:GET /third HTTP/1.1");
+    }
+
+    #[test]
+    fn decode_content_gzip_round_trips() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write as _;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"hello world").unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let decoded =
+            AsyncNetworkCore::decode_content(Some("gzip"), compressed).expect("decodes gzip");
+        assert_eq!(decoded, b"hello world");
+    }
+
+    #[test]
+    fn decode_content_rejects_decompression_bomb() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write as _;
+
+        // Compresses to a few KiB but expands past the body limit.
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder
+            .write_all(&vec![0_u8; MAX_RESPONSE_BODY_BYTES + 1024])
+            .unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(
+            compressed.len() < MAX_RESPONSE_BODY_BYTES,
+            "payload must be a bomb (small on the wire)"
+        );
+
+        assert!(matches!(
+            AsyncNetworkCore::decode_content(Some("gzip"), compressed),
+            Err(NetworkError::ResponseTooLarge)
+        ));
     }
 }
