@@ -9,6 +9,38 @@ use crate::browser::core::webview::MAX_POST_LAYOUT_PASSES;
 
 const REVEAL_URL: &str = "resource:///test/reveal.html";
 
+const REVEAL_FIXTURE: &str = r#"<!doctype html>
+<html>
+<head>
+<style>
+  html, body { margin: 0; padding: 0; }
+  header { height: 100vh; }
+  .reveal { height: 400px; }
+</style>
+</head>
+<body>
+  <header></header>
+  <section class="reveal">1</section>
+  <section class="reveal">2</section>
+  <section class="reveal">3</section>
+  <section class="reveal">4</section>
+  <section class="reveal">5</section>
+  <script>
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add("visible");
+          observer.unobserve(entry.target);
+        }
+      });
+    });
+    document.querySelectorAll(".reveal").forEach(function (el) {
+      observer.observe(el);
+    });
+  </script>
+</body>
+</html>"#;
+
 /// Number of elements carrying `class_name` that also have `required_class`.
 fn count_with_class(harness: &PipelineHarness, class_name: &str, required_class: &str) -> usize {
     harness
@@ -21,7 +53,7 @@ fn count_with_class(harness: &PipelineHarness, class_name: &str, required_class:
 #[test]
 fn reveal_page_reveals_sections_as_they_scroll_into_view() {
     let mut harness = PipelineHarness::new((800.0, 600.0));
-    harness.load_url(REVEAL_URL);
+    harness.load_html(REVEAL_URL, REVEAL_FIXTURE);
 
     assert_eq!(
         harness.elements_by_class("reveal").len(),
