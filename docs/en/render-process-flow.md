@@ -1,60 +1,107 @@
-# Prerequisites
-## Creating the application's main event loop
-`EventLoop` is the mechanism that receives events from the OS and delivers them to the application.
+# Window Loop and Drawing Flow
+
+This document explains the flow from the OS event loop to the screen.
+For page loading, CSS, scripts, and layout, see [rendering-pipeline.md](./rendering-pipeline.md).
+For GPU drawing internals, see [renderer.md](./renderer.md).
+
+## 1. Startup
+
 ```rust
-let event_loop = EventLoop::<State>::with_user_event().build()?;
-let mut app = App::new();
+let mut tab = Tab::default();
+tab.navigate("resource:///test/test.html".parse()?);
 
-event_loop.run_app(&mut app)?;
-```
-### What happens inside `run_app()`
-1. **Create the `EventLoop`**
-   * Prepare communication with the OS.
-   * The loop runs until the application is closed (an infinite loop from the app's point of view).
-
-2. **Call `run_app`**
-   * The event loop starts.
-   * It processes OS events in order and forwards them to the `App`.
-   * The `App` receives events through functions like `update()` and `render()`.
-
-3. **Run until the app exits**
-   * Closing the window triggers events such as `Event::LoopDestroyed` and the loop ends.
-
-
-### Roles summary
-| Concept       | Role                                                                |
-|---------------|---------------------------------------------------------------------|
-| **EventLoop** | A bridge between the OS and the app; the entrypoint for all events. |
-| **App**       | Your application's logic; it reacts to received events.             |
-| **run_app()** | Starts the loop and runs the application.                           |
-
-
-# What we implement in Orinium
-## `GpuRenderer`
-* `src/platform/renderer/` (`gpu.rs`)
-Lifecycle
-```rust
-BrowserApp::default()
- └── BrowserApp::run()
-      └── system::App::new()
-           └── GpuRenderer::new()   ← GPU initialization
-system::App::set_draw_commands()
- └── GpuRenderer::update_draw_commands()
-EventLoop: RedrawRequested
- └── system::App::render()
-      └── GpuRenderer::render() ← per-frame rendering
-EventLoop: Resized
- └── system::App::resize()
-      └── GpuRenderer::resize()
-App shutdown
- └── GpuRenderer is dropped and GPU resources are freed
-
+let mut browser = BrowserApp::default();
+browser.set_default_ui(BrowserUi::with_tab(tab));
+browser.run()?;
 ```
 
-| Phase    | Function                 | Primary responsibilities          | When it's called                                    |
-|----------|--------------------------|-----------------------------------|-----------------------------------------------------|
-| Init     | `new()`                  | Create GPU instance and pipelines | Inside `BrowserApp::run()` → `system::App::new()`   |
-| Update   | `update_draw_commands()` | Update vertex and text buffers    | When shapes or text change                          |
-| Render   | `render()`               | Render a single frame             | Each frame or after `request_redraw()`              |
-| Resize   | `resize()`               | Update buffers and font regions   | On window size changes                              |
-| Shutdown | `Drop`                   | Free GPU memory and resources     | On app exit                                         |
+`BrowserApp::run()` creates `platform::system::App` and starts the `winit` event loop.
+`platform::system::App` talks to `BrowserApp` through the `BrowserHost` trait.
+
+```
+main
+ └─ BrowserApp::run
+     └─ platform::system::App::new(Box<dyn BrowserHost>)
+         └─ EventLoop::run_app
+             └─ App::resumed
+                 ├─ GpuRenderer::new(window, font_path)
+                 └─ BrowserHost::open_window(window_id, geometry, ...)
+```
+
+## 2. Event loop flow
+
+```
+OS / winit
+  │ WindowEvent
+  ▼
+platform::system::App::window_event
+  └─ BrowserHost::handle_window_event(window_id, event, sink)
+       └─ BrowserApp::handle_window_event
+            ├─ BrowserUi::handle_window_event
+            │    ├─ Handles input, scroll, resize, and IME
+            │    └─ Calls BrowserUi::redraw for RedrawRequested
+            └─ BrowserApp::tick
+                 ├─ Collects network results
+                 ├─ Advances all tabs with BrowserUi::tick
+                 └─ Sends fetch requests to BrowserResourceLoader
+  │ ShellCommand
+  ▼
+App handles the ShellCommand
+  ├─ RequestRedraw -> window.request_redraw()
+  ├─ RenameWindowTitle -> window.set_title(...)
+  ├─ SetCursorIcon / SetImeAllowed
+  ├─ OpenNewWindow -> create_window(...)
+  └─ Exit -> closes the window
+```
+
+`platform::system::App` handles only `ShellCommand`, which `platform` defines; it does not handle `BrowserCommand`.
+This boundary keeps the event loop from knowing `browser` types.
+
+## 3. Redraw triggers
+
+A redraw starts in one of these cases.
+
+- Input or page work returns `BrowserCommand::RequestRedraw`.
+- The OS sends `WindowEvent::RedrawRequested`.
+- `about_to_wait` receives true from `BrowserHost::poll_window` (animations and audio updates).
+- The window is resized or the display scale changes.
+
+## 4. Drawing one frame
+
+```
+BrowserUi::redraw(sink)
+  └─ BrowserRenderer::redraw(&mut tabs, active_tab, sink)
+       ├─ BrowserRenderer::rebuild
+       │    ├─ Computes the chrome content rect
+       │    ├─ Tab::draw generates page DrawCommand values
+       │    ├─ Chrome::draw adds tabs and other chrome
+       │    └─ ContextMenu::draw adds the menu
+       ├─ DrawSink::upload(commands)
+       └─ DrawSink::present()
+            └─ GpuRenderer::render() (the default sink)
+```
+
+- `Tab::draw` runs placement again if the viewport size changed.
+- Page draw commands sit inside a clip and translation, so they do not overlap the chrome.
+- `DrawSink::upload` only prepares drawing. `present` shows the frame.
+- If `present` fails, the browser logs the error and keeps running.
+
+## 5. Window changes
+
+- `WindowEvent::Resized`: `BrowserUi` updates the draw size, calls `sink.resize`, and redraws.
+- `WindowEvent::ScaleFactorChanged`: calls `sink.set_scale_factor`, updates logical pixels, and redraws.
+- A new window is created by `App::create_window` from `ShellCommand::OpenNewWindow`.
+
+## 6. Entry points for testing
+
+- To inspect draw commands headlessly, use `examples/tests` commands such as `dump_draw_command` ([DEVELOP.md](./DEVELOP.md)).
+- To run the drawing path without a GPU, replace the sink with a test `DrawSink` implementation ([renderer.md](./renderer.md)).
+- To check the real event loop and window, start the GUI app.
+
+## 7. Related documents
+
+- [rendering-pipeline.md](./rendering-pipeline.md): page load to draw command generation
+- [renderer.md](./renderer.md): GPU renderer and `DrawSink`
+- [architecture.md](./architecture.md): layer structure and dependency direction
+- [components.md](./components.md): `engine::ui` custom components
+- [DEVELOP.md](./DEVELOP.md): development test commands

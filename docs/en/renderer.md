@@ -1,134 +1,128 @@
 # platform::renderer
 
-### Startup Flow
-1. Process start
-   - The renderer is started by command line or a process manager (`GpuRenderer::new()`).
+`platform::renderer` is the layer that draws `Vec<DrawCommand>` on the GPU.
+This document describes the GPU backend and the `DrawSink` implementation.
+For the window event flow, see [render-process-flow.md](./render-process-flow.md).
+For the flow from a page to draw commands, see [rendering-pipeline.md](./rendering-pipeline.md).
 
-2. Load initial configuration
-   - Load settings (the `RendererConfig` struct). Required fields include: width, height, backend, enable_vsync, memory_limits.
-   - Configuration validation: startup fails on invalid values (fatal error). If an error is returned to the main process, notify it during the startup handshake.
+## 1. Module layout
 
-3. Initialize logging and metrics
-   - Initialize structured logging (e.g., JSON).
-   - Register metrics collection pipeline (frame time, memory, GPU utilization).
+| File                    | Role                                                                                        |
+| ----------------------- | ------------------------------------------------------------------------------------------- |
+| `draw_sink.rs`          | The `DrawSink` trait and `DrawError`, which define the destination for drawing results      |
+| `gpu.rs`                | `GpuRenderer`, which uses `wgpu`. The default `DrawSink` implementation                     |
+| `mesh.rs`               | `MeshBuilder`, which converts `DrawCommand` values into vertices, text sections, and images |
+| `image.rs`              | `ImageRenderer`, which prepares and draws image textures                                    |
+| `text/text_renderer.rs` | Text layout, glyph rasterization, and drawing                                               |
+| `text/atlas.rs`         | Glyph cache (`GlyphAtlas`)                                                                  |
+| `text/global_font.rs`   | Font system and extra font loading                                                          |
+| `text_cache.rs`         | Cache for text measurement and layout                                                       |
+| `text_measurer.rs`      | `PlatformTextMeasurer`, the implementation of `engine::bridge::text::TextMeasurer`          |
+| `shader/*.wgsl`         | WGSL shaders for shapes, text, and images                                                   |
 
-4. Initialize GPU backend
-   - Initialize the GPU context for the selected backend (physical device selection, swapchain/surface creation, command pool creation, etc.).
-   - On failure: abort startup and return details to main (`RenderError::GpuInit`).
+## 2. Startup and initialization
 
-5. Create IPC endpoint (listen)
-   - Create an OS-native named pipe (Windows) or a Unix domain socket / TCP listener and wait for connections.
-   - Start an async listener and prepare to accept connections from the main process.
+`GpuRenderer` has two startup paths.
 
-Output: GPU context established and IPC listening.
+- `GpuRenderer::new(window, font_path)`: draws to an OS window. It creates a `wgpu::Surface` from `Arc<Window>`.
+- `GpuRenderer::offscreen(width, height)`: draws without a window. The headless `snapshot()` path uses this mode.
 
-### Handshake & Authentication Flow
+Startup initializes the renderer in this order.
 
-1. Main process establishes connection
-   - A socket connection is opened by the main process, or a preopened handle provided by the parent is used to establish the communication channel.
+1. Create the `wgpu::Instance` and `Surface`.
+2. Acquire the GPU adapter, device, and queue.
+3. Choose the surface format and size, then configure the surface.
+4. Create the main shape pipeline.
+5. Create `MeshBuilder`, `ImageRenderer`, and `TextRenderer` when needed.
 
-2. Exchange versions and capabilities
-   - Each side exchanges messages announcing protocol version, supported features (e.g., extended shaders, capture_frame), and message compression methods.
-   - Example messages: `HandshakeRequest { version: 1, features: [...] }` / `HandshakeResponse { accepted: true, renderer_version: "x.y" }`.
+The `ORINIUM_WGPU_BACKEND` environment variable selects the backend (`gl`, `vulkan`, `metal`, `dx12`, `primary`).
+Without it, the renderer chooses a backend for the environment. For example, it prefers GL on WSLg with Wayland.
 
-3. Authentication (optional but recommended)
-   - Validate tokens or inter-process signatures provided via startup arguments to authorize communication.
-   - On failure: drop the connection and log the event.
+## 3. The DrawSink contract
 
-4. Sync initial state
-   - Receive initial rendering state from main (initial DrawList/scene tree) and a list of required resources (textures, fonts).
+The `browser` layer does not know `GpuRenderer` directly.
+It passes draw commands through the `DrawSink` trait.
 
-On success: the renderer is ready to enter the main command receive loop.
+```rust
+pub trait DrawSink {
+    fn upload(&mut self, commands: &[DrawCommand]);
+    fn present(&mut self) -> Result<(), DrawError>;
+    fn resize(&mut self, size: (u32, u32));
+    fn set_scale_factor(&mut self, scale_factor: f64);
+}
+```
 
-### Initial Resource Load Flow
+- `upload` records the commands and prepares the next frame. It does not present.
+- `present` draws the recorded commands and shows the result.
+- `resize` and `set_scale_factor` report a new drawable size and display scale.
+- Failures are reported as `DrawError::Surface` or `DrawError::Rejected`.
 
-1. Receive resource requests
-   - Receive a list of `ResourceRequest` items from main and assign priorities (whether the resource is critical for display).
+Because `upload` and `present` are separate, a sink can record without a window, or draw offscreen.
+The default implementation is `GpuRenderer`. `platform::system::App` owns one sink per window.
 
-2. Delegate to asynchronous loading workers
-   - File I/O and decoding (PNG/JPEG/font decoding) happen on worker threads.
-   - When loading completes, notify main with `ResourceLoaded(id)` or upload immediately internally.
+## 4. From commands to pixels
 
-3. GPU upload
-   - When data is ready for GPU transfer, push it to a deferred upload queue.
-   - Uploads are executed at GPU submission points to avoid race conditions.
+```
+DrawCommand stream
+  │  DrawSink::upload
+  ▼
+GpuRenderer::parse_draw_commands
+  ├─ MeshBuilder::build
+  │    ├─ Pushes and pops transforms and clips
+  │    ├─ Converts Fill into vertices (triangles)
+  │    ├─ Converts DrawText into text sections
+  │    └─ Converts image fills into image items
+  ├─ Updates the vertex buffer
+  ├─ ImageRenderer::prepare prepares image textures
+  └─ TextRenderer::queue registers text sections
+       │
+       ▼
+DrawSink::present
+  └─ GpuRenderer::render
+       ├─ Acquires a frame from the surface
+       └─ render_view
+            ├─ Draws shapes with the main pipeline
+            ├─ Draws image items in order
+            └─ Draws text sections in order
+                 │
+                 ▼
+             Display
+```
 
-4. Fallbacks
-   - On load failure, prepare a placeholder (solid-color texture, etc.) and notify main with a `ResourceError`.
+`MeshBuilder` also builds a `DrawItem` list.
+`DrawItem` preserves the order of shapes, text, and images, and `render_view` draws in that order.
 
+## 5. Shapes and clipping
 
-### Main command receive loop (message processing loop)
+- Transforms are stacked by `PushTransform` and `PopTransform`.
+- Clips are stacked by `PushClip` and `PopClip`.
+- A fill path is split into triangles, and a solid or gradient color is put on each vertex.
+- Clips are intersected with the screen rectangle, and vertices outside the clip are clipped.
+- `DrawCommand::SystemUi` is not drawn currently.
 
-1. Receiver thread / async loop
-   - IPC receives messages asynchronously and pushes incoming `RenderCommand` values into the receive queue.
-   - Heavy work (decoding, font generation) is handed off to worker threads.
+## 6. Text
 
-2. Command prioritization
-   - Time-critical commands (Resize, Draw) are given higher priority.
-   - Batching: multiple Draw commands within the same frame are coalesced for efficiency.
+- `PlatformTextMeasurer` measures text width and height during layout.
+- `TextRenderer` caches font selection and shaping for each text section.
+- Glyphs are rasterized and uploaded to `GlyphAtlas`.
+- Gradient text and text outside the screen are culled when needed.
+- `text/global_font.rs` shares the font system.
 
-3. Apply commands
-   - Dequeue commands and apply them to internal state (scene graph, layer state).
-   - Resolve resource references as needed (if missing, request `ResourceRequest` from main or use a placeholder).
+## 7. Images
 
-4. Frame generation trigger
-   - If received commands require frame generation (explicit `Draw` or a VSync trigger), call `render_frame`.
-   - If periodic updates exist (VSync/Timer), those triggers can also invoke rendering.
+- `ImageRenderer` prepares a texture and bind group for each image item.
+- `ImageRenderer::prepare` creates and uploads textures.
+- `draw_at` draws the matching image item.
 
-### Frame generation (render_frame) flow — per-stage details
+## 8. Headless drawing
 
-Note: This flow describes the synchronous path for a single frame up to GPU submission.
+A renderer created by `GpuRenderer::offscreen` can call `snapshot(commands)`.
+`snapshot` draws to an offscreen texture, reads the pixels back, and returns an `RgbaImage`.
+The Chrome comparison uses this path. For the steps, see [site-compatibility.md](./site-compatibility.md).
 
-1. Command flattening
-   - Determine the DrawList to render for this frame from the current state.
-   - Use per-layer dirty flags to avoid unnecessary redraws.
+## 9. Related documents
 
-2. World-to-screen transform (coordinate/clip)
-   - Transform each DrawCommand's coordinate space to screen space.
-   - Compute clip regions and perform simple occlusion to reduce rendering load.
-
-3. Prepass (CPU-side preparation)
-   - Build vertex/index buffers and assemble uniform data.
-   - Register textures that are not yet uploaded into the upload queue.
-
-4. Batching and sorting
-   - Sort and batch draw calls by shader / blend mode / texture to minimize state changes.
-
-5. GPU command creation
-   - Record GPU command buffers and write the required pipeline bindings and draw commands.
-
-6. GPU submit
-   - Submit the command buffers to the GPU and optionally insert fences.
-   - In asynchronous paths the CPU returns to other work immediately; be careful with resource lifetime management.
-
-7. Presentation
-   - Present to the swapchain / surface (respect vsync when enabled).
-   - On success, optionally emit a `RenderEvent::FramePresented` to main.
-
-8. Post-processing (if needed)
-   - If a frame capture was requested, synchronously read pixels and return a `CapturedFrame`.
-   - Update GPU memory usage statistics and evaluate garbage collection triggers.
-
-Success criteria: Frame generation completed (submitted to GPU) or an explicit error returned to main.
-
-### Resource management flow (Resource lifecycle)
-
-1. Resource identification
-   - Each resource is managed by a unique ID (e.g., `Uuid`).
-   - Use reference counting plus generation numbers to invalidate stale handles.
-
-2. Lifecycle: Request → Load → Upload → Use → Evict
-   - Request: Receive `LoadResource(id, kind, data/url)` from main.
-   - Load: Decode and optimize (mipmap generation, etc.) on worker threads.
-   - Upload: Transfer to the GPU via the upload queue.
-   - Use: Referenced by DrawCommands.
-   - Evict: Release from GPU/CPU due to LRU, budget overrun, or explicit `UnloadResource`.
-
-3. Allocation policy
-   - Configure GPU memory budget via config. Evict low-priority resources when over budget.
-   - Critical resources (main UI textures) can be pinned manually.
-
-4. Errors and fallbacks
-   - Upload or decode failures produce `RenderEvent::Error(Resource(...))` and fall back to placeholders.
-
-Generated by chatGPT-5
+- [render-process-flow.md](./render-process-flow.md): event loop and redraw flow
+- [rendering-pipeline.md](./rendering-pipeline.md): page load to draw command generation
+- [architecture.md](./architecture.md): layer structure and dependency direction
+- [components.md](./components.md): `engine::ui` custom components
