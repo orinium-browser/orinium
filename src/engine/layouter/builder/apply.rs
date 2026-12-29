@@ -576,6 +576,14 @@ pub fn apply_declaration(
     if grid::handles(name) {
         return grid::apply(name, value, &mut ctx);
     }
+
+    #[cfg(feature = "css_unknown_prop")]
+    {
+        // Skip vendor prefixes
+        if !name.starts_with('-') {
+            log::debug!(target: "css_unknown_prop","Ignoring unknown CSS property for: {name}, {value:?}");
+        }
+    }
     None
 }
 
