@@ -26,19 +26,11 @@
 <a href=#26 id=26 data-nosnippet>26</a>        .unwrap_or(<span class="bool-val">false</span>)
 <a href=#27 id=27 data-nosnippet>27</a>}
 <a href=#28 id=28 data-nosnippet>28</a>
-<a href=#29 id=29 data-nosnippet>29</a><span class="attr">#[allow(dead_code)]
-<a href=#30 id=30 data-nosnippet>30</a></span><span class="kw">pub fn </span>load_global_font_data(data: Vec&lt;u8&gt;) -&gt; Vec&lt;orinium_text::FontKey&gt; {
+<a href=#29 id=29 data-nosnippet>29</a><span class="kw">pub fn </span>load_global_font_path(path: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Vec&lt;orinium_text::FontKey&gt;&gt; {
+<a href=#30 id=30 data-nosnippet>30</a>    <span class="kw">let </span>bytes = std::fs::read(path).ok()<span class="question-mark">?</span>;
 <a href=#31 id=31 data-nosnippet>31</a>    <span class="kw">let </span><span class="kw-2">mut </span>fs = GLOBAL_FONT_SYSTEM
 <a href=#32 id=32 data-nosnippet>32</a>        .lock()
 <a href=#33 id=33 data-nosnippet>33</a>        .expect(<span class="string">"GLOBAL_FONT_SYSTEM lock failed"</span>);
-<a href=#34 id=34 data-nosnippet>34</a>    fs.load_font_data(data)
+<a href=#34 id=34 data-nosnippet>34</a>    <span class="prelude-val">Some</span>(fs.load_font_data(bytes))
 <a href=#35 id=35 data-nosnippet>35</a>}
-<a href=#36 id=36 data-nosnippet>36</a>
-<a href=#37 id=37 data-nosnippet>37</a><span class="kw">pub fn </span>load_global_font_path(path: <span class="kw-2">&amp;</span>str) -&gt; <span class="prelude-ty">Option</span>&lt;Vec&lt;orinium_text::FontKey&gt;&gt; {
-<a href=#38 id=38 data-nosnippet>38</a>    <span class="kw">let </span>bytes = std::fs::read(path).ok()<span class="question-mark">?</span>;
-<a href=#39 id=39 data-nosnippet>39</a>    <span class="kw">let </span><span class="kw-2">mut </span>fs = GLOBAL_FONT_SYSTEM
-<a href=#40 id=40 data-nosnippet>40</a>        .lock()
-<a href=#41 id=41 data-nosnippet>41</a>        .expect(<span class="string">"GLOBAL_FONT_SYSTEM lock failed"</span>);
-<a href=#42 id=42 data-nosnippet>42</a>    <span class="prelude-val">Some</span>(fs.load_font_data(bytes))
-<a href=#43 id=43 data-nosnippet>43</a>}
 </code></pre></div></section></main></body></html>
