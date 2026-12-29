@@ -1,9 +1,10 @@
+use super::css_imports::{css_import_url, split_css_imports};
+use super::document_parse::parse_html;
 use super::geometry::{collect_js_layout_metrics, computed_style_declarations};
 use super::layout::{
     apply_fragment_scroll, apply_scroll_offsets, capture_scroll_offsets, fragment_layout_is_ready,
     percent_decode_fragment,
 };
-use super::loader::{css_import_url, parse_html, split_css_imports};
 use super::resources::collect_css_image_sources;
 use super::*;
 use crate::engine::js::JsLayoutMetrics;

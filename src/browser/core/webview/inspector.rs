@@ -148,7 +148,7 @@ fn style_inspection_target(
 ) -> Result<(NodeId, Option<String>), String> {
     let info = webview
         .loader
-        .docment_info
+        .document_info
         .as_ref()
         .ok_or_else(|| "no document".to_string())?;
     let node = webview
@@ -492,7 +492,7 @@ pub(super) fn handle(webview: &mut WebView, method: &str, params: &str) -> Resul
         _ => {}
     }
 
-    let Some(info) = webview.loader.docment_info.as_ref() else {
+    let Some(info) = webview.loader.document_info.as_ref() else {
         return Err("no document".to_string());
     };
     match method {

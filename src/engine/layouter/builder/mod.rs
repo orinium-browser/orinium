@@ -68,12 +68,10 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[allow(unused_imports)]
 use ui_layout::{
-    AlignContent, AlignItems, AutoSizeBehavior, BoxSizing, Clear as LayoutClear, Display,
-    FlexDirection, FlexWrap, Float as LayoutFloat, GridPlacement, GridPlacementEnd, GridRepeat,
-    GridTrack, InnerDisplay, ItemFragment, JustifyContent, JustifyItems, LayoutChild, LayoutNode,
-    Length, LengthOrAuto, OuterDisplay, Position, Style,
+    AlignItems, AutoSizeBehavior, BoxSizing, Clear as LayoutClear, Display, FlexDirection,
+    Float as LayoutFloat, GridPlacement, GridPlacementEnd, GridRepeat, GridTrack, InnerDisplay,
+    ItemFragment, JustifyItems, LayoutChild, LayoutNode, Length, LengthOrAuto, OuterDisplay, Style,
 };
 
 use super::css_resolver::{
@@ -81,14 +79,9 @@ use super::css_resolver::{
 };
 use super::match_cache::SelectorMatchCache;
 use super::text_layouter::TextFlowLayouter;
-#[allow(unused_imports)]
 use super::types::{
-    Background, BackgroundDimension, BackgroundOffset, BackgroundPosition, BackgroundPositionAxis,
-    BackgroundRepeat, BackgroundSize, BorderRadius, BorderStyle, Color, ColorScheme, ColorStop,
-    ContainerRole, ContainerStyle, CornerRadius, CssClear, CssFloat, FontStyle, FontWeight,
-    Gradient, GradientKind, InfoNode, InteractionState, LineHeight, NodeKind, Overflow,
-    RadialShape, RadialSizeKind, TextAlign, TextDecoration, TextFlowStyle, TextStyle,
-    TextTransform,
+    ColorScheme, ContainerRole, ContainerStyle, CssClear, CssFloat, InfoNode, InteractionState,
+    LineHeight, NodeKind, Overflow, TextFlowStyle, TextStyle, TextTransform,
 };
 
 pub(crate) const DEFAULT_LINE_FACTOR: f32 = 1.2;

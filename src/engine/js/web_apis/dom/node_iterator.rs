@@ -17,10 +17,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub(crate) const FILTER_ACCEPT: f64 = 1.0;
-#[allow(dead_code)]
 pub(crate) const FILTER_REJECT: f64 = 2.0;
-#[allow(dead_code)]
-pub(crate) const FILTER_SKIP: f64 = 3.0;
 
 pub(crate) const SHOW_ALL: u32 = 0xFFFFFFFF;
 pub(crate) const SHOW_ELEMENT: u32 = 0x1;
@@ -64,13 +61,6 @@ fn show_bit_for_type(node_type: u8) -> Option<u32> {
         NODE_PROCESSING_INSTRUCTION => Some(SHOW_PROCESSING_INSTRUCTION),
         _ => None,
     }
-}
-
-#[allow(dead_code)]
-fn expose_opt(vm: &mut VM, node: Option<NodeRef<HtmlNodeType>>) -> JSResult<JSValue> {
-    Ok(node
-        .map(|n| expose_node(vm, n).unwrap_or(JSValue::null()))
-        .unwrap_or(JSValue::null()))
 }
 
 /// The outcome of filtering a node during TreeWalker/NodeIterator traversal, as

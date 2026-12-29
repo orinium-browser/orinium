@@ -117,14 +117,14 @@ fn raster_limits() -> RasterLimits {
 }
 
 /// Reconfigure the rasterization limits, e.g. to scale them to device memory.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn configure_raster_limits(limits: RasterLimits) {
     *raster_limits_mutex().lock().unwrap() = limits;
 }
 
 /// Scale the rasterization limits to the host's device memory so large
 /// viewports cannot exhaust RAM on low-memory devices.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn configure_raster_limits_for_device_memory(device_memory_bytes: u64) {
     let limits = if device_memory_bytes >= 8 * 1024 * 1024 * 1024 {
         RasterLimits::default()
@@ -279,7 +279,6 @@ pub fn rasterize(markup: &str, target: Option<(u32, u32)>) -> Result<RasterResul
 /// scope (gradients fall back to their last stop's color, `<clipPath>` is not
 /// emitted as a clip command). Gradients and clip paths are intentionally
 /// out of scope for this conversion, mirroring `rasterize`.
-#[allow(dead_code)]
 pub fn svg_to_draw_commands(
     markup: &str,
     target: Option<(u32, u32)>,
@@ -342,7 +341,6 @@ pub fn svg_to_draw_commands(
 /// Walks one element and appends [`DrawCommand::Fill`] instructions for any
 /// shape it describes, mirroring [`process_element`] but emitting GPU draw
 /// commands instead of software-rasterizing into a pixel buffer.
-#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn process_element_to_commands(
     node: &NodeRef<XmlElement>,

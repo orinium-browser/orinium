@@ -7,7 +7,7 @@ use crate::engine::css::parser::{CssNodeType, Parser as CssParser};
 use crate::engine::css::values::{SeparatedCssValue, ValueSeparator};
 use crate::engine::html::parser::Parser as HtmlParser;
 use crate::engine::layouter::css_resolver::CssResolver;
-use crate::engine::layouter::types::ClipPath;
+use crate::engine::layouter::types::{ClipPath, Color};
 use crate::engine::renderer_model::generate_draw_commands;
 use std::sync::Arc;
 use ui_layout::{GridTrack, Length, LengthOrAuto};

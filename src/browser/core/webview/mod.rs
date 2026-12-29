@@ -73,6 +73,8 @@ pub enum WebViewTask {
     },
 }
 
+mod css_imports;
+mod document_parse;
 mod fetch;
 mod frame;
 mod geometry;
@@ -82,7 +84,7 @@ mod loader;
 mod resources;
 mod script;
 
-use self::layout::{LayoutContext, LayoutEngine};
+use self::layout::LayoutEngine;
 use self::loader::PageLoader;
 use self::resources::ResourcePipeline;
 
@@ -396,21 +398,11 @@ impl WebView {
         self.resources.schedule_pending_images(&mut tasks);
         let images_need_layout = self.resources.try_apply_decoded_images(&mut self.script);
         if images_need_layout {
-            let ctx = LayoutContext {
-                document: self.loader.document(),
-                images: &self.resources.images,
-                audio: &self.resources.audio,
-                scripting_mode: self.loader.scripting_mode(),
-            };
+            let ctx = self.loader.layout_context(&self.resources);
             self.layout.update_layout(ctx);
         }
         self.script.run_due_js_timers();
-        let ctx = LayoutContext {
-            document: self.loader.document(),
-            images: &self.resources.images,
-            audio: &self.resources.audio,
-            scripting_mode: self.loader.scripting_mode(),
-        };
+        let ctx = self.loader.layout_context(&self.resources);
         self.layout.try_apply_layout_results(ctx, &mut self.script);
         self.layout.dispatch_scroll_events(&mut self.script);
         if !self.layout.layout_pending {
@@ -419,12 +411,7 @@ impl WebView {
         }
         self.drain_write_backs();
         self.sync_dom_to_worker();
-        let ctx = LayoutContext {
-            document: self.loader.document(),
-            images: &self.resources.images,
-            audio: &self.resources.audio,
-            scripting_mode: self.loader.scripting_mode(),
-        };
+        let ctx = self.loader.layout_context(&self.resources);
         self.layout.sample_animation_runtime(ctx);
         self.loader
             .maybe_dispatch_window_load(&mut self.script, &self.layout, &self.resources);
@@ -485,12 +472,7 @@ impl WebView {
 
     pub fn on_audio_fetched(&mut self, source: String, bytes: &[u8]) {
         if self.resources.on_audio_fetched(source, bytes) {
-            let ctx = LayoutContext {
-                document: self.loader.document(),
-                images: &self.resources.images,
-                audio: &self.resources.audio,
-                scripting_mode: self.loader.scripting_mode(),
-            };
+            let ctx = self.loader.layout_context(&self.resources);
             self.layout.update_layout(ctx);
         }
     }
@@ -606,12 +588,7 @@ impl WebView {
     pub fn update_page(&mut self) {
         self.loader.mark_document_dirty();
         self.layout.ensure_text_measurer();
-        let ctx = LayoutContext {
-            document: self.loader.document(),
-            images: &self.resources.images,
-            audio: &self.resources.audio,
-            scripting_mode: self.loader.scripting_mode(),
-        };
+        let ctx = self.loader.layout_context(&self.resources);
         self.layout.update_layout(ctx);
         self.script.mark_dom_dirty();
     }
@@ -705,12 +682,7 @@ impl WebView {
     }
 
     pub fn set_system_color_scheme(&mut self, scheme: ColorScheme) {
-        let ctx = LayoutContext {
-            document: self.loader.document(),
-            images: &self.resources.images,
-            audio: &self.resources.audio,
-            scripting_mode: self.loader.scripting_mode(),
-        };
+        let ctx = self.loader.layout_context(&self.resources);
         self.layout.set_system_color_scheme(scheme, ctx);
     }
 
@@ -719,49 +691,29 @@ impl WebView {
     }
 
     pub fn set_interaction_paths(&mut self, hovered_path: Vec<u32>, active_path: Vec<u32>) -> bool {
-        let ctx = LayoutContext {
-            document: self.loader.document(),
-            images: &self.resources.images,
-            audio: &self.resources.audio,
-            scripting_mode: self.loader.scripting_mode(),
-        };
+        let ctx = self.loader.layout_context(&self.resources);
         self.layout
             .set_interaction_paths(hovered_path, active_path, ctx)
     }
 
     pub fn clear_active_interaction(&mut self) -> bool {
-        let ctx = LayoutContext {
-            document: self.loader.document(),
-            images: &self.resources.images,
-            audio: &self.resources.audio,
-            scripting_mode: self.loader.scripting_mode(),
-        };
+        let ctx = self.loader.layout_context(&self.resources);
         self.layout.clear_active_interaction(ctx)
     }
 
     pub fn relayout(&mut self, viewport: (f32, f32)) {
-        let ctx = LayoutContext {
-            document: self.loader.document(),
-            images: &self.resources.images,
-            audio: &self.resources.audio,
-            scripting_mode: self.loader.scripting_mode(),
-        };
+        let ctx = self.loader.layout_context(&self.resources);
         self.layout.relayout(viewport, ctx, &mut self.script);
     }
 
     pub fn scroll_at(&mut self, px: f32, py: f32, dx: f32, dy: f32, viewport: (f32, f32)) {
-        let ctx = LayoutContext {
-            document: self.loader.document(),
-            images: &self.resources.images,
-            audio: &self.resources.audio,
-            scripting_mode: self.loader.scripting_mode(),
-        };
+        let ctx = self.loader.layout_context(&self.resources);
         self.layout
             .scroll_at(px, py, dx, dy, viewport, ctx, &mut self.script);
     }
 
     pub fn scroll_to_fragment(&mut self, url: &Url) {
-        if let Some(info) = self.loader.docment_info.as_mut() {
+        if let Some(info) = self.loader.document_info.as_mut() {
             info.document_url = url.clone();
         }
         self.layout.scroll_to_fragment(url, &mut self.script);
@@ -886,7 +838,7 @@ impl WebView {
                 self.layout.geometry.consume_post_layout_budget();
             }
             let style_sources_changed = {
-                let Some(info) = self.loader.docment_info.as_mut() else {
+                let Some(info) = self.loader.document_info.as_mut() else {
                     continue;
                 };
                 let previous_style_signature = loader::inline_style_signature(&info.dom);
@@ -918,12 +870,7 @@ impl WebView {
             if style_sources_changed {
                 self.layout.dirty.mark_style();
             }
-            let ctx = LayoutContext {
-                document: self.loader.document(),
-                images: &self.resources.images,
-                audio: &self.resources.audio,
-                scripting_mode: self.loader.scripting_mode(),
-            };
+            let ctx = self.loader.layout_context(&self.resources);
             self.layout
                 .refresh_layout_after_dom_change(ctx, &self.loader.linked_css);
             self.layout.dirty.mark_paint();
@@ -938,12 +885,7 @@ impl WebView {
     }
 
     fn drain_write_backs(&mut self) {
-        let ctx = LayoutContext {
-            document: self.loader.document(),
-            images: &self.resources.images,
-            audio: &self.resources.audio,
-            scripting_mode: self.loader.scripting_mode(),
-        };
+        let ctx = self.loader.layout_context(&self.resources);
         let (applied, submits) = self.layout.apply_write_backs(ctx);
         if applied {
             self.loader.mark_document_dirty();
@@ -971,12 +913,7 @@ impl WebView {
 
     #[cfg(test)]
     fn rebuild_styles_and_layout(&mut self) {
-        let ctx = LayoutContext {
-            document: self.loader.document(),
-            images: &self.resources.images,
-            audio: &self.resources.audio,
-            scripting_mode: self.loader.scripting_mode(),
-        };
+        let ctx = self.loader.layout_context(&self.resources);
         self.layout
             .rebuild_styles_and_layout(ctx, &self.loader.linked_css);
     }
