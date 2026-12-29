@@ -798,7 +798,7 @@ pub(crate) fn define_node_constants(obj: &mut JSObject) {
     }
 }
 
-pub(crate) fn define_node_id(obj: &mut JSObject, dom_id: u64) {
+pub(super) fn define_node_id(obj: &mut JSObject, dom_id: u64) {
     obj.define_property(
         "__orinium_dom_id".to_string(),
         Property {
