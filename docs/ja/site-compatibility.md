@@ -2,16 +2,21 @@
 
 GitHub の Pull Request 作成と X のタイムライン閲覧を、Orinium を日常利用できるか判断するための操作として追跡します。実サイトではログアウト状態での公開ページの取得、JavaScript の実行、DOM の更新とレイアウトツリーの生成までを検査します。ログイン後の操作は未確認です。
 
+この文書は実サイトでの確認方法と結果だけを扱います。
+開発用の基本コマンドは [DEVELOP.md](./DEVELOP.md)、
+パイプラインの仕組みは [rendering-pipeline.md](./rendering-pipeline.md)、
+描画層は [renderer.md](./renderer.md) を参照してください。
+
 ## 再現できる検査
 
-| 実行コマンド | 確認できること |
-|---|---|
-| `cargo test --locked --test module_script_test` | 通信を模擬した WebView で、モジュールの依存関係、Import Map、非同期の読み込み順、ストリーム、属性操作、CSS 規則の編集、URL パラメーターの反復を検査します。 |
-| `cargo run --locked --example drive -- https://github.com/orinium-browser/orinium/pulls` | 公開 PR 一覧で外部スクリプトと依存モジュールを読み込み、実行エラーと DOM 更新を記録します。 |
-| `cargo run --locked --example drive -- https://x.com/` | X の公開トップページでログアウト画面の初期化を追跡します。 |
-| `cargo test --locked --test site_document_test -- --ignored --nocapture` | [Orinium の公開 PR 一覧](https://github.com/orinium-browser/orinium/pulls)と [X のトップページ](https://x.com/)に HTTPS でアクセスし、HTTP ステータス、タイトル、初期 DOM の要素数を確認します。外部スクリプトは実行しません。 |
-| `cargo security-audit --dynamic-only` | 通常権限のタブとループバック HTTP で、同一オリジンへのフォーム送信、Cookie の更新、別オリジンへの転送、Fetch、XMLHttpRequest、DOM 更新を検査します。 |
-| `cargo security-audit` | 動的テストに加えて、ブラウザのセキュリティ回帰テストと RustSec による依存関係の照合を実行します。 |
+| 実行コマンド                                                                             | 確認できること                                                                                                                                                                                                                 |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cargo test --locked --test module_script_test`                                          | 通信を模擬した WebView で、モジュールの依存関係、Import Map、非同期の読み込み順、ストリーム、属性操作、CSS 規則の編集、URL パラメーターの反復を検査します。                                                                    |
+| `cargo run --locked --example drive -- https://github.com/orinium-browser/orinium/pulls` | 公開 PR 一覧で外部スクリプトと依存モジュールを読み込み、実行エラーと DOM 更新を記録します。                                                                                                                                    |
+| `cargo run --locked --example drive -- https://x.com/`                                   | X の公開トップページでログアウト画面の初期化を追跡します。                                                                                                                                                                     |
+| `cargo test --locked --test site_document_test -- --ignored --nocapture`                 | [Orinium の公開 PR 一覧](https://github.com/orinium-browser/orinium/pulls)と [X のトップページ](https://x.com/)に HTTPS でアクセスし、HTTP ステータス、タイトル、初期 DOM の要素数を確認します。外部スクリプトは実行しません。 |
+| `cargo security-audit --dynamic-only`                                                    | 通常権限のタブとループバック HTTP で、同一オリジンへのフォーム送信、Cookie の更新、別オリジンへの転送、Fetch、XMLHttpRequest、DOM 更新を検査します。                                                                           |
+| `cargo security-audit`                                                                   | 動的テストに加えて、ブラウザのセキュリティ回帰テストと RustSec による依存関係の照合を実行します。                                                                                                                              |
 
 `drive` はプロファイルを使わず、WebView からネットワーク処理を直接呼び出します。フォームの POST と JavaScript からの GET 以外の要求は送信しません。`skipped-write` はこの検査で止めた JavaScript の要求の件数です。`RUST_LOG=ytprobe=info` で、止めた要求のメソッドと送信先のオリジンを確認できます。`js-fetch` にはモジュールの取得要求も含まれ、成功件数を表すものではありません。終了コードが 0 でも `JS errors` と `Module script failed` に加え、目的の要素が DOM に残るかを確認してください。
 
@@ -31,11 +36,11 @@ Orinium は JavaScript を無効にして参照 PNG と同じ大きさで描画�
 
 ログアウト状態で公開ページを取得しました。通常は `DRIVE_RUN_SECS=28` を指定し、GitHub は 42 秒でも再確認しました。X は起動中にも `DRIVE_EVAL` で見出しを読み取りました。配信される JavaScript と通信状況で結果は変わります。
 
-| ページ | 確認できた動作と残っている問題 |
-|---|---|
+| ページ                | 確認できた動作と残っている問題                                                                                                                                                                                                                                                                                                         |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | GitHub の公開 PR 一覧 | React の起動後も [#190](https://github.com/orinium-browser/orinium/pull/190) と [#189](https://github.com/orinium-browser/orinium/pull/189) の見出しとリンクが残りました。`react-app` 内はリンク 10 件、ボタン 12 件で、最初の計測から 60 秒後まで 4 回確認しました。検査ツールは `collector.github.com` への POST を 1 件止めました。 |
-| GitHub の PR #190 | 詳細 URL を直接開き、タイトル、コメント本文 3 件、変更ファイルへのリンクを確認しました。`relative-time` の `format`、反復処理、`pull-requests` モジュールのコンストラクターで例外が発生しました。 |
-| X のトップページ | 見出し「Happening now.」、フォーム 1 件、入力欄 2 個を DOM で確認しました。PixiByte の Symbol 修正前後の両方で、未定義の値に対して `t` を呼び出す例外がコンソールに出ました。投稿の表示は未確認です。 |
+| GitHub の PR #190     | 詳細 URL を直接開き、タイトル、コメント本文 3 件、変更ファイルへのリンクを確認しました。`relative-time` の `format`、反復処理、`pull-requests` モジュールのコンストラクターで例外が発生しました。                                                                                                                                      |
+| X のトップページ      | 見出し「Happening now.」、フォーム 1 件、入力欄 2 個を DOM で確認しました。PixiByte の Symbol 修正前後の両方で、未定義の値に対して `t` を呼び出す例外がコンソールに出ました。投稿の表示は未確認です。                                                                                                                                  |
 
 PR 一覧が消える原因は、PixiByte が `Symbol.for("react.strict_mode")` を文字列として返し、React がそれを要素名として `document.createElement()` に渡すことでした。再発を検知するため、[WebView のテスト](../../tests/module_script_test.rs)に、別モジュールから読み込んだ Symbol と HTML タグ名を判別するケースを追加しました。
 
@@ -49,13 +54,13 @@ PR 一覧が消える原因は、PixiByte が `Symbol.for("react.strict_mode")` 
 
 URL 関連では次の公式 WPT が通りました。`url/url-setters.any.html` の条件別の 4 ページはランナーが未対応のためスキップしました。
 
-| ページ | 成功したサブテスト |
-|---|---:|
-| `url/urlsearchparams-foreach.any.html` | 8 / 8 |
-| `url/urlsearchparams-getall.any.html` | 2 / 2 |
-| `url/url-searchparams.any.html` | 4 / 4 |
-| `url/url-setters-stripping.any.html` | 320 / 320 |
-| `url/url-setters-lone-surrogates.any.html` | 5 / 5 |
+| ページ                                     | 成功したサブテスト |
+| ------------------------------------------ | -----------------: |
+| `url/urlsearchparams-foreach.any.html`     |              8 / 8 |
+| `url/urlsearchparams-getall.any.html`      |              2 / 2 |
+| `url/url-searchparams.any.html`            |              4 / 4 |
+| `url/url-setters-stripping.any.html`       |          320 / 320 |
+| `url/url-setters-lone-surrogates.any.html` |              5 / 5 |
 
 `CSSStyleSheet-constructable-cssRules.html` は規則リストの同一性を保つ検査を通過し、スタイルの適用で失敗しました。`nested-imports.html` は動的な Python 応答、`dom/nodes/attributes.html` はランナーが別オリジンと判定する URL のため完走できていません。
 
@@ -73,11 +78,11 @@ URL 関連では次の公式 WPT が通りました。`url/url-setters.any.html`
 
 ## 実用化の判定基準
 
-| 操作 | 確認する結果 |
-|---|---|
-| GitHub で差分を読む | PR 一覧から詳細を開き、変更ファイルを切り替えて差分を読み、戻る操作で一覧に戻れる。 |
+| 操作                      | 確認する結果                                                                                                                               |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| GitHub で差分を読む       | PR 一覧から詳細を開き、変更ファイルを切り替えて差分を読み、戻る操作で一覧に戻れる。                                                        |
 | GitHub で下書き PR を作る | 検証用リポジトリで比較元と比較先を選べる。日本語のタイトルと本文を編集し、送信後に作成した PR が表示される。再読み込みで二重投稿されない。 |
-| X のタイムラインを読む | ログイン後に複数の投稿が読める。スクロールで続きが読み込まれ、投稿詳細から元の位置に戻れる。 |
-| セッションを終了する | ログアウト後に再読み込みや履歴移動をしても、前の利用者の非公開情報が表示されない。 |
+| X のタイムラインを読む    | ログイン後に複数の投稿が読める。スクロールで続きが読み込まれ、投稿詳細から元の位置に戻れる。                                               |
+| セッションを終了する      | ログアウト後に再読み込みや履歴移動をしても、前の利用者の非公開情報が表示されない。                                                         |
 
 実アカウントでの検証に進む前に、Cookie の同期、オリジン間の分離、プロセス分離と TLS 検証を確認します。公開ページの検査と模擬サイトの検査は、どちらも実際の投稿やアカウント変更を行いません。
