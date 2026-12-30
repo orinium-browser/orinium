@@ -7,12 +7,7 @@ impl WebView {
     /// Routes a successful resource fetch to the matching handler. The caller
     /// must handle `Html`, `FormPost`, and `JavaScript` (which needs the tab's
     /// origin state for CORS).
-    pub fn on_resource_fetched(
-        &mut self,
-        kind: FetchKind,
-        response: &BrowserResponse,
-        url: &Url,
-    ) {
+    pub fn on_resource_fetched(&mut self, kind: FetchKind, response: &BrowserResponse, url: &Url) {
         let body_text = || String::from_utf8_lossy(&response.body).to_string();
         match kind {
             FetchKind::Css => self.on_css_fetched_from(body_text(), url),

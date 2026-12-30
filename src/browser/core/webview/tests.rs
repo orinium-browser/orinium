@@ -3060,15 +3060,13 @@ fn worker_script_error_fires_error_event() {
 #[test]
 fn worker_import_scripts_uses_script_fetcher() {
     let mut webview = WebView::default();
-    webview.set_worker_script_fetcher(std::sync::Arc::new(
-        |url: &str| -> Result<String, String> {
-            if url == "https://example.test/helper.js" {
-                Ok("globalThis.imported = 'yes';".to_string())
-            } else {
-                Err(format!("unexpected import URL: {url}"))
-            }
-        },
-    ));
+    webview.set_worker_script_fetcher(std::sync::Arc::new(|url: &str| -> Result<String, String> {
+        if url == "https://example.test/helper.js" {
+            Ok("globalThis.imported = 'yes';".to_string())
+        } else {
+            Err(format!("unexpected import URL: {url}"))
+        }
+    }));
     webview.on_html_fetched(
         r#"<html><body><div id="result"></div><script>
             var worker = new Worker("worker.js");
@@ -3123,15 +3121,13 @@ fn worker_import_scripts_uses_script_fetcher() {
 #[test]
 fn worker_module_type_imports_and_runs() {
     let mut webview = WebView::default();
-    webview.set_worker_script_fetcher(std::sync::Arc::new(
-        |url: &str| -> Result<String, String> {
-            if url == "https://example.test/dep.js" {
-                Ok("export const value = 'ok';".to_string())
-            } else {
-                Err(format!("unexpected module URL: {url}"))
-            }
-        },
-    ));
+    webview.set_worker_script_fetcher(std::sync::Arc::new(|url: &str| -> Result<String, String> {
+        if url == "https://example.test/dep.js" {
+            Ok("export const value = 'ok';".to_string())
+        } else {
+            Err(format!("unexpected module URL: {url}"))
+        }
+    }));
     webview.on_html_fetched(
         r#"<html><body><div id="result"></div><script>
             var worker = new Worker("main.js", { type: "module" });
@@ -3151,10 +3147,7 @@ fn worker_module_type_imports_and_runs() {
                 kind: kind @ FetchKind::WorkerScript { .. },
             } = task
             {
-                assert!(matches!(
-                    kind,
-                    FetchKind::WorkerScript { module: true, .. }
-                ));
+                assert!(matches!(kind, FetchKind::WorkerScript { module: true, .. }));
                 let response = crate::browser::core::resource_loader::BrowserResponse {
                     url: url.to_string(),
                     status: crate::platform::network::StatusCode(200),
@@ -3194,18 +3187,13 @@ fn worker_module_type_imports_and_runs() {
 #[test]
 fn worker_child_round_trip() {
     let mut webview = WebView::default();
-    webview.set_worker_script_fetcher(std::sync::Arc::new(
-        |url: &str| -> Result<String, String> {
-            if url == "https://example.test/child.js" {
-                Ok(
-                    "self.onmessage = function (e) { postMessage('child:' + e.data); };"
-                        .to_string(),
-                )
-            } else {
-                Err(format!("unexpected child worker URL: {url}"))
-            }
-        },
-    ));
+    webview.set_worker_script_fetcher(std::sync::Arc::new(|url: &str| -> Result<String, String> {
+        if url == "https://example.test/child.js" {
+            Ok("self.onmessage = function (e) { postMessage('child:' + e.data); };".to_string())
+        } else {
+            Err(format!("unexpected child worker URL: {url}"))
+        }
+    }));
     webview.on_html_fetched(
         r#"<html><body><div id="result"></div><script>
             var worker = new Worker("parent.js");
@@ -3263,15 +3251,13 @@ fn worker_child_round_trip() {
 #[test]
 fn worker_module_dynamic_import() {
     let mut webview = WebView::default();
-    webview.set_worker_script_fetcher(std::sync::Arc::new(
-        |url: &str| -> Result<String, String> {
-            if url == "https://example.test/lazy.js" {
-                Ok("export const value = 'lazy';".to_string())
-            } else {
-                Err(format!("unexpected dynamic module URL: {url}"))
-            }
-        },
-    ));
+    webview.set_worker_script_fetcher(std::sync::Arc::new(|url: &str| -> Result<String, String> {
+        if url == "https://example.test/lazy.js" {
+            Ok("export const value = 'lazy';".to_string())
+        } else {
+            Err(format!("unexpected dynamic module URL: {url}"))
+        }
+    }));
     webview.on_html_fetched(
         r#"<html><body><div id="result"></div><script>
             var worker = new Worker("main.js", { type: "module" });
@@ -3327,18 +3313,13 @@ fn worker_module_dynamic_import() {
 #[test]
 fn worker_module_child_round_trip() {
     let mut webview = WebView::default();
-    webview.set_worker_script_fetcher(std::sync::Arc::new(
-        |url: &str| -> Result<String, String> {
-            if url == "https://example.test/child.js" {
-                Ok(
-                    "self.onmessage = function (e) { postMessage('child:' + e.data); };"
-                        .to_string(),
-                )
-            } else {
-                Err(format!("unexpected child worker URL: {url}"))
-            }
-        },
-    ));
+    webview.set_worker_script_fetcher(std::sync::Arc::new(|url: &str| -> Result<String, String> {
+        if url == "https://example.test/child.js" {
+            Ok("self.onmessage = function (e) { postMessage('child:' + e.data); };".to_string())
+        } else {
+            Err(format!("unexpected child worker URL: {url}"))
+        }
+    }));
     webview.on_html_fetched(
         r#"<html><body><div id="result"></div><script>
             var worker = new Worker("main.js", { type: "module" });
@@ -3383,7 +3364,10 @@ fn worker_module_child_round_trip() {
             assert_eq!(output, "mod-child:child:hi");
             break;
         }
-        assert!(Instant::now() < deadline, "module child worker did not reply");
+        assert!(
+            Instant::now() < deadline,
+            "module child worker did not reply"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     pump_until(
@@ -3396,15 +3380,13 @@ fn worker_module_child_round_trip() {
 #[test]
 fn worker_child_error_fires_error_event() {
     let mut webview = WebView::default();
-    webview.set_worker_script_fetcher(std::sync::Arc::new(
-        |url: &str| -> Result<String, String> {
-            if url == "https://example.test/bad.js" {
-                Ok("throw new Error('child boom');".to_string())
-            } else {
-                Err(format!("unexpected child error URL: {url}"))
-            }
-        },
-    ));
+    webview.set_worker_script_fetcher(std::sync::Arc::new(|url: &str| -> Result<String, String> {
+        if url == "https://example.test/bad.js" {
+            Ok("throw new Error('child boom');".to_string())
+        } else {
+            Err(format!("unexpected child error URL: {url}"))
+        }
+    }));
     webview.on_html_fetched(
         r#"<html><body><div id="result"></div><script>
             var worker = new Worker("parent.js");
@@ -3445,8 +3427,14 @@ fn worker_child_error_fires_error_event() {
             })
         });
         if let Some(output) = output {
-            assert!(output.contains("child-error:"), "unexpected event: {output}");
-            assert!(output.contains("child boom"), "unexpected message: {output}");
+            assert!(
+                output.contains("child-error:"),
+                "unexpected event: {output}"
+            );
+            assert!(
+                output.contains("child boom"),
+                "unexpected message: {output}"
+            );
             break;
         }
         assert!(Instant::now() < deadline, "child error event did not fire");

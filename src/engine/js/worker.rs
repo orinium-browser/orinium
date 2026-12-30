@@ -13,11 +13,11 @@
 //! wake signal.
 
 use super::JsWorkerRequest;
+use super::TimerHost;
 use super::common::is_function;
 use super::web_apis::dom::dom_exception::{make_dom_exception_constructor, throw_dom_exception};
 use super::web_apis::message_channel::{self, PortTable};
 use super::web_apis::structured_clone::{self, PortTransfers};
-use super::TimerHost;
 use crate::engine::origin::Origin;
 use base64::Engine as _;
 use pixi_byte::value::jsobject::{JSObject, Property};
@@ -29,9 +29,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread::{self, JoinHandle};
 #[cfg(test)]
 use std::thread::ThreadId;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Idle poll interval. Cross-thread messages are picked up on this cadence.
@@ -151,13 +151,7 @@ impl WorkerRuntime {
         let join = thread::Builder::new()
             .name(format!("orinium-worker-{}", config.name))
             .spawn(move || {
-                worker_thread(
-                    source,
-                    config,
-                    worker_endpoint,
-                    command_rx,
-                    output_tx,
-                );
+                worker_thread(source, config, worker_endpoint, command_rx, output_tx);
             })
             .expect("failed to spawn worker thread");
         #[cfg(test)]
@@ -276,7 +270,10 @@ fn run_worker_script(
                 .map(|_| ())
             })
     } else {
-        engine.eval(source).map(|_| ()).map_err(|error| format_js_error(&error))
+        engine
+            .eval(source)
+            .map(|_| ())
+            .map_err(|error| format_js_error(&error))
     };
     if let Err(error) = result {
         let prefix = match &label {
@@ -338,10 +335,10 @@ fn build_worker_engine(
 
 fn install_dom_exception(engine: &mut JSEngine) {
     let constructor = make_dom_exception_constructor();
-    engine
-        .global_mut()
-        .borrow_mut()
-        .set("DOMException".to_string(), JSValue::from_object(constructor));
+    engine.global_mut().borrow_mut().set(
+        "DOMException".to_string(),
+        JSValue::from_object(constructor),
+    );
     let _ = engine.eval(
         "if (typeof DOMException === 'function' && typeof Error === 'function') {\n\
              Object.setPrototypeOf(DOMException.prototype, Error.prototype);\n\
@@ -366,7 +363,10 @@ fn install_worker_globals(engine: &mut JSEngine) {
         "postMessage".to_string(),
         JSValue::from_native_function(worker_post_message),
     );
-    global.set("close".to_string(), JSValue::from_native_function(worker_close));
+    global.set(
+        "close".to_string(),
+        JSValue::from_native_function(worker_close),
+    );
     global.set(
         "importScripts".to_string(),
         JSValue::from_native_function(worker_import_scripts),
@@ -491,9 +491,8 @@ fn worker_import_scripts(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
                     "SyntaxError",
                 )
             })?;
-        let source = load_worker_script(&resolved, &base, fetcher.as_deref()).map_err(|message| {
-            throw_dom_exception(vm, &message, "NetworkError")
-        })?;
+        let source = load_worker_script(&resolved, &base, fetcher.as_deref())
+            .map_err(|message| throw_dom_exception(vm, &message, "NetworkError"))?;
         let eval = vm.global_object.borrow().get("eval");
         vm.call(
             eval,
@@ -513,9 +512,7 @@ fn load_worker_script(
         "blob" => {
             let initiator = Origin::from_url(base);
             if !super::web_apis::blob_url::blob_url_allows_origin(url.as_str(), &initiator) {
-                return Err(format!(
-                    "Failed to load script {url}: blob origin mismatch"
-                ));
+                return Err(format!("Failed to load script {url}: blob origin mismatch"));
             }
             super::web_apis::blob_url::resolve_blob_url(url.as_str())
                 .map(|(data, _)| data)
@@ -592,7 +589,10 @@ fn evaluate_worker_module(
                 .get(dep_url)
                 .or_else(|| new_namespaces.get(dep_url))
                 .ok_or_else(|| format!("module {url} dependency {dep_url} is missing"))?;
-            imports.set(specifier.clone(), JSValue::from_object(Rc::clone(namespace)));
+            imports.set(
+                specifier.clone(),
+                JSValue::from_object(Rc::clone(namespace)),
+            );
         }
         let namespace = new_namespaces
             .get(&url)
@@ -662,14 +662,7 @@ fn collect_worker_module(
         let resolved = resolve_worker_module(&parsed, &specifier, url)?;
         imports.push((specifier, resolved.clone()));
         collect_worker_module(
-            &resolved,
-            None,
-            base,
-            fetcher,
-            sources,
-            order,
-            visiting,
-            visited,
+            &resolved, None, base, fetcher, sources, order, visiting, visited,
         )?;
     }
     let mut export_all = Vec::new();
@@ -677,14 +670,7 @@ fn collect_worker_module(
         let resolved = resolve_worker_module(&parsed, &specifier, url)?;
         export_all.push((specifier, resolved.clone()));
         collect_worker_module(
-            &resolved,
-            None,
-            base,
-            fetcher,
-            sources,
-            order,
-            visiting,
-            visited,
+            &resolved, None, base, fetcher, sources, order, visiting, visited,
         )?;
     }
     visiting.remove(url);
@@ -790,7 +776,8 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
     while index < bytes.len() {
         if bytes[index] == b'%'
             && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
         {
             output.push((high << 4) | low);
             index += 3;
@@ -826,10 +813,7 @@ fn worker_add_event_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValu
         return Ok(JSValue::undefined());
     };
     let _ = with_worker_host_mut(vm, |host| {
-        host.listeners
-            .entry(event_type)
-            .or_default()
-            .push(listener);
+        host.listeners.entry(event_type).or_default().push(listener);
     });
     Ok(JSValue::undefined())
 }
@@ -899,7 +883,10 @@ fn make_worker_event(
     );
     event.set("data".to_string(), data);
     event.set("ports".to_string(), ports);
-    event.set("target".to_string(), JSValue::from_object(Rc::clone(global)));
+    event.set(
+        "target".to_string(),
+        JSValue::from_object(Rc::clone(global)),
+    );
     event.set(
         "currentTarget".to_string(),
         JSValue::from_object(Rc::clone(global)),
@@ -1059,10 +1046,7 @@ fn run_due_timers(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>) {
         if let Err(error) = engine.call(callback, JSValue::undefined(), arguments) {
             report_error(
                 Some(outputs),
-                format!(
-                    "worker timer callback failed: {}",
-                    format_js_error(&error)
-                ),
+                format!("worker timer callback failed: {}", format_js_error(&error)),
             );
         }
         drain_jobs(engine.vm_mut(), Some(outputs));
@@ -1094,7 +1078,10 @@ fn dispatch_shared_connect(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>
         Err(error) => {
             report_error(
                 Some(outputs),
-                format!("SharedWorker connect port failed: {}", format_js_error(&error)),
+                format!(
+                    "SharedWorker connect port failed: {}",
+                    format_js_error(&error)
+                ),
             );
             return;
         }
@@ -1170,10 +1157,9 @@ fn process_worker_requests(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>
                 }
             }
             JsWorkerRequest::Terminate { worker_id } => {
-                let runtime = with_worker_host_mut(engine.vm(), |host| {
-                    host.children.remove(&worker_id)
-                })
-                .flatten();
+                let runtime =
+                    with_worker_host_mut(engine.vm(), |host| host.children.remove(&worker_id))
+                        .flatten();
                 if let Some(mut runtime) = runtime {
                     runtime.terminate();
                 }
@@ -1218,10 +1204,8 @@ fn process_worker_imports(
     outputs: &Sender<WorkerOutput>,
     modules: &mut ModuleCache,
 ) {
-    let requests = with_worker_host_mut(engine.vm(), |host| {
-        std::mem::take(&mut host.imports)
-    })
-    .unwrap_or_default();
+    let requests = with_worker_host_mut(engine.vm(), |host| std::mem::take(&mut host.imports))
+        .unwrap_or_default();
     if requests.is_empty() {
         return;
     }

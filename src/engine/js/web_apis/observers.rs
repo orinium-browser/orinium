@@ -494,15 +494,16 @@ fn intersection_observer_observe(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JS
     let callback = observer.borrow().get(INTERSECTION_OBSERVER_CALLBACK);
     let thresholds = observer_thresholds(&observer);
     with_host_mut(vm, |host| {
-        host.intersection_observations.push(IntersectionObservation {
-            observer: Rc::clone(&observer),
-            callback: callback.clone(),
-            target: target.clone(),
-            target_dom_id,
-            thresholds,
-            last_is_intersecting: geometry.is_intersecting,
-            last_ratio: geometry.ratio,
-        });
+        host.intersection_observations
+            .push(IntersectionObservation {
+                observer: Rc::clone(&observer),
+                callback: callback.clone(),
+                target: target.clone(),
+                target_dom_id,
+                thresholds,
+                last_is_intersecting: geometry.is_intersecting,
+                last_ratio: geometry.ratio,
+            });
     });
     enqueue_intersection_callback(vm, &observer, &callback, &target, &geometry);
     Ok(JSValue::undefined())
@@ -551,9 +552,7 @@ pub(crate) fn evaluate_intersection_observers(vm: &mut VM) {
                     if *threshold <= 0.0 {
                         continue;
                     }
-                    if (geometry.ratio >= *threshold)
-                        != (observation.last_ratio >= *threshold)
-                    {
+                    if (geometry.ratio >= *threshold) != (observation.last_ratio >= *threshold) {
                         changed = true;
                         break;
                     }

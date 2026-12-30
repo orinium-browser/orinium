@@ -164,9 +164,12 @@ mod tests {
     #[test]
     fn blob_urls_follow_the_network_capability() {
         let web = Permissions::content_for(&url("https://example.test/"));
-        assert!(web.allows(&url("blob:https://example.test/00000000-0000-4000-8000-000000000000")));
-        assert!(!Permissions::none()
-            .allows(&url("blob:https://example.test/00000000-0000-4000-8000-000000000000")));
+        assert!(web.allows(&url(
+            "blob:https://example.test/00000000-0000-4000-8000-000000000000"
+        )));
+        assert!(!Permissions::none().allows(&url(
+            "blob:https://example.test/00000000-0000-4000-8000-000000000000"
+        )));
     }
 
     #[test]

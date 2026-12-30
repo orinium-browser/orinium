@@ -1,7 +1,7 @@
 use crate::engine::html::HtmlNodeType;
 use crate::engine::js::JsHost;
-use crate::engine::js::worker::WorkerHost;
 use crate::engine::js::web_apis::message_channel::PortTable;
+use crate::engine::js::worker::WorkerHost;
 use crate::engine::tree::NodeRef;
 use pixi_byte::value::jsobject::{JSObject, Property};
 use pixi_byte::vm::VM;
@@ -86,10 +86,7 @@ fn with_runtime_host<R>(vm: &VM, f: impl FnOnce(RuntimeHostRef<'_>) -> R) -> Opt
 }
 
 /// Port wrapper table helpers shared by page and worker runtimes.
-pub(crate) fn with_port_table_mut<R>(
-    vm: &VM,
-    f: impl FnOnce(&mut PortTable) -> R,
-) -> Option<R> {
+pub(crate) fn with_port_table_mut<R>(vm: &VM, f: impl FnOnce(&mut PortTable) -> R) -> Option<R> {
     with_runtime_host_mut(vm, |host| match host {
         RuntimeHostMut::Page(host) => f(&mut host.ports),
         RuntimeHostMut::Worker(host) => f(&mut host.ports),

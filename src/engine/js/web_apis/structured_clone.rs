@@ -32,8 +32,14 @@ pub(crate) enum SerializedValue {
     Set(Vec<SerializedValue>),
     Date(f64),
     ArrayBuffer(Vec<u8>),
-    TypedArray { kind: String, bytes: Vec<u8> },
-    Blob { data: String, mime: String },
+    TypedArray {
+        kind: String,
+        bytes: Vec<u8>,
+    },
+    Blob {
+        data: String,
+        mime: String,
+    },
     /// A MessagePort transferred with this value. Holds the native endpoint id.
     TransferredPort(u64),
     /// Reference to an earlier container at this pre-order index.
@@ -97,10 +103,7 @@ fn structured_clone(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
 /// Converts a JavaScript value into a `Send` snapshot.
 /// Kept as the transfer-free entry point for later worker stages.
 #[allow(dead_code)]
-pub(crate) fn serialize_value(
-    vm: &VM,
-    value: &JSValue,
-) -> Result<SerializedValue, DataCloneError> {
+pub(crate) fn serialize_value(vm: &VM, value: &JSValue) -> Result<SerializedValue, DataCloneError> {
     serialize_value_with_transfers(vm, value, &[])
 }
 
@@ -185,9 +188,7 @@ fn serialize(
     match value.kind() {
         JsValueKind::Undefined => Ok(SerializedValue::Undefined),
         JsValueKind::Null => Ok(SerializedValue::Null),
-        JsValueKind::Boolean => Ok(SerializedValue::Bool(
-            value.as_boolean().unwrap_or(false),
-        )),
+        JsValueKind::Boolean => Ok(SerializedValue::Bool(value.as_boolean().unwrap_or(false))),
         JsValueKind::Number => Ok(SerializedValue::Number(
             value.as_number().unwrap_or(f64::NAN),
         )),
@@ -205,9 +206,7 @@ fn serialize(
         JsValueKind::Function
         | JsValueKind::ArrowFunction
         | JsValueKind::NativeFunction
-        | JsValueKind::BoundFunction => {
-            Err(DataCloneError::new("Function could not be cloned."))
-        }
+        | JsValueKind::BoundFunction => Err(DataCloneError::new("Function could not be cloned.")),
         JsValueKind::Object => serialize_object(vm, value, state),
     }
 }
@@ -476,10 +475,7 @@ fn deserialize(
         }
         SerializedValue::Date(millis) => {
             let mut object = interface_object(vm, "Date");
-            object.set(
-                "__date_value__".to_string(),
-                JSValue::from_number(*millis),
-            );
+            object.set("__date_value__".to_string(), JSValue::from_number(*millis));
             Ok(JSValue::from_object(Rc::new(RefCell::new(object))))
         }
         SerializedValue::ArrayBuffer(bytes) => {
@@ -488,9 +484,11 @@ fn deserialize(
         SerializedValue::TypedArray { kind, bytes } => {
             encoding::make_typed_array_from_bytes(vm, kind, bytes.clone())
         }
-        SerializedValue::Blob { data, mime } => {
-            Ok(JSValue::from_object(file::make_blob(vm, data.clone(), mime.clone())))
-        }
+        SerializedValue::Blob { data, mime } => Ok(JSValue::from_object(file::make_blob(
+            vm,
+            data.clone(),
+            mime.clone(),
+        ))),
         SerializedValue::Array(items) => {
             let array = vm.array_from_values(Vec::new());
             state.refs.push(array.clone());

@@ -261,11 +261,9 @@ fn worker_runtime_runs_scripts_on_a_dedicated_thread() {
     );
     assert_ne!(worker.thread_id(), std::thread::current().id());
 
-    let owner = web_apis::message_channel::adopt_port(
-        runtime.engine.vm_mut(),
-        worker.owner_endpoint(),
-    )
-    .unwrap();
+    let owner =
+        web_apis::message_channel::adopt_port(runtime.engine.vm_mut(), worker.owner_endpoint())
+            .unwrap();
     runtime
         .engine
         .vm()
@@ -356,11 +354,9 @@ fn worker_runtime_stops_after_close() {
         "https://example.test".to_string(),
         "closing".to_string(),
     );
-    let owner = web_apis::message_channel::adopt_port(
-        runtime.engine.vm_mut(),
-        worker.owner_endpoint(),
-    )
-    .unwrap();
+    let owner =
+        web_apis::message_channel::adopt_port(runtime.engine.vm_mut(), worker.owner_endpoint())
+            .unwrap();
     runtime
         .engine
         .vm()
@@ -449,11 +445,9 @@ fn worker_runtime_processes_timers_messages_and_ports() {
         "loop-worker".to_string(),
     );
 
-    let owner = web_apis::message_channel::adopt_port(
-        runtime.engine.vm_mut(),
-        worker.owner_endpoint(),
-    )
-    .unwrap();
+    let owner =
+        web_apis::message_channel::adopt_port(runtime.engine.vm_mut(), worker.owner_endpoint())
+            .unwrap();
     runtime
         .engine
         .vm()
@@ -508,17 +502,27 @@ fn worker_runtime_processes_timers_messages_and_ports() {
             sent_ping = false;
         }
         web_apis::message_channel::run_pending_deliveries(runtime.engine.vm_mut());
-        if api.is_none() { api = read(&dom, "data-api"); }
-        if timer.is_none() { timer = read(&dom, "data-timer"); }
-        if text.is_none() { text = read(&dom, "data-text"); }
-        if listener.is_none() { listener = read(&dom, "data-listener"); }
+        if api.is_none() {
+            api = read(&dom, "data-api");
+        }
+        if timer.is_none() {
+            timer = read(&dom, "data-timer");
+        }
+        if text.is_none() {
+            text = read(&dom, "data-text");
+        }
+        if listener.is_none() {
+            listener = read(&dom, "data-listener");
+        }
         if ports.is_none() {
             ports = read(&dom, "data-ports");
             if ports.is_some() && !sent_ping {
                 sent_ping = true;
             }
         }
-        if portback.is_none() { portback = read(&dom, "data-portback"); }
+        if portback.is_none() {
+            portback = read(&dom, "data-portback");
+        }
         if api.is_some()
             && timer.is_some()
             && text.is_some()
@@ -614,16 +618,12 @@ fn worker_constructor_resolves_urls_and_checks_origin() {
     assert_eq!(module_origin, "https://example.test");
     assert!(module_flag);
     assert!(creates.next().is_none());
-    assert!(
-        requests
-            .iter()
-            .any(|request| matches!(request, JsWorkerRequest::Terminate { worker_id: id } if id == worker_id))
-    );
-    assert!(
-        requests
-            .iter()
-            .any(|request| matches!(request, JsWorkerRequest::Terminate { worker_id: id } if id == module_id))
-    );
+    assert!(requests.iter().any(
+        |request| matches!(request, JsWorkerRequest::Terminate { worker_id: id } if id == worker_id)
+    ));
+    assert!(requests.iter().any(
+        |request| matches!(request, JsWorkerRequest::Terminate { worker_id: id } if id == module_id)
+    ));
     let node = dom.get_element_by_id("result").unwrap();
     let attr = |name: &str| {
         node.borrow()
@@ -660,11 +660,9 @@ fn worker_import_scripts_loads_blob_and_data_urls() {
         "https://example.test".to_string(),
         "imports".to_string(),
     );
-    let owner = web_apis::message_channel::adopt_port(
-        runtime.engine.vm_mut(),
-        worker.owner_endpoint(),
-    )
-    .unwrap();
+    let owner =
+        web_apis::message_channel::adopt_port(runtime.engine.vm_mut(), worker.owner_endpoint())
+            .unwrap();
     runtime
         .engine
         .vm()
@@ -745,7 +743,10 @@ fn url_object_urls_register_and_revoke_blob_entries() {
         .get_attr("data-flags")
         .unwrap_or_default()
         .to_string();
-    assert_eq!(flags, "prefix:true|uuid:true|bad:TypeError|revoke-invalid:ok");
+    assert_eq!(
+        flags,
+        "prefix:true|uuid:true|bad:TypeError|revoke-invalid:ok"
+    );
     assert_eq!(
         web_apis::blob_url::resolve_blob_url(&url),
         Some(("hello blob".to_string(), "text/plain".to_string()))
@@ -795,17 +796,8 @@ fn structured_clone_rejects_uncloneable_values_with_data_clone_error() {
         .unwrap_or_default()
         .to_string();
     let expected = [
-        "function",
-        "native",
-        "symbol",
-        "node",
-        "document",
-        "port",
-        "weakmap",
-        "weakset",
-        "promise",
-        "nested",
-        "in-array",
+        "function", "native", "symbol", "node", "document", "port", "weakmap", "weakset",
+        "promise", "nested", "in-array",
     ]
     .iter()
     .map(|name| format!("{name}:DataCloneError:true"))

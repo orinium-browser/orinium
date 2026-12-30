@@ -61,8 +61,8 @@ fn create_object_url(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
             "URL.createObjectURL: argument must be a Blob".to_string(),
         ));
     };
-    let origin = crate::engine::js::common::runtime_origin(vm)
-        .unwrap_or_else(|| "null".to_string());
+    let origin =
+        crate::engine::js::common::runtime_origin(vm).unwrap_or_else(|| "null".to_string());
     let url = super::blob_url::create_blob_url(&origin, data, mime);
     Ok(JSValue::from_string(url))
 }

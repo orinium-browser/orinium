@@ -203,11 +203,7 @@ pub(crate) fn owned_port(vm: &VM, id: u64) -> Option<Rc<RefCell<JSObject>>> {
 
 /// Endpoint id stored on a port-like wrapper object.
 pub(crate) fn object_endpoint_id(object: &Rc<RefCell<JSObject>>) -> Option<u64> {
-    object
-        .borrow()
-        .get(PORT_ID)
-        .as_number()
-        .map(|id| id as u64)
+    object.borrow().get(PORT_ID).as_number().map(|id| id as u64)
 }
 
 /// Returns the endpoint id when `value` is a MessagePort wrapper.
@@ -216,7 +212,8 @@ pub(crate) fn port_id(value: &JSValue) -> Option<u64> {
     let borrowed = object.borrow();
     // A Worker object carries a port id for its implicit connection, but a
     // Worker cannot be cloned or transferred.
-    if !borrowed.has_own_property(PORT_ID) || borrowed.has_own_property("__orinium_worker_endpoint") {
+    if !borrowed.has_own_property(PORT_ID) || borrowed.has_own_property("__orinium_worker_endpoint")
+    {
         return None;
     }
     borrowed.get(PORT_ID).as_number().map(|n| n as u64)
@@ -338,8 +335,7 @@ pub(crate) fn port_onmessage_set(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JS
     } else {
         JSValue::null()
     };
-    port.borrow_mut()
-        .set(ONMESSAGE_VALUE.to_string(), stored);
+    port.borrow_mut().set(ONMESSAGE_VALUE.to_string(), stored);
     if !object_is_detached(&port) {
         schedule_delivery(vm);
     }
@@ -381,7 +377,9 @@ pub(crate) fn read_listeners(port: &Rc<RefCell<JSObject>>, event_type: &str) -> 
         return Vec::new();
     };
     let length = array.borrow().get("length").to_number().max(0.0) as usize;
-    (0..length).map(|index| array.borrow().get_index(index)).collect()
+    (0..length)
+        .map(|index| array.borrow().get_index(index))
+        .collect()
 }
 
 fn schedule_delivery(vm: &mut VM) {
@@ -411,7 +409,8 @@ fn deliver_ports(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
         table.delivery_scheduled = false;
     });
     let ports: Vec<Rc<RefCell<JSObject>>> =
-        with_port_table_mut(vm, |table| table.ports.values().cloned().collect()).unwrap_or_default();
+        with_port_table_mut(vm, |table| table.ports.values().cloned().collect())
+            .unwrap_or_default();
     for port in ports {
         if object_is_detached(&port) {
             continue;
@@ -495,7 +494,10 @@ fn make_message_event(
     target: &Rc<RefCell<JSObject>>,
 ) -> JSValue {
     let mut event = JSObject::new();
-    event.set("type".to_string(), JSValue::from_string(event_type.to_string()));
+    event.set(
+        "type".to_string(),
+        JSValue::from_string(event_type.to_string()),
+    );
     event.set("data".to_string(), data);
     event.set("ports".to_string(), vm.array_from_values(ports));
     event.set(
@@ -572,14 +574,11 @@ pub(crate) fn post_message_to_peer(
             "DataCloneError",
         ));
     }
-    let serialized = match structured_clone::serialize_value_with_transfers(
-        vm,
-        message,
-        &transfer_ids,
-    ) {
-        Ok(serialized) => serialized,
-        Err(error) => return Err(throw_dom_exception(vm, &error.message, "DataCloneError")),
-    };
+    let serialized =
+        match structured_clone::serialize_value_with_transfers(vm, message, &transfer_ids) {
+            Ok(serialized) => serialized,
+            Err(error) => return Err(throw_dom_exception(vm, &error.message, "DataCloneError")),
+        };
     for (_, wrapper) in &transfer_ports {
         detach_port_wrapper(vm, wrapper);
     }

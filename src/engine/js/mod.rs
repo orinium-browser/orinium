@@ -156,9 +156,7 @@ pub(crate) enum JsWorkerRequest {
         shared_port: Option<u64>,
     },
     /// Stop the worker thread and release its endpoints.
-    Terminate {
-        worker_id: u64,
-    },
+    Terminate { worker_id: u64 },
 }
 
 /// Geometry produced by the committed layout tree for a live DOM element.

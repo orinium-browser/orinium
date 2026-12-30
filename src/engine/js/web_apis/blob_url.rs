@@ -20,7 +20,9 @@ static BLOB_URLS: LazyLock<Mutex<HashMap<String, BlobEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, BlobEntry>> {
-    BLOB_URLS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    BLOB_URLS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Splits `blob:<origin>/<uuid>` into `(origin, uuid)`.
@@ -157,10 +159,16 @@ mod tests {
         let uuid = url.rsplit_once('/').unwrap().1;
         let forged = format!("blob:https://other.test/{uuid}");
         assert_eq!(resolve_blob_url(&forged), None);
-        assert_eq!(resolve_blob_url(&url), Some(("data".to_string(), String::new())));
+        assert_eq!(
+            resolve_blob_url(&url),
+            Some(("data".to_string(), String::new()))
+        );
         revoke_blob_url(&forged);
         // A revoked URL whose origin does not match the entry stays live.
-        assert_eq!(resolve_blob_url(&url), Some(("data".to_string(), String::new())));
+        assert_eq!(
+            resolve_blob_url(&url),
+            Some(("data".to_string(), String::new()))
+        );
         revoke_blob_url(&url);
     }
 

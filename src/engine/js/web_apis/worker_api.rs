@@ -7,13 +7,13 @@
 
 use crate::engine::js::JsWorkerRequest;
 use crate::engine::js::common::{is_function, push_worker_request, worker_script_base_url};
-use crate::engine::origin::Origin;
 use crate::engine::js::web_apis::dom::dom_exception::throw_dom_exception;
 use crate::engine::js::web_apis::message_channel::{
-    self, dispatch_event_callbacks, init_port_state, object_endpoint_id,
-    port_add_event_listener, port_dispatch_event, port_onmessage_get, port_onmessage_set,
-    port_onmessageerror_get, port_onmessageerror_set, port_remove_event_listener,
+    self, dispatch_event_callbacks, init_port_state, object_endpoint_id, port_add_event_listener,
+    port_dispatch_event, port_onmessage_get, port_onmessage_set, port_onmessageerror_get,
+    port_onmessageerror_set, port_remove_event_listener,
 };
+use crate::engine::origin::Origin;
 use pixi_byte::value::jsobject::{JSObject, Property};
 use pixi_byte::vm::VM;
 use pixi_byte::{JSError, JSResult, JSValue};
@@ -298,9 +298,7 @@ fn worker_onerror_set(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     } else {
         JSValue::null()
     };
-    worker
-        .borrow_mut()
-        .set(WORKER_ONERROR.to_string(), stored);
+    worker.borrow_mut().set(WORKER_ONERROR.to_string(), stored);
     Ok(JSValue::undefined())
 }
 
@@ -314,7 +312,10 @@ pub(crate) fn dispatch_worker_error(vm: &mut VM, worker_id: u64, message: &str) 
         "type".to_string(),
         JSValue::from_string("error".to_string()),
     );
-    event.set("message".to_string(), JSValue::from_string(message.to_string()));
+    event.set(
+        "message".to_string(),
+        JSValue::from_string(message.to_string()),
+    );
     event.set(
         "target".to_string(),
         JSValue::from_object(Rc::clone(&worker)),

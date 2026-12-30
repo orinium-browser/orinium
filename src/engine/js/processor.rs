@@ -529,10 +529,7 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
             runtime.deliver_pending_ports();
             true
         }
-        JsTask::WorkerError {
-            worker_id,
-            message,
-        } => {
+        JsTask::WorkerError { worker_id, message } => {
             runtime.dispatch_worker_error(worker_id, message);
             true
         }

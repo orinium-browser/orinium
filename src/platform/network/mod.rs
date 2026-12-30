@@ -284,7 +284,10 @@ pub fn network_main(rx: IpcReceiver<NetworkCommand>, tx: IpcSender<NetworkMessag
             }
             FetchJob::Sync { request, reply } => {
                 let response = core.fetch_request_blocking(&request);
-                let _ = reply.send(NetworkMessage { msg_id: 0, response });
+                let _ = reply.send(NetworkMessage {
+                    msg_id: 0,
+                    response,
+                });
             }
         },
     );
