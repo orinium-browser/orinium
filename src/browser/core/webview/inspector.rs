@@ -505,7 +505,10 @@ pub(super) fn handle(webview: &mut WebView, method: &str, params: &str) -> Resul
             "domVersion": info.dom.version(),
             "layoutVersion": webview.layout.layout_applied_version,
             "url": info.document_url.to_string(),
-            "selectedDomId": webview.selected_dom_id,
+            // Context-menu inspection is a one-shot selection request. Keeping
+            // this value sticky makes the frontend's polling loop reselect the
+            // inspected node after every manual selection in the tree.
+            "selectedDomId": webview.selected_dom_id.take(),
         })),
         "getDocument" => {
             let root = Rc::clone(&info.dom.root);
