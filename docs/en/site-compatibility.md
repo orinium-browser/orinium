@@ -64,6 +64,17 @@ For URLs, these official WPT tests passed. The 4 conditional pages of `url/url-s
 
 `CSSStyleSheet-constructable-cssRules.html` passed the rule-list identity check and failed at style application. `nested-imports.html` did not complete because of a dynamic Python response, and `dom/nodes/attributes.html` did not complete because the runner treats the URL as cross-origin.
 
+## Web Worker support
+
+- Classic workers and module workers (`type: "module"`) are supported. Module workers can load static `import` dependencies and dynamic `import()`.
+- Worker URLs support same-origin `http(s)`, `blob:`, and `data:`. A `blob:` URL is checked against its creator origin.
+- `importScripts` supports `blob:`, `data:`, and same-origin `http(s)`. Module workers reject `importScripts` with a `TypeError`.
+- `postMessage` transferable objects, `terminate()`, `close()` inside a worker, and the `message` field of error events are supported. A worker, including a module worker, can create child workers with `Worker`, and a child worker error reaches the parent Worker object's error event.
+- Basic `SharedWorker` is supported. `worker.port` and `onconnect` inside the worker receive one connection port. Sharing the same worker across documents or multiple connections is not supported.
+- `ServiceWorker`, `SharedArrayBuffer`, `Atomics`, and cross-origin worker scripts are not supported.
+- `fetch` and `XMLHttpRequest` are not available inside workers.
+- Worker error events provide `message`. `filename`, `lineno`, `colno`, and `error` are not supported.
+
 ## Current limits
 
 - HTTP cookies are managed per origin in memory. Automatic cross-origin transfer and restore after restart are not supported. `document.cookie` and the network storage are still separate.

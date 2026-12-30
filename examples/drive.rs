@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use url::Url;
 
-use orinium_browser::browser::core::resource_loader::DataURI;
+use orinium_browser::browser::core::resource_loader::{BrowserResponse, DataURI};
 use orinium_browser::browser::core::webview::{
     ClassicScript, FetchKind, JsPolicy, WebView, WebViewTask,
 };
@@ -383,6 +383,7 @@ impl Probe {
             FetchKind::Iframe { .. } => "iframe",
             FetchKind::CssImport { .. } => "css-import",
             FetchKind::JsModule { .. } => "js-module",
+            FetchKind::WorkerScript { .. } => "worker-script",
         };
         self.bump(label);
 
@@ -522,6 +523,18 @@ impl Probe {
                         String::from_utf8_lossy(&r.body).to_string(),
                     ),
                     Err(e) => self.wv.on_module_fetch_failed(request_id, e.to_string()),
+                }
+            }
+            kind @ FetchKind::WorkerScript { .. } => {
+                if let Some(r) = fetch_ok(&self.core, &url) {
+                    let response = BrowserResponse {
+                        url: r.url,
+                        status: r.status,
+                        status_text: r.reason_phrase,
+                        body: r.body,
+                        headers: r.headers,
+                    };
+                    self.wv.on_resource_fetched(kind, &response, &url);
                 }
             }
         }

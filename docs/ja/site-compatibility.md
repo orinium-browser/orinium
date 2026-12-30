@@ -64,6 +64,17 @@ URL 関連では次の公式 WPT が通りました。`url/url-setters.any.html`
 
 `CSSStyleSheet-constructable-cssRules.html` は規則リストの同一性を保つ検査を通過し、スタイルの適用で失敗しました。`nested-imports.html` は動的な Python 応答、`dom/nodes/attributes.html` はランナーが別オリジンと判定する URL のため完走できていません。
 
+## Web Worker の対応範囲
+
+- 通常の Worker と、`type: "module"` を指定したモジュール Worker に対応しています。モジュール Worker は静的な `import` と動的な `import()` を読み込めます。
+- Worker の URL は `http(s)` の同一オリジン、`blob:`、`data:` に対応しています。`blob:` は作成元のオリジンを確認します。
+- `importScripts` は `blob:`、`data:`、同一オリジンの `http(s)` に対応しています。モジュール Worker では `importScripts` を `TypeError` にします。
+- `postMessage` の転送可能オブジェクト、`terminate()`、Worker 内の `close()`、エラーイベントの `message` に対応しています。モジュール Worker を含む Worker 内で `Worker` を作成でき、子 Worker のエラーは親の Worker オブジェクトのエラーイベントに届きます。
+- `SharedWorker` は基本形に対応しています。`worker.port` と Worker 内の `onconnect` で 1 つの接続ポートを受け取ります。ただし、複数の文書や複数の接続で同じ Worker を共有することはできません。
+- `ServiceWorker`、`SharedArrayBuffer` と `Atomics`、別オリジンの Worker スクリプトには対応していません。
+- Worker 内では `fetch` と `XMLHttpRequest` を利用できません。
+- Worker のエラーイベントは `message` を渡します。`filename`、`lineno`、`colno`、`error` は未対応です。
+
 ## 現在の制約
 
 - HTTP Cookie はメモリ上でオリジンごとに管理します。別オリジンへの自動転送や再起動後の復元には対応していません。`document.cookie` とネットワーク側の保存領域はまだ別です。

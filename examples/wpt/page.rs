@@ -4,9 +4,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use orinium_browser::{
-    browser::core::webview::{FetchKind, WebView, WebViewTask},
+    browser::core::{
+        resource_loader::{BrowserResponse, DataURI},
+        webview::{FetchKind, WebView, WebViewTask},
+    },
     engine::{js::JsFetchResponse, renderer_model},
-    platform::renderer::gpu::GpuRenderer,
+    platform::{network::StatusCode, renderer::gpu::GpuRenderer},
 };
 use url::Url;
 
@@ -64,6 +67,21 @@ fn fetch(view: &mut WebView, suite: &Suite, url: &Url, kind: FetchKind) -> Resul
                     },
                 },
             );
+        }
+        kind @ FetchKind::WorkerScript { .. } => {
+            let body = if url.scheme() == "data" {
+                DataURI::decode(url.as_str())?
+            } else {
+                suite.read(url)?
+            };
+            let response = BrowserResponse {
+                url: url.to_string(),
+                status: StatusCode(200),
+                status_text: "OK".into(),
+                body,
+                headers: vec![("Content-Type".into(), "text/javascript".into())],
+            };
+            view.on_resource_fetched(kind, &response, url);
         }
         _ => bail!("unsupported request {kind:?}: {url}"),
     }
