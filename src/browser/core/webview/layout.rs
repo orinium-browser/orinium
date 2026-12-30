@@ -44,6 +44,10 @@ pub(super) struct LayoutEngine {
     pub(super) animation_last_tick: Option<Instant>,
     pub(super) animation_time_ms: f64,
     pub(super) animated_overrides: AnimatedOverrides,
+    /// Overrides captured by the most recently submitted layout task.
+    /// Animation samples can advance while that task is running, so compare
+    /// against this snapshot to submit the latest values once it completes.
+    pub(super) layout_animated_overrides: AnimatedOverrides,
     pub(super) animation_visible: bool,
     pub(super) latest_animation_inputs: crate::engine::animation::AnimationInputs,
 
@@ -82,6 +86,7 @@ impl LayoutEngine {
             animation_last_tick: None,
             animation_time_ms: 0.0,
             animated_overrides: HashMap::new(),
+            layout_animated_overrides: HashMap::new(),
             animation_visible: true,
             latest_animation_inputs: HashMap::new(),
             write_back_tx,
@@ -112,6 +117,7 @@ impl LayoutEngine {
         self.animation_last_tick = None;
         self.animation_time_ms = 0.0;
         self.animated_overrides.clear();
+        self.layout_animated_overrides.clear();
         self.animation_visible = true;
         self.latest_animation_inputs.clear();
         self.pending_fragment_scroll = None;
@@ -349,6 +355,7 @@ impl LayoutEngine {
             existing_custom_nodes,
             animated_overrides: self.animated_overrides.clone(),
         };
+        self.layout_animated_overrides = self.animated_overrides.clone();
         self.layout_dom_refs = dom_refs;
         self.layout_requested_version = self.layout_processor.send(task);
         self.layout_pending = true;
@@ -647,11 +654,20 @@ impl LayoutEngine {
             self.system_color_scheme,
         );
 
-        if sample.dirty || sample.overrides != self.animated_overrides {
+        if sample.overrides != self.animated_overrides {
             self.animated_overrides = sample.overrides;
-            self.update_layout(ctx);
             self.dirty.mark_paint();
-        } else if sample.active {
+        }
+
+        // Coalesce animation samples while a background layout is running.
+        // Replacing its pending task every tick makes every completed result
+        // stale before it can be applied, so the animation never advances on
+        // screen. Once the current task finishes, the changed snapshot submits
+        // one fresh task containing the latest sampled values.
+        if !self.layout_pending && self.animated_overrides != self.layout_animated_overrides {
+            self.update_layout(ctx);
+        }
+        if sample.active {
             self.dirty.mark_paint();
         }
     }
