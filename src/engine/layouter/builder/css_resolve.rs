@@ -192,7 +192,7 @@ pub(crate) fn resolve_length_from_unit(
         )),
 
         Unit::Deg | Unit::Rad | Unit::Grad | Unit::Turn => {
-            log::error!(
+            log::warn!(
                 target: "Layouter",
                 "Unexpected angle unit for `{}` (expected length)",
                 name
@@ -200,7 +200,7 @@ pub(crate) fn resolve_length_from_unit(
             None
         }
         Unit::S | Unit::Ms => {
-            log::error!(
+            log::warn!(
                 target: "Layouter",
                 "Unexpected time unit for `{}` (expected length)",
                 name
@@ -208,7 +208,7 @@ pub(crate) fn resolve_length_from_unit(
             None
         }
         Unit::Fr => {
-            log::error!(
+            log::warn!(
                 target: "Layouter",
                 "Unexpected fr unit for `{}` (expected length)",
                 name
@@ -234,7 +234,7 @@ fn calc_combine(name: &str, op: &CssValue, left: CalcValue, right: CalcValue) ->
             }
             (CalcValue::Angle(x), CalcValue::Angle(y)) => Some(CalcValue::Angle(x + y)),
             _ => {
-                log::error!(
+                log::warn!(
                     target: "Layouter",
                     "Cannot add these operands in calc() for `{}`",
                     name
@@ -249,7 +249,7 @@ fn calc_combine(name: &str, op: &CssValue, left: CalcValue, right: CalcValue) ->
             }
             (CalcValue::Angle(x), CalcValue::Angle(y)) => Some(CalcValue::Angle(x - y)),
             _ => {
-                log::error!(
+                log::warn!(
                     target: "Layouter",
                     "Cannot subtract these operands in calc() for `{}`",
                     name
@@ -268,7 +268,7 @@ fn calc_combine(name: &str, op: &CssValue, left: CalcValue, right: CalcValue) ->
             (CalcValue::Number(x), CalcValue::Angle(y)) => Some(CalcValue::Angle(x * y)),
             (CalcValue::Angle(x), CalcValue::Number(y)) => Some(CalcValue::Angle(x * y)),
             _ => {
-                log::error!(
+                log::warn!(
                     target: "Layouter",
                     "Cannot multiply these operands in calc() for `{}`",
                     name
@@ -280,7 +280,7 @@ fn calc_combine(name: &str, op: &CssValue, left: CalcValue, right: CalcValue) ->
             (CalcValue::Number(_), CalcValue::Number(0.0))
             | (CalcValue::Length(_), CalcValue::Number(0.0))
             | (CalcValue::Angle(_), CalcValue::Number(0.0)) => {
-                log::error!(
+                log::warn!(
                     target: "Layouter",
                     "Division by zero in calc() for `{}`",
                     name
@@ -293,7 +293,7 @@ fn calc_combine(name: &str, op: &CssValue, left: CalcValue, right: CalcValue) ->
             }
             (CalcValue::Angle(x), CalcValue::Number(y)) => Some(CalcValue::Angle(x / y)),
             _ => {
-                log::error!(
+                log::warn!(
                     target: "Layouter",
                     "Cannot divide by this operand in calc() for `{}`",
                     name
@@ -302,7 +302,7 @@ fn calc_combine(name: &str, op: &CssValue, left: CalcValue, right: CalcValue) ->
             }
         },
         _ => {
-            log::error!(target: "Layouter", "Unknown operator in calc() for `{}`: {:?}{:?}{:?}", name, left, op, right);
+            log::warn!(target: "Layouter", "Unknown operator in calc() for `{}`: {:?}{:?}{:?}", name, left, op, right);
             None
         }
     }
@@ -874,15 +874,7 @@ pub fn resolve_css_calc_value(
         }
         .inspect_err(|e| report_parse_error(e, fn_name, name))
         .ok(),
-        _ => {
-            log::error!(
-                target: "Layouter",
-                "Invalid lenth value for `{}`: {:?}",
-                name,
-                value
-            );
-            None
-        }
+        _ => None,
     }
 }
 

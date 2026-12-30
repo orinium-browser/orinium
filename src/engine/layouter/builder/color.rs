@@ -922,15 +922,6 @@ pub fn resolve_css_color(
             parse_color_mix(args, name, color_scheme)
         }
 
-        // Any other value reaching here is a pipeline error
-        _ => {
-            log::error!(
-                target: "Layouter",
-                "Unexpected CSS color value for `{}` at layout stage: {:?}",
-                name,
-                css_color
-            );
-            None
-        }
+        _ => None,
     }
 }
