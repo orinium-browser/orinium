@@ -38,6 +38,7 @@ pub use module::{ChannelModuleFetcher, ImportMap, JsModuleFetchRequest, ModuleFe
 pub use trace::{JsActiveTrace, JsTraceBatch, JsTraceEvent, JsTraceKind};
 pub(crate) mod web_apis;
 pub use web_apis::missing_api_detector;
+pub(crate) mod worker;
 
 /// Whether a freshly created runtime records JavaScript execution by default.
 pub fn default_trace_enabled() -> bool {
@@ -141,6 +142,25 @@ pub(crate) struct JsDynamicImageRequest {
     pub(crate) source: String,
 }
 
+/// A page `Worker` lifecycle request handled by the browser layer.
+#[derive(Debug)]
+pub(crate) enum JsWorkerRequest {
+    /// Fetch the worker script, then start the thread on this endpoint pair.
+    Create {
+        worker_id: u64,
+        worker_endpoint: u64,
+        url: String,
+        name: String,
+        origin: String,
+        module: bool,
+        shared_port: Option<u64>,
+    },
+    /// Stop the worker thread and release its endpoints.
+    Terminate {
+        worker_id: u64,
+    },
+}
+
 /// Geometry produced by the committed layout tree for a live DOM element.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct JsLayoutMetrics {
@@ -217,6 +237,7 @@ pub(crate) struct FetchHost {
     pub(crate) dynamic_style_requests: Vec<JsDynamicStyleRequest>,
     pub(crate) queued_dynamic_styles: HashSet<u64>,
     pub(crate) dynamic_image_requests: Vec<JsDynamicImageRequest>,
+    pub(crate) worker_requests: Vec<JsWorkerRequest>,
     pub(crate) queued_dynamic_images: HashMap<u64, String>,
     pub(crate) finished_image_sources: HashSet<String>,
     pub(crate) capabilities: HashMap<u64, JsFetchCapability>,
@@ -242,6 +263,8 @@ pub struct JsHost {
     pub(crate) storage: StorageHost,
     pub(crate) devtools: DevToolsHost,
     pub(crate) fetch: FetchHost,
+    /// Live `MessagePort` wrappers owned by this runtime, keyed by endpoint id.
+    pub(crate) ports: web_apis::message_channel::PortTable,
     pub(crate) timers: TimerHost,
     pub(crate) dom: Rc<DomTree>,
     pub(crate) refs: HashMap<
@@ -447,6 +470,7 @@ impl JsRuntime {
             storage: StorageHost::default(),
             devtools: DevToolsHost::default(),
             fetch: FetchHost::default(),
+            ports: Default::default(),
             timers: TimerHost::default(),
             dom,
             refs: HashMap::new(),
@@ -528,6 +552,7 @@ impl JsRuntime {
         web_apis::timers::install_timers(&mut engine);
         web_apis::performance::install_performance(&mut engine);
         web_apis::message_channel::install_message_channel(&mut engine);
+        web_apis::worker_api::install_worker_api(&mut engine);
         runtime::microtasks::install_microtasks(&mut engine);
         web_apis::network::install_headers(&mut engine);
         web_apis::network::install_request(&mut engine);
@@ -546,28 +571,9 @@ impl JsRuntime {
         web_apis::css::install_css(&mut engine);
         module::install_dynamic_import(&mut engine);
 
-        // `structuredClone` over the value types scripts commonly pass around.
-        // DOM nodes are not cloneable here; the browser throws for those.
-        let _ = engine.eval(
-            r#"globalThis.structuredClone = function structuredClone(value) {
-                if (value === null || typeof value !== 'object') { return value; }
-                if (Array.isArray(value)) { return value.map(structuredClone); }
-                if (value instanceof Date) { return new Date(value.getTime()); }
-                if (value instanceof Map) {
-                    var map = new Map();
-                    value.forEach(function (v, k) { map.set(structuredClone(k), structuredClone(v)); });
-                    return map;
-                }
-                if (value instanceof Set) {
-                    var set = new Set();
-                    value.forEach(function (v) { set.add(structuredClone(v)); });
-                    return set;
-                }
-                var out = {};
-                Object.keys(value).forEach(function (k) { out[k] = structuredClone(value[k]); });
-                return out;
-            };"#,
-        );
+        // `structuredClone` uses the sendable `SerializedValue` snapshot that
+        // `postMessage` will also use. Unsupported values throw DataCloneError.
+        web_apis::structured_clone::install_structured_clone(&mut engine);
         engine
             .eval(include_str!("web_apis/performance_observer.js"))
             .expect("built-in PerformanceObserver must initialize");
@@ -1850,6 +1856,23 @@ impl JsRuntime {
             std::mem::take(&mut host.fetch.dynamic_script_requests)
         })
         .unwrap_or_default()
+    }
+
+    pub(crate) fn take_worker_requests(&mut self) -> Vec<JsWorkerRequest> {
+        with_host_mut(self.engine.vm(), |host| {
+            std::mem::take(&mut host.fetch.worker_requests)
+        })
+        .unwrap_or_default()
+    }
+
+    /// Delivers queued messages to started ports and Worker objects.
+    pub(crate) fn deliver_pending_ports(&mut self) {
+        web_apis::message_channel::run_pending_deliveries(self.engine.vm_mut());
+    }
+
+    /// Dispatches an error event on the page Worker object for `worker_id`.
+    pub(crate) fn dispatch_worker_error(&mut self, worker_id: u64, message: String) {
+        web_apis::worker_api::dispatch_worker_error(self.engine.vm_mut(), worker_id, &message);
     }
 
     pub(crate) fn take_dynamic_style_requests(&mut self) -> Vec<JsDynamicStyleRequest> {

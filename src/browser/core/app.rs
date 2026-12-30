@@ -236,6 +236,9 @@ impl BrowserApp {
         mut root_ui: BrowserUi,
     ) {
         root_ui.set_window(geometry.size, geometry.scale_factor, geometry.title.clone());
+        if let Some(fetcher) = self.network.worker_script_fetcher() {
+            root_ui.set_worker_script_fetcher(fetcher);
+        }
         self.windows.insert(window_id, root_ui);
     }
 

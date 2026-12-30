@@ -34,6 +34,7 @@
 
 pub(crate) mod abort;
 pub(crate) mod audio;
+pub(crate) mod blob_url;
 pub(crate) mod browser_env;
 pub(crate) mod console;
 pub(crate) mod css;
@@ -48,5 +49,7 @@ pub(crate) mod observers;
 pub(crate) mod performance;
 mod segmenter;
 pub(crate) mod storage;
+pub(crate) mod structured_clone;
 pub(crate) mod timers;
 pub(crate) mod url;
+pub(crate) mod worker_api;

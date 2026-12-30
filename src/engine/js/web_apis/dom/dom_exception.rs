@@ -18,6 +18,7 @@ const INVALID_MODIFICATION_ERR: f64 = 13.0;
 const NAMESPACE_ERR: f64 = 14.0;
 const INVALID_ACCESS_ERR: f64 = 15.0;
 const TYPE_MISMATCH_ERR: f64 = 17.0;
+const DATA_CLONE_ERR: f64 = 25.0;
 
 /// Maps a DOMException name string to its numeric code.
 fn name_to_code(name: &str) -> f64 {
@@ -34,6 +35,7 @@ fn name_to_code(name: &str) -> f64 {
         "InvalidModificationError" => INVALID_MODIFICATION_ERR,
         "NamespaceError" => NAMESPACE_ERR,
         "TypeMismatchError" => TYPE_MISMATCH_ERR,
+        "DataCloneError" => DATA_CLONE_ERR,
         _ => 0.0,
     }
 }
@@ -101,6 +103,7 @@ fn define_exception_constants(obj: &mut JSObject) {
         ("INVALID_ACCESS_ERR", INVALID_ACCESS_ERR),
         ("VALIDATION_ERR", 16.0),
         ("TYPE_MISMATCH_ERR", TYPE_MISMATCH_ERR),
+        ("DATA_CLONE_ERR", DATA_CLONE_ERR),
     ] {
         obj.define_property(
             name.to_string(),

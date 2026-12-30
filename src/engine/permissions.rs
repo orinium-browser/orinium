@@ -118,7 +118,7 @@ impl Permissions {
     /// permissions.
     pub fn allows(self, url: &Url) -> bool {
         match url.scheme() {
-            "http" | "https" | "data" => self.network,
+            "http" | "https" | "data" | "blob" => self.network,
             "resource" => self.resource,
             "file" => self.file,
             _ => false,
@@ -159,6 +159,14 @@ mod tests {
         assert!(perms.allows(&url("data:text/plain,hi")));
         assert!(!perms.allows(&url("resource:///test/index.html")));
         assert!(!perms.allows(&url("file:///etc/passwd")));
+    }
+
+    #[test]
+    fn blob_urls_follow_the_network_capability() {
+        let web = Permissions::content_for(&url("https://example.test/"));
+        assert!(web.allows(&url("blob:https://example.test/00000000-0000-4000-8000-000000000000")));
+        assert!(!Permissions::none()
+            .allows(&url("blob:https://example.test/00000000-0000-4000-8000-000000000000")));
     }
 
     #[test]

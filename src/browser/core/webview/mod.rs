@@ -26,7 +26,7 @@ use crate::engine::{
     js::{
         JsDevToolsRequest, JsDynamicImageRequest, JsDynamicScriptRequest, JsDynamicScriptSource,
         JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse, JsIframeFetchRequest,
-        JsModuleFetchRequest, JsProcessor, JsTask, JsTraceEvent,
+        JsModuleFetchRequest, JsProcessor, JsTask, JsTraceEvent, JsWorkerRequest,
     },
     layouter::{
         self, InheritedCss, LayoutResult, NodeId,
@@ -83,10 +83,12 @@ mod layout;
 mod loader;
 mod resources;
 mod script;
+mod worker;
 
 use self::layout::LayoutEngine;
 use self::loader::PageLoader;
 use self::resources::ResourcePipeline;
+use self::worker::WorkerManager;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FetchKind {
@@ -130,6 +132,14 @@ pub enum FetchKind {
     },
     Iframe {
         dom_id: u64,
+    },
+    WorkerScript {
+        worker_id: u64,
+        worker_endpoint: u64,
+        name: String,
+        origin: String,
+        module: bool,
+        shared_port: Option<u64>,
     },
 }
 
@@ -202,6 +212,10 @@ pub struct WebView {
     /// Background JS runtime, its task accounting, mirror sync and script
     /// execution wait queues.
     script: ScriptRuntime,
+    /// Page Worker threads, script loads and message wakeups.
+    workers: WorkerManager,
+    /// Page Worker create/terminate requests waiting for the next tick.
+    worker_requests: Vec<JsWorkerRequest>,
 
     /// JavaScript execution trace events collected from applied JS results.
     js_trace_events: Vec<JsTraceEvent>,
@@ -275,6 +289,8 @@ impl WebView {
             resources: ResourcePipeline::new(),
             layout: LayoutEngine::new(system_color_scheme),
             script: ScriptRuntime::default(),
+            workers: WorkerManager::default(),
+            worker_requests: Vec::new(),
             js_trace_events: Vec::new(),
             js_trace_active: Vec::new(),
             js_trace_enabled: crate::engine::js::default_trace_enabled(),
@@ -366,6 +382,8 @@ impl WebView {
     }
 
     fn teardown_script_execution(&mut self) {
+        self.workers.teardown();
+        self.worker_requests.clear();
         self.loader
             .teardown_script_execution(&mut self.script, &mut self.resources);
         self.reset_js_trace_buffer();
@@ -394,6 +412,8 @@ impl WebView {
             self.on_navigation.as_deref(),
             &mut tasks,
         );
+        self.schedule_worker_requests(&mut tasks);
+        self.workers.poll(&mut self.script);
         self.loader.schedule_css_imports(&mut tasks);
         self.resources.schedule_pending_images(&mut tasks);
         let images_need_layout = self.resources.try_apply_decoded_images(&mut self.script);
@@ -419,6 +439,8 @@ impl WebView {
     }
 
     pub fn on_html_fetched(&mut self, html: String, document_url: Url) {
+        self.workers.teardown();
+        self.worker_requests.clear();
         self.loader.load_html(
             html,
             document_url,
@@ -824,6 +846,7 @@ impl WebView {
             self.resources
                 .pending_dynamic_images
                 .extend(result.dynamic_image_requests);
+            self.worker_requests.extend(result.worker_requests);
             self.resources
                 .pending_iframe_fetches
                 .extend(result.iframe_fetch_requests);

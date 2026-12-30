@@ -239,6 +239,45 @@ pub(crate) fn make_array_buffer_from_value(value: &JSValue) -> JSValue {
     make_array_buffer(value_bytes(value))
 }
 
+/// Builds an ArrayBuffer from raw bytes (structured clone round trips).
+pub(crate) fn make_array_buffer_from_bytes(bytes: Vec<u8>) -> JSValue {
+    make_array_buffer(bytes)
+}
+
+/// Returns the bytes of an ArrayBuffer, or `None` for other values.
+pub(crate) fn array_buffer_snapshot(value: &JSValue) -> Option<Vec<u8>> {
+    if read_instance_tag(value).as_deref() != Some("ArrayBuffer") {
+        return None;
+    }
+    Some(value_bytes(value))
+}
+
+/// Returns `(constructor name, element bytes)` for a typed array.
+pub(crate) fn typed_array_snapshot(value: &JSValue) -> Option<(String, Vec<u8>)> {
+    let ty = typed_array_of(value)?;
+    let length = typed_array_length(value);
+    let values: Vec<f64> = (0..length)
+        .map(|index| typed_array_element(value, index))
+        .collect();
+    Some((ty.name().to_string(), encode_elements(ty, &values)))
+}
+
+/// Rebuilds a typed array from its constructor name and element bytes.
+pub(crate) fn make_typed_array_from_bytes(
+    vm: &VM,
+    name: &str,
+    bytes: Vec<u8>,
+) -> JSResult<JSValue> {
+    let ty = TypedArrayType::from_name(name)
+        .ok_or_else(|| JSError::TypeError(format!("Unknown typed array: {name}")))?;
+    let values = decode_elements(ty, &bytes);
+    let object = Rc::new(RefCell::new(crate::engine::js::common::interface_object(
+        vm, name,
+    )));
+    populate_typed_array(&object, ty, &values, make_array_buffer(bytes), 0);
+    Ok(JSValue::from_object(object))
+}
+
 // Each byte is stored as an indexed JS property. Bound direct allocations
 // to the largest buffer our typed array constructors can create.
 const MAX_TYPED_ARRAY_LENGTH: usize = 1 << 20;

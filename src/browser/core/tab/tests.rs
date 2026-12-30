@@ -345,6 +345,21 @@ fn web_page_reads_internal_scheme_responses_without_cors() {
 }
 
 #[test]
+fn blob_url_fetch_is_readable_only_by_creating_origin() {
+    let tab = Tab::default();
+    let same = Origin::from_url_string("https://example.test/");
+    let other = Origin::from_url_string("https://other.test/");
+    let permissions = Permissions::content_for_str("https://example.test/");
+    let url = Url::parse("blob:https://example.test/00000000-0000-4000-8000-000000000000").unwrap();
+    assert!(tab.may_read_fetch_response(&same, permissions, &url, &[]));
+    assert!(!tab.may_read_fetch_response(&other, permissions, &url, &[]));
+
+    let opaque_url = Url::parse("blob:null/00000000-0000-4000-8000-000000000000").unwrap();
+    assert!(tab.may_read_fetch_response(&Origin::opaque(), Permissions::none(), &opaque_url, &[]));
+    assert!(!tab.may_read_fetch_response(&same, permissions, &opaque_url, &[]));
+}
+
+#[test]
 fn privileged_tab_holds_chrome_permissions() {
     let mut tab = Tab::default();
     tab.set_privileged(true);

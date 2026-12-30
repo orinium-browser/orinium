@@ -22,6 +22,798 @@ fn task_result_is_send() {
     assert_send::<JsFetchResponse>();
 }
 
+/// Snapshots passed between runtimes (structuredClone now, postMessage later)
+/// must cross thread boundaries.
+#[test]
+fn serialized_value_is_send() {
+    assert_send::<web_apis::structured_clone::SerializedValue>();
+    assert_send::<web_apis::structured_clone::DataCloneError>();
+}
+
+#[test]
+fn structured_clone_copies_supported_values_and_cycles() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    runtime.run_script(
+        r##"
+            var out = [];
+            var src = { n: 1.5, s: "hi", b: true, nil: null, u: undefined, arr: [1, "two", {three: 3}] };
+            src.self = src;
+            var shared = { x: 7 };
+            src.shared1 = shared;
+            src.shared2 = shared;
+            var copy = structuredClone(src);
+            out.push("root:" + (copy !== src));
+            out.push("self:" + (copy.self === copy));
+            out.push("shared:" + (copy.shared1 === copy.shared2) + ":" + (copy.shared1 !== shared));
+            out.push("n:" + copy.n);
+            out.push("s:" + copy.s);
+            out.push("b:" + copy.b);
+            out.push("nil:" + (copy.nil === null));
+            out.push("u:" + (copy.u === undefined));
+            out.push("arr:" + (copy.arr[2].three === 3) + ":" + (copy.arr !== src.arr));
+
+            var d = new Date(1700000000000);
+            var dc = structuredClone(d);
+            out.push("date:" + (dc instanceof Date) + ":" + (dc !== d) + ":" + dc.getTime());
+
+            var m = new Map();
+            m.set("a", 1);
+            m.set(2, "b");
+            var mc = structuredClone(m);
+            out.push("map:" + (mc instanceof Map) + ":" + (mc !== m) + ":" + mc.get("a") + ":" + mc.get(2) + ":" + mc.size);
+
+            var st = new Set();
+            st.add(1);
+            st.add("x");
+            var sc = structuredClone(st);
+            out.push("set:" + (sc instanceof Set) + ":" + (sc !== st) + ":" + sc.has("x") + ":" + sc.size);
+
+            var u8 = new Uint8Array([1, 2, 255]);
+            var u8c = structuredClone(u8);
+            out.push("typed:" + (u8c instanceof Uint8Array) + ":" + (u8c !== u8) + ":" + u8c[0] + "," + u8c[1] + "," + u8c[2] + ":" + u8c.length);
+
+            var ab = new ArrayBuffer(2);
+            var abc = structuredClone(ab);
+            out.push("buffer:" + (abc instanceof ArrayBuffer) + ":" + (abc !== ab) + ":" + abc.byteLength);
+
+            var bl = new Blob(["hello"], { type: "text/plain" });
+            var blc = structuredClone(bl);
+            out.push("blob:" + (blc instanceof Blob) + ":" + (blc !== bl) + ":" + blc.size + ":" + blc.type);
+
+            var big = BigInt("12345678901234567890");
+            var bigc = structuredClone(big);
+            out.push("bigint:" + (typeof bigc) + ":" + (bigc === big));
+
+            var nz = structuredClone(-0);
+            out.push("negzero:" + (nz === 0) + ":" + (1 / nz === -Infinity));
+            var nan = structuredClone(NaN);
+            out.push("nan:" + (nan !== nan));
+
+            document.getElementById("result").setAttribute("data-clone", out.join("|"));
+            "##,
+        None,
+    );
+    let node = dom.get_element_by_id("result").unwrap();
+    let data = node
+        .borrow()
+        .value
+        .get_attr("data-clone")
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        data,
+        "root:true|self:true|shared:true:true|n:1.5|s:hi|b:true|nil:true|u:true|arr:true:true|"
+            .to_string()
+            + "date:true:true:1700000000000|map:true:true:1:b:2|set:true:true:true:2|"
+            + "typed:true:true:1,2,255:3|buffer:true:true:2|blob:true:true:5:text/plain|"
+            + "bigint:bigint:true|negzero:true:true|nan:true"
+    );
+}
+
+#[test]
+fn message_channel_delivers_with_handlers_and_listeners() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    let read = |dom: &Rc<DomTree>, attr: &str| {
+        let node = dom.get_element_by_id("result").unwrap();
+        let value = node.borrow().value.get_attr(attr).map(str::to_string);
+        value
+    };
+
+    // Messages queue until the port starts.
+    runtime.run_script(
+        r##"
+            var ch = new MessageChannel();
+            window.__orinium_queued_channel = ch;
+            ch.port1.postMessage("queued");
+            document.getElementById("result").setAttribute("data-queued", "waiting");
+            "##,
+        None,
+    );
+    assert_eq!(read(&dom, "data-queued").as_deref(), Some("waiting"));
+    runtime.run_script(
+        r##"
+            var ch = window.__orinium_queued_channel;
+            ch.port2.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-queued", e.data);
+            };
+            ch.port2.start();
+            "##,
+        None,
+    );
+    assert_eq!(read(&dom, "data-queued").as_deref(), Some("queued"));
+
+    // onmessage handler, addEventListener, and removeEventListener.
+    runtime.run_script(
+        r##"
+            var ch1 = new MessageChannel();
+            ch1.port2.onmessage = function (e) {
+                document.getElementById("result").setAttribute(
+                    "data-onmessage",
+                    e.type + ":" + e.data.n + ":" + (e.target === ch1.port2) + ":" + e.ports.length
+                );
+            };
+            ch1.port1.postMessage({ n: 7 });
+
+            var ch2 = new MessageChannel();
+            function second(e) {
+                document.getElementById("result").setAttribute("data-second", "called");
+            }
+            ch2.port2.addEventListener("message", function (e) {
+                document.getElementById("result").setAttribute("data-listener", e.data);
+            });
+            ch2.port2.addEventListener("message", second);
+            ch2.port2.removeEventListener("message", second);
+            ch2.port1.postMessage("one");
+            "##,
+        None,
+    );
+    assert_eq!(
+        read(&dom, "data-onmessage").as_deref(),
+        Some("message:7:true:0")
+    );
+    assert_eq!(read(&dom, "data-listener").as_deref(), Some("one"));
+    assert_eq!(read(&dom, "data-second"), None);
+}
+
+#[test]
+fn message_port_transfer_through_clone_and_post_message() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    runtime.run_script(
+        r##"
+            function attr(name, value) {
+                document.getElementById("result").setAttribute(name, value);
+            }
+
+            // Transfer a port with structuredClone.
+            var ch = new MessageChannel();
+            var moved = structuredClone({ p: ch.port1 }, { transfer: [ch.port1] });
+            attr("data-copied", (moved !== ch.port1) + ":" + (typeof moved.p));
+            var detached = "no-error";
+            try { ch.port1.postMessage("x"); } catch (e) { detached = e && e.name; }
+            attr("data-detached", detached);
+            moved.p.onmessage = function (e) { attr("data-received", e.data); };
+            ch.port2.postMessage("ping");
+
+            // Transfer a port through postMessage and receive it in event.ports.
+            var outer = new MessageChannel();
+            var inner = new MessageChannel();
+            outer.port2.onmessage = function (e) {
+                attr("data-ports", e.ports.length + ":" + (e.ports[0] === e.data.port));
+                e.data.port.onmessage = function (m) { attr("data-inner", m.data); };
+                inner.port2.postMessage("nested");
+            };
+            outer.port1.postMessage({ port: inner.port1 }, [inner.port1]);
+            var innerDetached = "no-error";
+            try { inner.port1.postMessage("y"); } catch (e) { innerDetached = e && e.name; }
+            attr("data-inner-detached", innerDetached);
+
+            // Invalid transfer lists and uncloneable messages.
+            var bad = new MessageChannel();
+            var errors = [];
+            function attempt(name, fn) {
+                try { fn(); errors.push(name + "=no-error"); }
+                catch (e) { errors.push(name + "=" + (e && e.name)); }
+            }
+            attempt("dup", function () {
+                structuredClone({}, { transfer: [bad.port1, bad.port1] });
+            });
+            attempt("bad", function () {
+                structuredClone({}, { transfer: ["nope"] });
+            });
+            attempt("clone", function () { structuredClone(bad.port1); });
+            attempt("post", function () { bad.port1.postMessage(function () {}); });
+            attempt("detached", function () {
+                structuredClone({}, { transfer: [ch.port1] });
+            });
+            attr("data-errors", errors.join("|"));
+            "##,
+        None,
+    );
+    let read = |attr: &str| {
+        let node = dom.get_element_by_id("result").unwrap();
+        let value = node.borrow().value.get_attr(attr).map(str::to_string);
+        value
+    };
+    assert_eq!(read("data-copied").as_deref(), Some("true:object"));
+    assert_eq!(read("data-detached").as_deref(), Some("DataCloneError"));
+    assert_eq!(read("data-received").as_deref(), Some("ping"));
+    assert_eq!(read("data-ports").as_deref(), Some("1:true"));
+    assert_eq!(read("data-inner").as_deref(), Some("nested"));
+    assert_eq!(
+        read("data-inner-detached").as_deref(),
+        Some("DataCloneError")
+    );
+    assert_eq!(
+        read("data-errors").as_deref(),
+        Some(
+            "dup=DataCloneError|bad=DataCloneError|clone=DataCloneError|post=DataCloneError|detached=DataCloneError"
+        )
+    );
+}
+
+#[test]
+fn worker_runtime_runs_scripts_on_a_dedicated_thread() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    let mut worker = worker::WorkerRuntime::spawn(
+        r#"postMessage("ready:" + ((self === globalThis) && (typeof window === "undefined") && (typeof document === "undefined")));"#.to_string(),
+        "https://example.test".to_string(),
+        "test-worker".to_string(),
+    );
+    assert_ne!(worker.thread_id(), std::thread::current().id());
+
+    let owner = web_apis::message_channel::adopt_port(
+        runtime.engine.vm_mut(),
+        worker.owner_endpoint(),
+    )
+    .unwrap();
+    runtime
+        .engine
+        .vm()
+        .global_object
+        .borrow_mut()
+        .set("__ownerPort".to_string(), owner);
+    runtime.run_script(
+        r##"
+            __ownerPort.onmessage = function (e) {
+                var el = document.getElementById("result");
+                var text = String(e.data);
+                if (text.indexOf("ready:") === 0) el.setAttribute("data-ready", text);
+                else if (text.indexOf("second:") === 0) el.setAttribute("data-second", text);
+            };
+            "##,
+        None,
+    );
+    worker.run_script(
+        r#"postMessage("second:" + structuredClone({ a: 1 }).a + ":" + name);"#.to_string(),
+        None,
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut ready = None;
+    let mut second = None;
+    while std::time::Instant::now() < deadline {
+        web_apis::message_channel::run_pending_deliveries(runtime.engine.vm_mut());
+        {
+            let node = dom.get_element_by_id("result").unwrap();
+            let borrowed = node.borrow();
+            if ready.is_none() {
+                ready = borrowed.value.get_attr("data-ready").map(str::to_string);
+            }
+            if second.is_none() {
+                second = borrowed.value.get_attr("data-second").map(str::to_string);
+            }
+        }
+        if ready.is_some() && second.is_some() {
+            break;
+        }
+        while let Some(output) = worker.try_recv_output() {
+            match output {
+                worker::WorkerOutput::Error(message) => panic!("worker error: {message}"),
+                worker::WorkerOutput::Terminated => break,
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(ready.as_deref(), Some("ready:true"));
+    assert_eq!(second.as_deref(), Some("second:1:test-worker"));
+    worker.terminate();
+}
+
+#[test]
+fn worker_runtime_reports_script_errors() {
+    let mut worker = worker::WorkerRuntime::spawn(
+        "throw new Error(\"worker boom\");".to_string(),
+        "https://example.test".to_string(),
+        "err".to_string(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut error = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(output) = worker.recv_output_timeout(std::time::Duration::from_millis(20)) {
+            match output {
+                worker::WorkerOutput::Error(message) => {
+                    error = Some(message);
+                    break;
+                }
+                worker::WorkerOutput::Terminated => break,
+            }
+        }
+    }
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|message| message.contains("worker boom")),
+        "unexpected worker output: {error:?}"
+    );
+    worker.terminate();
+}
+
+#[test]
+fn worker_runtime_stops_after_close() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    let mut worker = worker::WorkerRuntime::spawn(
+        "close(); postMessage('after-close');".to_string(),
+        "https://example.test".to_string(),
+        "closing".to_string(),
+    );
+    let owner = web_apis::message_channel::adopt_port(
+        runtime.engine.vm_mut(),
+        worker.owner_endpoint(),
+    )
+    .unwrap();
+    runtime
+        .engine
+        .vm()
+        .global_object
+        .borrow_mut()
+        .set("__ownerPort".to_string(), owner);
+    runtime.run_script(
+        r##"
+            __ownerPort.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-msg", String(e.data));
+            };
+            "##,
+        None,
+    );
+    let mut terminated = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if let Some(output) = worker.recv_output_timeout(std::time::Duration::from_millis(20)) {
+            match output {
+                worker::WorkerOutput::Terminated => {
+                    terminated = true;
+                    break;
+                }
+                worker::WorkerOutput::Error(message) => panic!("worker error: {message}"),
+            }
+        }
+    }
+    web_apis::message_channel::run_pending_deliveries(runtime.engine.vm_mut());
+    assert!(terminated, "worker did not stop after close");
+    let node = dom.get_element_by_id("result").unwrap();
+    assert!(node.borrow().value.get_attr("data-msg").is_none());
+    worker.terminate();
+}
+
+#[test]
+fn worker_runtime_processes_timers_messages_and_ports() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    let worker_source = r##"
+        var api = [];
+        api.push("self=" + (self === globalThis));
+        api.push("window=" + (typeof window));
+        api.push("document=" + (typeof document));
+        api.push("timer=" + (typeof setTimeout));
+        api.push("microtask=" + (typeof queueMicrotask));
+        api.push("clone=" + (typeof structuredClone));
+        api.push("channel=" + (typeof new MessageChannel().port1.postMessage));
+        api.push("messageEvent=" + (new MessageEvent("message", { data: 5 }).data));
+        api.push("blob=" + (new Blob(["x"]).size === 1));
+        api.push("url=" + (new URL("https://example.test/a").hostname));
+        api.push("encoding=" + (new TextEncoder().encode("a").length === 1));
+        api.push("atob=" + atob("aGk="));
+        api.push("domException=" + (new DOMException("m", "DataCloneError").name));
+        api.push("post=" + (typeof postMessage));
+        api.push("listener=" + (typeof addEventListener));
+        api.push("close=" + (typeof close));
+        api.push("fetch=" + (typeof fetch));
+        postMessage("api:" + api.join("|"));
+
+        var order = [];
+        queueMicrotask(function () { order.push("micro"); });
+        setTimeout(function () {
+            order.push("timeout");
+            var copied = structuredClone({ a: [1, 2], b: "x" });
+            postMessage("timer:" + order.join(",") + ":" + copied.a[1] + copied.b);
+        }, 5);
+
+        onmessage = function (e) {
+            if (typeof e.data === "string") {
+                if (e.data === "listener") return;
+                postMessage({ echo: "text:" + e.data });
+                return;
+            }
+            if (e.data && e.data.port) {
+                var p = e.data.port;
+                p.onmessage = function (m) { p.postMessage("portback:" + m.data); };
+                postMessage({ echo: "ports:" + e.ports.length + ":" + (e.ports[0] === e.data.port) });
+            }
+        };
+        addEventListener("message", function (e) {
+            if (e.data === "listener") postMessage({ echo: "listener:" + e.data });
+        });
+        "##;
+    let mut worker = worker::WorkerRuntime::spawn(
+        worker_source.to_string(),
+        "https://example.test".to_string(),
+        "loop-worker".to_string(),
+    );
+
+    let owner = web_apis::message_channel::adopt_port(
+        runtime.engine.vm_mut(),
+        worker.owner_endpoint(),
+    )
+    .unwrap();
+    runtime
+        .engine
+        .vm()
+        .global_object
+        .borrow_mut()
+        .set("__ownerPort".to_string(), owner);
+    runtime.run_script(
+        r##"
+            __ownerPort.onmessage = function (e) {
+                var el = document.getElementById("result");
+                var d = e.data;
+                if (typeof d === "string") {
+                    if (d.indexOf("api:") === 0) el.setAttribute("data-api", d.slice(4));
+                    else if (d.indexOf("timer:") === 0) el.setAttribute("data-timer", d.slice(6));
+                } else if (d && d.echo) {
+                    if (d.echo.indexOf("text:") === 0) el.setAttribute("data-text", d.echo);
+                    else if (d.echo.indexOf("listener:") === 0) el.setAttribute("data-listener", d.echo);
+                    else if (d.echo.indexOf("ports:") === 0) el.setAttribute("data-ports", d.echo);
+                }
+            };
+            var channel = new MessageChannel();
+            channel.port2.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-portback", String(e.data));
+            };
+            window.__orinium_worker_channel = channel;
+            __ownerPort.postMessage("hi");
+            __ownerPort.postMessage("listener");
+            __ownerPort.postMessage({ port: channel.port1 }, [channel.port1]);
+            "##,
+        None,
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut sent_ping = false;
+    let read = |dom: &Rc<DomTree>, attr: &str| -> Option<String> {
+        let node = dom.get_element_by_id("result").unwrap();
+        let value = node.borrow().value.get_attr(attr).map(str::to_string);
+        value
+    };
+    let mut api = None;
+    let mut timer = None;
+    let mut text = None;
+    let mut listener = None;
+    let mut ports = None;
+    let mut portback = None;
+    while std::time::Instant::now() < deadline {
+        if sent_ping {
+            runtime.run_script(
+                "window.__orinium_worker_channel.port2.postMessage('ping');",
+                None,
+            );
+            sent_ping = false;
+        }
+        web_apis::message_channel::run_pending_deliveries(runtime.engine.vm_mut());
+        if api.is_none() { api = read(&dom, "data-api"); }
+        if timer.is_none() { timer = read(&dom, "data-timer"); }
+        if text.is_none() { text = read(&dom, "data-text"); }
+        if listener.is_none() { listener = read(&dom, "data-listener"); }
+        if ports.is_none() {
+            ports = read(&dom, "data-ports");
+            if ports.is_some() && !sent_ping {
+                sent_ping = true;
+            }
+        }
+        if portback.is_none() { portback = read(&dom, "data-portback"); }
+        if api.is_some()
+            && timer.is_some()
+            && text.is_some()
+            && listener.is_some()
+            && ports.is_some()
+            && portback.is_some()
+        {
+            break;
+        }
+        while let Some(output) = worker.try_recv_output() {
+            match output {
+                worker::WorkerOutput::Error(message) => panic!("worker error: {message}"),
+                worker::WorkerOutput::Terminated => break,
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(
+        api.as_deref(),
+        Some(
+            "self=true|window=undefined|document=undefined|timer=function|microtask=function|clone=function|channel=function|messageEvent=5|blob=true|url=example.test|encoding=true|atob=hi|domException=DataCloneError|post=function|listener=function|close=function|fetch=undefined"
+        )
+    );
+    assert_eq!(timer.as_deref(), Some("micro,timeout:2x"));
+    assert_eq!(text.as_deref(), Some("text:hi"));
+    assert_eq!(listener.as_deref(), Some("listener:listener"));
+    assert_eq!(ports.as_deref(), Some("ports:1:true"));
+    assert_eq!(portback.as_deref(), Some("portback:ping"));
+    worker.terminate();
+}
+
+#[test]
+fn worker_constructor_resolves_urls_and_checks_origin() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    runtime.set_document_url("https://example.test/dir/page.html");
+    runtime.run_script(
+        r##"
+            var worker = new Worker("worker.js", { name: "calc" });
+            var errors = [];
+            try { new Worker("https://other.test/w.js"); } catch (e) { errors.push(e.name); }
+            var moduleWorker = new Worker("worker.js", { type: "module" });
+            try { new Worker("worker.js", { type: "bogus" }); } catch (e) {
+                errors.push(e.name + ":" + (e instanceof TypeError));
+            }
+            var postError = null;
+            try { worker.postMessage(function () {}); } catch (e) { postError = e.name; }
+            var cloneError = null;
+            try { structuredClone(worker); } catch (e) { cloneError = e.name; }
+            var handler = function () {};
+            worker.onmessage = handler;
+            var onmessageOk = worker.onmessage === handler;
+            worker.terminate();
+            moduleWorker.terminate();
+            worker.postMessage("after-terminate");
+            var el = document.getElementById("result");
+            el.setAttribute("data-errors", errors.join("|"));
+            el.setAttribute("data-post", String(postError));
+            el.setAttribute("data-clone", String(cloneError));
+            el.setAttribute("data-onmessage", String(onmessageOk));
+            "##,
+        None,
+    );
+    let requests = runtime.take_worker_requests();
+    let mut creates = requests.iter().filter_map(|request| match request {
+        JsWorkerRequest::Create {
+            worker_id,
+            worker_endpoint,
+            url,
+            name,
+            origin,
+            module,
+            ..
+        } => Some((
+            worker_id,
+            worker_endpoint,
+            url.as_str(),
+            name.as_str(),
+            origin.as_str(),
+            *module,
+        )),
+        JsWorkerRequest::Terminate { .. } => None,
+    });
+    let (worker_id, worker_endpoint, url, name, origin, module) = creates.next().unwrap();
+    assert_eq!(url, "https://example.test/dir/worker.js");
+    assert_eq!(name, "calc");
+    assert_eq!(origin, "https://example.test");
+    assert!(!module);
+    assert_ne!(worker_id, worker_endpoint);
+    let (module_id, _, module_url, module_name, module_origin, module_flag) =
+        creates.next().unwrap();
+    assert_eq!(module_url, "https://example.test/dir/worker.js");
+    assert_eq!(module_name, "");
+    assert_eq!(module_origin, "https://example.test");
+    assert!(module_flag);
+    assert!(creates.next().is_none());
+    assert!(
+        requests
+            .iter()
+            .any(|request| matches!(request, JsWorkerRequest::Terminate { worker_id: id } if id == worker_id))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| matches!(request, JsWorkerRequest::Terminate { worker_id: id } if id == module_id))
+    );
+    let node = dom.get_element_by_id("result").unwrap();
+    let attr = |name: &str| {
+        node.borrow()
+            .value
+            .get_attr(name)
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
+    assert_eq!(attr("data-errors"), "SecurityError|TypeError:true");
+    assert_eq!(attr("data-post"), "DataCloneError");
+    assert_eq!(attr("data-clone"), "DataCloneError");
+    assert_eq!(attr("data-onmessage"), "true");
+}
+
+#[test]
+fn worker_import_scripts_loads_blob_and_data_urls() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    let blob_url = web_apis::blob_url::create_blob_url(
+        "https://example.test",
+        "globalThis.fromBlob = 7;".to_string(),
+        "text/javascript".to_string(),
+    );
+    let worker_source = format!(
+        r##"
+            var importError = null;
+            try {{ importScripts("https://other.test/x.js"); }} catch (e) {{ importError = e.name; }}
+            importScripts({blob:?}, "data:text/javascript,globalThis.fromData%3D8%3B");
+            postMessage("imported:" + fromBlob + ":" + fromData + ":" + importError);
+        "##,
+        blob = blob_url,
+    );
+    let mut worker = worker::WorkerRuntime::spawn(
+        worker_source,
+        "https://example.test".to_string(),
+        "imports".to_string(),
+    );
+    let owner = web_apis::message_channel::adopt_port(
+        runtime.engine.vm_mut(),
+        worker.owner_endpoint(),
+    )
+    .unwrap();
+    runtime
+        .engine
+        .vm()
+        .global_object
+        .borrow_mut()
+        .set("__ownerPort".to_string(), owner);
+    runtime.run_script(
+        r##"
+            __ownerPort.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-imported", String(e.data));
+            };
+            "##,
+        None,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut message = None;
+    while std::time::Instant::now() < deadline {
+        web_apis::message_channel::run_pending_deliveries(runtime.engine.vm_mut());
+        {
+            let node = dom.get_element_by_id("result").unwrap();
+            message = node
+                .borrow()
+                .value
+                .get_attr("data-imported")
+                .map(str::to_string);
+        }
+        if message.is_some() {
+            break;
+        }
+        while let Some(output) = worker.try_recv_output() {
+            match output {
+                worker::WorkerOutput::Error(message) => panic!("worker error: {message}"),
+                worker::WorkerOutput::Terminated => break,
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(message.as_deref(), Some("imported:7:8:NetworkError"));
+    web_apis::blob_url::revoke_blob_url(&blob_url);
+    worker.terminate();
+}
+
+#[test]
+fn url_object_urls_register_and_revoke_blob_entries() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    runtime.run_script(
+        r##"
+            var blob = new Blob(["hello blob"], { type: "text/plain" });
+            var url = URL.createObjectURL(blob);
+            window.__orinium_test_blob_url = url;
+            var flags = [];
+            flags.push("prefix:" + (url.indexOf("blob:null/") === 0));
+            flags.push("uuid:" + (url.length === "blob:null/".length + 36));
+            try {
+                URL.createObjectURL("not a blob");
+                flags.push("bad:no-error");
+            } catch (e) {
+                flags.push("bad:" + (e && e.name));
+            }
+            URL.revokeObjectURL("not a url");
+            flags.push("revoke-invalid:ok");
+            fetch(url);
+            document.getElementById("result").setAttribute("data-blob-url", url);
+            document.getElementById("result").setAttribute("data-flags", flags.join("|"));
+            "##,
+        None,
+    );
+    let node = dom.get_element_by_id("result").unwrap();
+    let url = node
+        .borrow()
+        .value
+        .get_attr("data-blob-url")
+        .unwrap_or_default()
+        .to_string();
+    let flags = node
+        .borrow()
+        .value
+        .get_attr("data-flags")
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(flags, "prefix:true|uuid:true|bad:TypeError|revoke-invalid:ok");
+    assert_eq!(
+        web_apis::blob_url::resolve_blob_url(&url),
+        Some(("hello blob".to_string(), "text/plain".to_string()))
+    );
+    let requests = runtime.take_fetch_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url, url);
+
+    runtime.run_script("URL.revokeObjectURL(window.__orinium_test_blob_url);", None);
+    assert_eq!(web_apis::blob_url::resolve_blob_url(&url), None);
+}
+
+#[test]
+fn structured_clone_rejects_uncloneable_values_with_data_clone_error() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    runtime.run_script(
+        r##"
+            var rej = [];
+            function attempt(name, fn) {
+                try {
+                    fn();
+                    rej.push(name + ":no-error");
+                } catch (e) {
+                    rej.push(name + ":" + (e && e.name) + ":" + (e instanceof DOMException));
+                }
+            }
+            attempt("function", function () { structuredClone(function () {}); });
+            attempt("native", function () { structuredClone(console.log); });
+            attempt("symbol", function () { structuredClone(Symbol("s")); });
+            attempt("node", function () { structuredClone(document.getElementById("result")); });
+            attempt("document", function () { structuredClone(document); });
+            attempt("port", function () { structuredClone(new MessageChannel().port1); });
+            attempt("weakmap", function () { structuredClone(new WeakMap()); });
+            attempt("weakset", function () { structuredClone(new WeakSet()); });
+            attempt("promise", function () { structuredClone(Promise.resolve(1)); });
+            attempt("nested", function () { structuredClone({ ok: 1, bad: function () {} }); });
+            attempt("in-array", function () { structuredClone([1, Symbol("x")]); });
+            document.getElementById("result").setAttribute("data-reject", rej.join("|"));
+            "##,
+        None,
+    );
+    let node = dom.get_element_by_id("result").unwrap();
+    let data = node
+        .borrow()
+        .value
+        .get_attr("data-reject")
+        .unwrap_or_default()
+        .to_string();
+    let expected = [
+        "function",
+        "native",
+        "symbol",
+        "node",
+        "document",
+        "port",
+        "weakmap",
+        "weakset",
+        "promise",
+        "nested",
+        "in-array",
+    ]
+    .iter()
+    .map(|name| format!("{name}:DataCloneError:true"))
+    .collect::<Vec<_>>()
+    .join("|");
+    assert_eq!(data, expected);
+}
+
 /// `BigInt.asIntN` / `BigInt.asUintN` are feature-detected by page scripts
 /// (YouTube's player takes `vc = BigInt.asIntN` and later calls it).
 #[test]

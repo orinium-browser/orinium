@@ -142,6 +142,8 @@ pub struct BrowserUi {
     /// Reads the system clipboard text when Ctrl+V is pressed.
     /// Set by the OS shell after the window is created.
     clipboard_reader: Option<Box<dyn Fn() -> Option<String>>>,
+    /// Synchronous loader shared with tabs for worker `importScripts`.
+    worker_script_fetcher: Option<crate::engine::js::worker::ScriptFetcher>,
 }
 
 impl Default for BrowserUi {
@@ -217,6 +219,7 @@ impl BrowserUi {
             }),
             pending_cursor: None,
             clipboard_reader: None,
+            worker_script_fetcher: None,
         }
     }
     pub fn with_tab_and_menu(
@@ -245,6 +248,7 @@ impl BrowserUi {
             system_color_scheme,
             pending_cursor: None,
             clipboard_reader: None,
+            worker_script_fetcher: None,
         }
     }
 
@@ -280,6 +284,9 @@ impl BrowserUi {
     /// focus away from the page the user is reading.
     pub fn add_tab(&mut self, mut tab: Tab) -> TabId {
         tab.set_system_color_scheme(self.system_color_scheme);
+        if let Some(fetcher) = self.worker_script_fetcher.clone() {
+            tab.set_worker_script_fetcher(fetcher);
+        }
         let id = self.next_tab_id;
         self.next_tab_id.0 += 1;
         self.tabs.insert(id, tab);
@@ -295,6 +302,14 @@ impl BrowserUi {
     /// Sets the clipboard reader callback. Invoked when Ctrl+V is pressed.
     pub fn set_clipboard_reader(&mut self, reader: Box<dyn Fn() -> Option<String>>) {
         self.clipboard_reader = Some(reader);
+    }
+
+    /// Shares the synchronous worker `importScripts` loader with every tab.
+    pub fn set_worker_script_fetcher(&mut self, fetcher: crate::engine::js::worker::ScriptFetcher) {
+        for tab in self.tabs.values_mut() {
+            tab.set_worker_script_fetcher(fetcher.clone());
+        }
+        self.worker_script_fetcher = Some(fetcher);
     }
 
     /// Returns the window size in physical pixels.

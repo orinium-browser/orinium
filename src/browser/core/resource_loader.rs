@@ -3,6 +3,7 @@
 //! Supports the `http(s)://` scheme (via the platform `NetworkCore`), and the
 //! network-free `resource:///`, `data:` and `file://` schemes.
 
+use crate::engine::js::web_apis::blob_url;
 use crate::engine::origin::Origin;
 use crate::engine::permissions::Permissions;
 use crate::engine::port::{InProcess, Mailbox, Outbox, Transport};
@@ -195,6 +196,20 @@ impl BrowserResourceLoader {
             });
             return;
         }
+        if url.scheme() == "blob" && !blob_url::blob_url_allows_origin(url.as_str(), initiator) {
+            log::warn!(
+                "Blocked {} from {} (blob URL origin mismatch)",
+                url,
+                initiator.ascii_serialization()
+            );
+            self.post_immediate(BrowserNetworkMessage {
+                id,
+                response: Err(BrowserNetworkError::AnyhowError(anyhow!(
+                    "Blocked request for {url}: the blob URL belongs to another origin"
+                ))),
+            });
+            return;
+        }
         let Some(body) = load_immediate(&url) else {
             if let Some(net) = &self.network {
                 net.fetch_request_async(request, id);
@@ -245,6 +260,19 @@ impl BrowserResourceLoader {
             .map_err(|e| anyhow!("NetworkError: {}", e))
     }
 
+    /// Builds the synchronous script loader workers use for `http(s)`
+    /// `importScripts` requests. Each call uses its own reply channel, so it
+    /// is safe to call from any worker thread.
+    pub fn worker_script_fetcher(&self) -> Option<crate::engine::js::worker::ScriptFetcher> {
+        let network = self.network.as_ref()?.fetcher();
+        Some(std::sync::Arc::new(move |url: &str| {
+            network
+                .fetch_blocking(NetworkRequest::get(url.to_string()))
+                .map(|response| String::from_utf8_lossy(&response.body).to_string())
+                .map_err(|error| error.to_string())
+        }))
+    }
+
     /// Called from the UI thread: collect received network and immediate-scheme results.
     pub fn try_receive(&mut self) -> Vec<BrowserNetworkMessage> {
         let mut msgs: Vec<BrowserNetworkMessage> = self
@@ -283,18 +311,26 @@ fn load_immediate(url: &Url) -> Option<Result<Vec<u8>>> {
         "resource" => Some(ResourceURI::load(url.as_str())),
         "data" => Some(DataURI::decode(url.as_str())),
         "file" => Some(FileURI::load(url)),
+        "blob" => Some(BlobURL::load(url)),
         _ => None,
     }
 }
 
 /// Builds a 200 OK response from the body of an immediate scheme.
 fn make_response(url: &Url, body: Vec<u8>) -> BrowserResponse {
+    let mut headers = Vec::new();
+    if url.scheme() == "blob"
+        && let Some(mime) = blob_url::blob_url_mime(url.as_str())
+        && !mime.is_empty()
+    {
+        headers.push(("content-type".to_string(), mime));
+    }
     BrowserResponse {
         url: url.to_string(),
         status: hyper::StatusCode::OK.into(),
         status_text: "OK".to_string(),
         body,
-        headers: vec![],
+        headers,
     }
 }
 
@@ -339,6 +375,20 @@ impl ResourceURI {
         } else {
             Err(anyhow!("Unsupported scheme: {}", url))
         }
+    }
+}
+
+/// `blob:` URL loader backed by the shared blob URL registry.
+///
+/// The origin check for script/fetch requests is done by the caller
+/// (`fetch_request_async`) before this load runs.
+pub struct BlobURL;
+
+impl BlobURL {
+    pub fn load(url: &Url) -> Result<Vec<u8>> {
+        let (data, _mime) = blob_url::resolve_blob_url(url.as_str())
+            .ok_or_else(|| anyhow!("Blob URL is unknown or revoked: {url}"))?;
+        Ok(data.into_bytes())
     }
 }
 
@@ -496,6 +546,72 @@ mod tests {
         assert_eq!(msgs[0].id, 7);
         let resp = msgs[0].response.as_ref().unwrap();
         assert_eq!(resp.body, b"hi");
+    }
+
+    #[test]
+    fn fetch_async_serves_same_origin_blob_url() {
+        let blob = blob_url::create_blob_url(
+            "https://example.test",
+            "hello blob".to_string(),
+            "text/plain".to_string(),
+        );
+        let mut loader = BrowserResourceLoader::offline();
+        let url = Url::parse(&blob).unwrap();
+        let initiator = Origin::from_url_string("https://example.test/index.html");
+        let permissions = Permissions::content_for_str("https://example.test/index.html");
+
+        loader.fetch_async(url, 3, &initiator, permissions);
+        let msgs = loader.try_receive();
+        assert_eq!(msgs.len(), 1);
+        let resp = msgs[0].response.as_ref().unwrap();
+        assert_eq!(resp.body, b"hello blob");
+        assert!(
+            resp.headers
+                .iter()
+                .any(|(name, value)| name == "content-type" && value == "text/plain")
+        );
+
+        blob_url::revoke_blob_url(&blob);
+        loader.fetch_async(Url::parse(&blob).unwrap(), 4, &initiator, permissions);
+        let msgs = loader.try_receive();
+        assert!(msgs[0].response.is_err());
+    }
+
+    #[test]
+    fn fetch_async_blocks_cross_origin_blob_url() {
+        let blob = blob_url::create_blob_url(
+            "https://other.test",
+            "secret".to_string(),
+            "text/plain".to_string(),
+        );
+        let mut loader = BrowserResourceLoader::offline();
+        let initiator = Origin::from_url_string("https://example.test/index.html");
+        let permissions = Permissions::content_for_str("https://example.test/index.html");
+
+        loader.fetch_async(Url::parse(&blob).unwrap(), 5, &initiator, permissions);
+        let msgs = loader.try_receive();
+        assert!(msgs[0].response.is_err());
+        blob_url::revoke_blob_url(&blob);
+    }
+
+    #[test]
+    fn fetch_blocking_resolves_blob_url_locally() {
+        let blob = blob_url::create_blob_url(
+            "https://example.test",
+            "blocking".to_string(),
+            "application/octet-stream".to_string(),
+        );
+        let loader = BrowserResourceLoader::offline();
+        let resp = loader.fetch_blocking(Url::parse(&blob).unwrap()).unwrap();
+        assert_eq!(resp.body, b"blocking");
+        assert_eq!(
+            resp.headers
+                .iter()
+                .find(|(name, _)| name == "content-type")
+                .map(|(_, value)| value.as_str()),
+            Some("application/octet-stream")
+        );
+        blob_url::revoke_blob_url(&blob);
     }
 
     #[test]

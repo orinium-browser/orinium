@@ -2801,3 +2801,660 @@ fn shared_import_is_applied_once_across_two_sheets() {
         ]
     );
 }
+
+#[test]
+fn worker_round_trip_and_terminate() {
+    let mut webview = WebView::default();
+    webview.on_html_fetched(
+        r#"<html><body><div id="result"></div><script>
+            var worker = new Worker("worker.js", { name: "echo" });
+            worker.onmessage = function (e) {
+                var el = document.getElementById("result");
+                el.setAttribute("data-echo", String(e.data));
+                if (String(e.data).indexOf("pong") === 0) worker.terminate();
+            };
+            worker.postMessage("ping");
+        </script></body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/page/index.html").unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut fetched = false;
+    loop {
+        for task in webview.tick() {
+            if let WebViewTask::Fetch {
+                url,
+                kind:
+                    FetchKind::WorkerScript {
+                        worker_id,
+                        worker_endpoint,
+                        name,
+                        origin,
+                        module,
+                        shared_port,
+                    },
+            } = task
+            {
+                assert_eq!(url.as_str(), "https://example.test/page/worker.js");
+                assert_eq!(name, "echo");
+                assert_eq!(origin, "https://example.test");
+                assert_ne!(worker_id, worker_endpoint);
+                fetched = true;
+                let response = crate::browser::core::resource_loader::BrowserResponse {
+                    url: url.to_string(),
+                    status: crate::platform::network::StatusCode(200),
+                    status_text: "OK".to_string(),
+                    body: b"self.onmessage = function (e) { postMessage('pong:' + name + ':' + e.data); };"
+                        .to_vec(),
+                    headers: vec![("content-type".to_string(), "text/javascript".to_string())],
+                };
+                webview.on_resource_fetched(
+                    FetchKind::WorkerScript {
+                        worker_id,
+                        worker_endpoint,
+                        name,
+                        origin,
+                        module,
+                        shared_port,
+                    },
+                    &response,
+                    &url,
+                );
+            }
+        }
+        let echoed = webview.document_info().and_then(|info| {
+            info.dom.get_element_by_id("result").and_then(|node| {
+                node.borrow()
+                    .value
+                    .get_attr("data-echo")
+                    .map(str::to_string)
+            })
+        });
+        if echoed.as_deref() == Some("pong:echo:ping") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker round trip did not finish (fetched={fetched})"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(fetched);
+    pump_until(
+        &mut webview,
+        |wv| wv.workers.active_count() == 0,
+        "the worker thread to terminate",
+    );
+}
+
+#[test]
+fn worker_script_fetch_failure_fires_error_event() {
+    let mut webview = WebView::default();
+    webview.on_html_fetched(
+        r#"<html><body><div id="result"></div><script>
+            var worker = new Worker("missing.js");
+            worker.onerror = function (e) {
+                document.getElementById("result").setAttribute("data-error", e.message);
+            };
+        </script></body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    let fetch_task = pump_for_task(
+        &mut webview,
+        |task| {
+            matches!(
+                task,
+                WebViewTask::Fetch {
+                    kind: FetchKind::WorkerScript { .. },
+                    ..
+                }
+            )
+        },
+        "the worker script fetch",
+    );
+    let (url, kind) = match fetch_task {
+        WebViewTask::Fetch { url, kind } => (url, kind),
+        _ => unreachable!("guarded by pump_for_task"),
+    };
+    let error = crate::browser::core::resource_loader::BrowserNetworkError::AnyhowError(
+        anyhow::anyhow!("network down"),
+    );
+    webview.on_resource_fetched_failed(kind, &error, &url);
+    pump_until(
+        &mut webview,
+        |wv| {
+            wv.document_info()
+                .unwrap()
+                .dom
+                .get_element_by_id("result")
+                .is_some_and(|node| {
+                    node.borrow()
+                        .value
+                        .get_attr("data-error")
+                        .is_some_and(|message| message.contains("network down"))
+                })
+        },
+        "the worker error event",
+    );
+    assert_eq!(webview.workers.active_count(), 0);
+}
+
+#[test]
+fn worker_from_blob_url_and_close() {
+    let mut webview = WebView::default();
+    let source = "self.onmessage = function (e) { postMessage('reply:' + e.data); close(); };";
+    webview.on_html_fetched(
+        format!(
+            r#"<html><body><div id="result"></div><script>
+                var source = "{}";
+                var url = URL.createObjectURL(new Blob([source], {{ type: "text/javascript" }}));
+                var worker = new Worker(url);
+                worker.onmessage = function (e) {{
+                    document.getElementById("result").setAttribute("data-reply", String(e.data));
+                }};
+                worker.postMessage("hi");
+            </script></body></html>"#,
+            source
+        ),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        for task in webview.tick() {
+            if let WebViewTask::Fetch {
+                url,
+                kind: kind @ FetchKind::WorkerScript { .. },
+            } = task
+            {
+                assert!(
+                    url.as_str().starts_with("blob:https://example.test/"),
+                    "unexpected worker URL: {url}"
+                );
+                let response = crate::browser::core::resource_loader::BrowserResponse {
+                    url: url.to_string(),
+                    status: crate::platform::network::StatusCode(200),
+                    status_text: "OK".to_string(),
+                    body: source.as_bytes().to_vec(),
+                    headers: Vec::new(),
+                };
+                webview.on_resource_fetched(kind, &response, &url);
+            }
+        }
+        let reply = webview.document_info().and_then(|info| {
+            info.dom.get_element_by_id("result").and_then(|node| {
+                node.borrow()
+                    .value
+                    .get_attr("data-reply")
+                    .map(str::to_string)
+            })
+        });
+        if reply.is_some() {
+            assert_eq!(reply.as_deref(), Some("reply:hi"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "blob worker did not reply");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pump_until(
+        &mut webview,
+        |wv| wv.workers.active_count() == 0,
+        "the worker thread to stop after close()",
+    );
+}
+
+#[test]
+fn worker_script_error_fires_error_event() {
+    let mut webview = WebView::default();
+    webview.on_html_fetched(
+        r#"<html><body><div id="result"></div><script>
+            var worker = new Worker("boom.js");
+            worker.onerror = function (e) {
+                document.getElementById("result").setAttribute("data-error", e.message);
+                worker.terminate();
+            };
+        </script></body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        for task in webview.tick() {
+            if let WebViewTask::Fetch {
+                url,
+                kind: kind @ FetchKind::WorkerScript { .. },
+            } = task
+            {
+                let response = crate::browser::core::resource_loader::BrowserResponse {
+                    url: url.to_string(),
+                    status: crate::platform::network::StatusCode(200),
+                    status_text: "OK".to_string(),
+                    body: b"throw new Error('worker boom');".to_vec(),
+                    headers: Vec::new(),
+                };
+                webview.on_resource_fetched(kind, &response, &url);
+            }
+        }
+        let error = webview.document_info().and_then(|info| {
+            info.dom.get_element_by_id("result").and_then(|node| {
+                node.borrow()
+                    .value
+                    .get_attr("data-error")
+                    .map(str::to_string)
+            })
+        });
+        if let Some(error) = error {
+            assert!(error.contains("worker boom"), "unexpected error: {error}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker error event did not fire");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pump_until(
+        &mut webview,
+        |wv| wv.workers.active_count() == 0,
+        "the worker thread to terminate",
+    );
+}
+
+#[test]
+fn worker_import_scripts_uses_script_fetcher() {
+    let mut webview = WebView::default();
+    webview.set_worker_script_fetcher(std::sync::Arc::new(
+        |url: &str| -> Result<String, String> {
+            if url == "https://example.test/helper.js" {
+                Ok("globalThis.imported = 'yes';".to_string())
+            } else {
+                Err(format!("unexpected import URL: {url}"))
+            }
+        },
+    ));
+    webview.on_html_fetched(
+        r#"<html><body><div id="result"></div><script>
+            var worker = new Worker("worker.js");
+            worker.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-import", String(e.data));
+                worker.terminate();
+            };
+        </script></body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        for task in webview.tick() {
+            if let WebViewTask::Fetch {
+                url,
+                kind: kind @ FetchKind::WorkerScript { .. },
+            } = task
+            {
+                let response = crate::browser::core::resource_loader::BrowserResponse {
+                    url: url.to_string(),
+                    status: crate::platform::network::StatusCode(200),
+                    status_text: "OK".to_string(),
+                    body: b"importScripts('helper.js'); postMessage('got:' + imported);".to_vec(),
+                    headers: Vec::new(),
+                };
+                webview.on_resource_fetched(kind, &response, &url);
+            }
+        }
+        let imported = webview.document_info().and_then(|info| {
+            info.dom.get_element_by_id("result").and_then(|node| {
+                node.borrow()
+                    .value
+                    .get_attr("data-import")
+                    .map(str::to_string)
+            })
+        });
+        if let Some(imported) = imported {
+            assert_eq!(imported, "got:yes");
+            break;
+        }
+        assert!(Instant::now() < deadline, "importScripts did not finish");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pump_until(
+        &mut webview,
+        |wv| wv.workers.active_count() == 0,
+        "the worker thread to terminate",
+    );
+}
+
+#[test]
+fn worker_module_type_imports_and_runs() {
+    let mut webview = WebView::default();
+    webview.set_worker_script_fetcher(std::sync::Arc::new(
+        |url: &str| -> Result<String, String> {
+            if url == "https://example.test/dep.js" {
+                Ok("export const value = 'ok';".to_string())
+            } else {
+                Err(format!("unexpected module URL: {url}"))
+            }
+        },
+    ));
+    webview.on_html_fetched(
+        r#"<html><body><div id="result"></div><script>
+            var worker = new Worker("main.js", { type: "module" });
+            worker.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-module", String(e.data));
+                worker.terminate();
+            };
+        </script></body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        for task in webview.tick() {
+            if let WebViewTask::Fetch {
+                url,
+                kind: kind @ FetchKind::WorkerScript { .. },
+            } = task
+            {
+                assert!(matches!(
+                    kind,
+                    FetchKind::WorkerScript { module: true, .. }
+                ));
+                let response = crate::browser::core::resource_loader::BrowserResponse {
+                    url: url.to_string(),
+                    status: crate::platform::network::StatusCode(200),
+                    status_text: "OK".to_string(),
+                    body: b"import { value } from './dep.js';\
+                        var blocked = 'none';\
+                        try { importScripts('x.js'); } catch (e) { blocked = e.name; }\
+                        postMessage('module:' + value + ':' + blocked);"
+                        .to_vec(),
+                    headers: Vec::new(),
+                };
+                webview.on_resource_fetched(kind, &response, &url);
+            }
+        }
+        let output = webview.document_info().and_then(|info| {
+            info.dom.get_element_by_id("result").and_then(|node| {
+                node.borrow()
+                    .value
+                    .get_attr("data-module")
+                    .map(str::to_string)
+            })
+        });
+        if let Some(output) = output {
+            assert_eq!(output, "module:ok:TypeError");
+            break;
+        }
+        assert!(Instant::now() < deadline, "module worker did not reply");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pump_until(
+        &mut webview,
+        |wv| wv.workers.active_count() == 0,
+        "the module worker thread to terminate",
+    );
+}
+
+#[test]
+fn worker_child_round_trip() {
+    let mut webview = WebView::default();
+    webview.set_worker_script_fetcher(std::sync::Arc::new(
+        |url: &str| -> Result<String, String> {
+            if url == "https://example.test/child.js" {
+                Ok(
+                    "self.onmessage = function (e) { postMessage('child:' + e.data); };"
+                        .to_string(),
+                )
+            } else {
+                Err(format!("unexpected child worker URL: {url}"))
+            }
+        },
+    ));
+    webview.on_html_fetched(
+        r#"<html><body><div id="result"></div><script>
+            var worker = new Worker("parent.js");
+            worker.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-child", String(e.data));
+                worker.terminate();
+            };
+        </script></body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        for task in webview.tick() {
+            if let WebViewTask::Fetch {
+                url,
+                kind: kind @ FetchKind::WorkerScript { .. },
+            } = task
+            {
+                let response = crate::browser::core::resource_loader::BrowserResponse {
+                    url: url.to_string(),
+                    status: crate::platform::network::StatusCode(200),
+                    status_text: "OK".to_string(),
+                    body: b"var child = new Worker('child.js');\
+                        child.onmessage = function (e) { postMessage('parent:' + e.data); };\
+                        child.postMessage('hi');"
+                        .to_vec(),
+                    headers: Vec::new(),
+                };
+                webview.on_resource_fetched(kind, &response, &url);
+            }
+        }
+        let output = webview.document_info().and_then(|info| {
+            info.dom.get_element_by_id("result").and_then(|node| {
+                node.borrow()
+                    .value
+                    .get_attr("data-child")
+                    .map(str::to_string)
+            })
+        });
+        if let Some(output) = output {
+            assert_eq!(output, "parent:child:hi");
+            break;
+        }
+        assert!(Instant::now() < deadline, "child worker did not reply");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pump_until(
+        &mut webview,
+        |wv| wv.workers.active_count() == 0,
+        "the parent worker thread to terminate",
+    );
+}
+
+#[test]
+fn worker_module_dynamic_import() {
+    let mut webview = WebView::default();
+    webview.set_worker_script_fetcher(std::sync::Arc::new(
+        |url: &str| -> Result<String, String> {
+            if url == "https://example.test/lazy.js" {
+                Ok("export const value = 'lazy';".to_string())
+            } else {
+                Err(format!("unexpected dynamic module URL: {url}"))
+            }
+        },
+    ));
+    webview.on_html_fetched(
+        r#"<html><body><div id="result"></div><script>
+            var worker = new Worker("main.js", { type: "module" });
+            worker.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-dynamic", String(e.data));
+                worker.terminate();
+            };
+        </script></body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        for task in webview.tick() {
+            if let WebViewTask::Fetch {
+                url,
+                kind: kind @ FetchKind::WorkerScript { .. },
+            } = task
+            {
+                let response = crate::browser::core::resource_loader::BrowserResponse {
+                    url: url.to_string(),
+                    status: crate::platform::network::StatusCode(200),
+                    status_text: "OK".to_string(),
+                    body: b"import('./lazy.js').then(function (m) { postMessage('dynamic:' + m.value); });"
+                        .to_vec(),
+                    headers: Vec::new(),
+                };
+                webview.on_resource_fetched(kind, &response, &url);
+            }
+        }
+        let output = webview.document_info().and_then(|info| {
+            info.dom.get_element_by_id("result").and_then(|node| {
+                node.borrow()
+                    .value
+                    .get_attr("data-dynamic")
+                    .map(str::to_string)
+            })
+        });
+        if let Some(output) = output {
+            assert_eq!(output, "dynamic:lazy");
+            break;
+        }
+        assert!(Instant::now() < deadline, "dynamic import did not reply");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pump_until(
+        &mut webview,
+        |wv| wv.workers.active_count() == 0,
+        "the module worker thread to terminate",
+    );
+}
+
+#[test]
+fn worker_module_child_round_trip() {
+    let mut webview = WebView::default();
+    webview.set_worker_script_fetcher(std::sync::Arc::new(
+        |url: &str| -> Result<String, String> {
+            if url == "https://example.test/child.js" {
+                Ok(
+                    "self.onmessage = function (e) { postMessage('child:' + e.data); };"
+                        .to_string(),
+                )
+            } else {
+                Err(format!("unexpected child worker URL: {url}"))
+            }
+        },
+    ));
+    webview.on_html_fetched(
+        r#"<html><body><div id="result"></div><script>
+            var worker = new Worker("main.js", { type: "module" });
+            worker.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-module-child", String(e.data));
+                worker.terminate();
+            };
+        </script></body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        for task in webview.tick() {
+            if let WebViewTask::Fetch {
+                url,
+                kind: kind @ FetchKind::WorkerScript { .. },
+            } = task
+            {
+                let response = crate::browser::core::resource_loader::BrowserResponse {
+                    url: url.to_string(),
+                    status: crate::platform::network::StatusCode(200),
+                    status_text: "OK".to_string(),
+                    body: b"var child = new Worker('child.js');\
+                        child.onmessage = function (e) { postMessage('mod-child:' + e.data); };\
+                        child.postMessage('hi');"
+                        .to_vec(),
+                    headers: Vec::new(),
+                };
+                webview.on_resource_fetched(kind, &response, &url);
+            }
+        }
+        let output = webview.document_info().and_then(|info| {
+            info.dom.get_element_by_id("result").and_then(|node| {
+                node.borrow()
+                    .value
+                    .get_attr("data-module-child")
+                    .map(str::to_string)
+            })
+        });
+        if let Some(output) = output {
+            assert_eq!(output, "mod-child:child:hi");
+            break;
+        }
+        assert!(Instant::now() < deadline, "module child worker did not reply");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pump_until(
+        &mut webview,
+        |wv| wv.workers.active_count() == 0,
+        "the module parent worker thread to terminate",
+    );
+}
+
+#[test]
+fn worker_child_error_fires_error_event() {
+    let mut webview = WebView::default();
+    webview.set_worker_script_fetcher(std::sync::Arc::new(
+        |url: &str| -> Result<String, String> {
+            if url == "https://example.test/bad.js" {
+                Ok("throw new Error('child boom');".to_string())
+            } else {
+                Err(format!("unexpected child error URL: {url}"))
+            }
+        },
+    ));
+    webview.on_html_fetched(
+        r#"<html><body><div id="result"></div><script>
+            var worker = new Worker("parent.js");
+            worker.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-child-error", String(e.data));
+                worker.terminate();
+            };
+        </script></body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        for task in webview.tick() {
+            if let WebViewTask::Fetch {
+                url,
+                kind: kind @ FetchKind::WorkerScript { .. },
+            } = task
+            {
+                let response = crate::browser::core::resource_loader::BrowserResponse {
+                    url: url.to_string(),
+                    status: crate::platform::network::StatusCode(200),
+                    status_text: "OK".to_string(),
+                    body: b"var child = new Worker('bad.js');\
+                        child.onerror = function (e) { postMessage('child-error:' + e.message); };"
+                        .to_vec(),
+                    headers: Vec::new(),
+                };
+                webview.on_resource_fetched(kind, &response, &url);
+            }
+        }
+        let output = webview.document_info().and_then(|info| {
+            info.dom.get_element_by_id("result").and_then(|node| {
+                node.borrow()
+                    .value
+                    .get_attr("data-child-error")
+                    .map(str::to_string)
+            })
+        });
+        if let Some(output) = output {
+            assert!(output.contains("child-error:"), "unexpected event: {output}");
+            assert!(output.contains("child boom"), "unexpected message: {output}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "child error event did not fire");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pump_until(
+        &mut webview,
+        |wv| wv.workers.active_count() == 0,
+        "the parent worker thread to terminate",
+    );
+}

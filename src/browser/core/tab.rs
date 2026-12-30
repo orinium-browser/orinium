@@ -10,7 +10,7 @@ use crate::{
     engine::{
         html::HtmlNodeType,
         input::HitItem,
-        js::JsFetchResponse,
+        js::{JsFetchResponse, worker::ScriptFetcher},
         layouter::{
             self,
             types::{ColorScheme, ContainerRole, CursorStyle, InfoNode, NodeKind},
@@ -95,6 +95,8 @@ pub struct Tab {
     /// text shared between documents (chrome, common markup, repeated phrases)
     /// is not re-shaped from scratch on each page load.
     text_measurer: Option<Arc<crate::platform::renderer::text_measurer::PlatformTextMeasurer>>,
+    /// Synchronous loader shared with page WebViews for worker `importScripts`.
+    worker_script_fetcher: Option<ScriptFetcher>,
 
     state: TabState,
     /// Monotonically increasing generation for the current document.
@@ -153,6 +155,7 @@ impl Tab {
             privileged: false,
 
             text_measurer: None,
+            worker_script_fetcher: None,
 
             state: TabState::Loading,
             document_generation: 0,
@@ -199,6 +202,13 @@ impl Tab {
 
     pub(crate) fn document_generation(&self) -> u64 {
         self.document_generation
+    }
+
+    pub fn set_worker_script_fetcher(&mut self, fetcher: ScriptFetcher) {
+        if let Some(webview) = self.webview.as_mut() {
+            webview.set_worker_script_fetcher(fetcher.clone());
+        }
+        self.worker_script_fetcher = Some(fetcher);
     }
 
     /// The page view this tab owns, for the headless pipeline test harness.
@@ -515,6 +525,9 @@ impl Tab {
         let mut webview = WebView::new(self.system_color_scheme, self.js_policy);
         webview.set_privileged(self.privileged);
         webview.set_text_measurer(self.text_measurer.clone());
+        if let Some(fetcher) = self.worker_script_fetcher.clone() {
+            webview.set_worker_script_fetcher(fetcher);
+        }
         webview.navigate();
         self.webview = Some(webview);
         self.state = TabState::Loading;

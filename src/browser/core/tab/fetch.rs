@@ -29,6 +29,10 @@ impl Tab {
                 initiator.same_origin(&response_origin) || headers_allow_cors(headers, initiator)
             }
             "data" => true,
+            "blob" => crate::engine::js::web_apis::blob_url::blob_url_allows_origin(
+                url.as_str(),
+                initiator,
+            ),
             _ => false,
         }
     }

@@ -1,5 +1,5 @@
 use crate::engine::js::JsTimer;
-use crate::engine::js::common::{is_callable, with_host_mut};
+use crate::engine::js::common::{is_function, with_timer_table_mut};
 use pixi_byte::vm::VM;
 use pixi_byte::{JSResult, JSValue};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ fn set_interval(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
 }
 
 fn schedule_timer(vm: &mut VM, args: Vec<JSValue>, mut repeating: bool) -> JSResult<JSValue> {
-    let Some(callback) = args.get(1).filter(|value| is_callable(value)).cloned() else {
+    let Some(callback) = args.get(1).filter(|value| is_function(value)).cloned() else {
         return Ok(JSValue::from_number(0.0));
     };
     let delay = timer_delay(args.get(2));
@@ -45,13 +45,13 @@ fn schedule_timer(vm: &mut VM, args: Vec<JSValue>, mut repeating: bool) -> JSRes
     }
     let arguments = args.into_iter().skip(3).collect();
     const MAX_TIMERS: usize = 4096;
-    let Some(id) = with_host_mut(vm, |host| {
-        if host.timers.entries.len() >= MAX_TIMERS {
+    let Some(id) = with_timer_table_mut(vm, |timers| {
+        if timers.entries.len() >= MAX_TIMERS {
             return 0u64;
         }
-        host.timers.next_id += 1;
-        let id = host.timers.next_id;
-        host.timers.entries.push(JsTimer {
+        timers.next_id += 1;
+        let id = timers.next_id;
+        timers.entries.push(JsTimer {
             id,
             callback,
             arguments,
@@ -80,8 +80,8 @@ fn timer_delay(value: Option<&JSValue>) -> Duration {
 
 pub(crate) fn clear_timer(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let id = args.get(1).map(JSValue::to_number).unwrap_or(0.0) as u64;
-    let _ = with_host_mut(vm, |host| {
-        host.timers.entries.retain(|timer| timer.id != id);
+    let _ = with_timer_table_mut(vm, |timers| {
+        timers.entries.retain(|timer| timer.id != id);
     });
     Ok(JSValue::undefined())
 }
