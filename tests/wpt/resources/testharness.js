@@ -4964,15 +4964,42 @@
 
     function expose(object, name)
     {
+        if (typeof name !== "string" || name.length === 0) {
+            return;
+        }
         var components = name.split(".");
+        for (var i = 0; i < components.length; i++) {
+            if (!components[i] || components[i] === "__proto__" ||
+                components[i] === "constructor" || components[i] === "prototype") {
+                return;
+            }
+        }
+
         var target = global_scope;
         for (var i = 0; i < components.length - 1; i++) {
-            if (!(components[i] in target)) {
-                target[components[i]] = {};
+            var component = components[i];
+            if (Object.prototype.hasOwnProperty.call(target, component)) {
+                target = target[component];
+                if (target === null || (typeof target !== "object" && typeof target !== "function")) {
+                    return;
+                }
+            } else {
+                var child = {};
+                Object.defineProperty(target, component, {
+                    value: child,
+                    writable: true,
+                    configurable: true,
+                    enumerable: true
+                });
+                target = child;
             }
-            target = target[components[i]];
         }
-        target[components[components.length - 1]] = object;
+        Object.defineProperty(target, components[components.length - 1], {
+            value: object,
+            writable: true,
+            configurable: true,
+            enumerable: true
+        });
     }
 
     function is_same_origin(w) {
