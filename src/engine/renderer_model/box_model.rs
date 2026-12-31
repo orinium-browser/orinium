@@ -19,7 +19,6 @@ use crate::engine::renderer_model::path::{
     Path, Stroke, StrokeCap, StrokeJoin, append_quarter_ellipse, clamp_radii, ellipse_path,
     offset_path, polygon_path, rect_path, rounded_rect_path, stroke_path,
 };
-use crate::engine::svg::emit_commands;
 use crate::engine::ui::ContentSize;
 
 mod background;

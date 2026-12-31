@@ -17,6 +17,7 @@ use wgpu::util::DeviceExt;
 use super::atlas::{GlyphAtlas, GlyphKey, RasterizedMask};
 use super::global_font;
 use crate::engine::layouter::types::{FontStyle, LineHeight, TextFlowStyle, TextStyle};
+use crate::engine::renderer_model::{Path, TextPathAnchor};
 use crate::platform::cache_stats::{CacheStats, CacheStatsSnapshot};
 use crate::platform::renderer::mesh::{self, TextSection};
 use crate::{perf_scope, profile_log};
@@ -943,6 +944,164 @@ impl mesh::TextLayoutSource for TextRenderer {
         flow_style: TextFlowStyle,
     ) -> Option<Arc<TextLayout>> {
         Some(self.create_buffer_for_text(text, style.clone(), flow_style))
+    }
+
+    fn outline_text_on_path(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        flow_style: TextFlowStyle,
+        path: &Path,
+        start_offset: f32,
+        anchor: TextPathAnchor,
+    ) -> Option<Path> {
+        let layout = self.create_buffer_for_text(text, style.clone(), flow_style);
+        let line = layout.lines.first()?;
+        let points = path
+            .subpaths()
+            .into_iter()
+            .find(|points| points.len() >= 2)?;
+        let sampler = PathSampler::new(points)?;
+        let anchor_offset = match anchor {
+            TextPathAnchor::Start => 0.0,
+            TextPathAnchor::Middle => -line.width * 0.5,
+            TextPathAnchor::End => -line.width,
+        };
+        let mut output = Path::new();
+
+        global_font::with_global_font_system(|font_system| {
+            for (index, glyph) in line.glyphs.iter().enumerate() {
+                let Some(font_key) = glyph.font_key else {
+                    continue;
+                };
+                let advance = line
+                    .glyphs
+                    .get(index + 1)
+                    .map_or(line.width - glyph.x, |next| next.x - glyph.x)
+                    .abs();
+                let Some((origin, tangent)) =
+                    sampler.sample(start_offset + anchor_offset + glyph.x + advance * 0.5)
+                else {
+                    continue;
+                };
+                let Some(face_index) = font_system.db.face(font_key.0).map(|face| face.index)
+                else {
+                    continue;
+                };
+                let Some(data) = font_system.get_font_data(font_key) else {
+                    continue;
+                };
+                let Ok(face) = ttf_parser::Face::parse(data.as_slice(), face_index) else {
+                    continue;
+                };
+                let scale = glyph.font_size / face.units_per_em() as f32;
+                let normal_offset = glyph.y - line.baseline;
+                let down = (-tangent.1, tangent.0);
+                let backward = (-tangent.0 * advance * 0.5, -tangent.1 * advance * 0.5);
+                let glyph_origin = (
+                    origin.0 + backward.0 + down.0 * normal_offset,
+                    origin.1 + backward.1 + down.1 * normal_offset,
+                );
+                let mut builder = GlyphPathBuilder {
+                    path: &mut output,
+                    origin: glyph_origin,
+                    tangent,
+                    scale,
+                };
+                let _ =
+                    face.outline_glyph(ttf_parser::GlyphId(glyph.glyph_id as u16), &mut builder);
+            }
+        });
+
+        (!output.commands().is_empty()).then_some(output)
+    }
+}
+
+struct PathSampler {
+    points: Vec<(f32, f32)>,
+    lengths: Vec<f32>,
+    total: f32,
+}
+
+impl PathSampler {
+    fn new(points: Vec<(f32, f32)>) -> Option<Self> {
+        let mut lengths = Vec::with_capacity(points.len());
+        lengths.push(0.0);
+        let mut total = 0.0;
+        for pair in points.windows(2) {
+            total += (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
+            lengths.push(total);
+        }
+        (total > 0.0).then_some(Self {
+            points,
+            lengths,
+            total,
+        })
+    }
+
+    fn sample(&self, distance: f32) -> Option<((f32, f32), (f32, f32))> {
+        if !distance.is_finite() || distance < 0.0 || distance > self.total {
+            return None;
+        }
+        let index = self.lengths.partition_point(|length| *length <= distance);
+        let end = index.min(self.points.len() - 1);
+        let start = end.saturating_sub(1);
+        let segment_len = self.lengths[end] - self.lengths[start];
+        if segment_len <= f32::EPSILON {
+            return None;
+        }
+        let t = ((distance - self.lengths[start]) / segment_len).clamp(0.0, 1.0);
+        let a = self.points[start];
+        let b = self.points[end];
+        let tangent = ((b.0 - a.0) / segment_len, (b.1 - a.1) / segment_len);
+        Some(((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), tangent))
+    }
+}
+
+struct GlyphPathBuilder<'a> {
+    path: &'a mut Path,
+    origin: (f32, f32),
+    tangent: (f32, f32),
+    scale: f32,
+}
+
+impl GlyphPathBuilder<'_> {
+    fn map(&self, x: f32, y: f32) -> (f32, f32) {
+        let x = x * self.scale;
+        let y = y * self.scale;
+        (
+            self.origin.0 + x * self.tangent.0 + y * self.tangent.1,
+            self.origin.1 + x * self.tangent.1 - y * self.tangent.0,
+        )
+    }
+}
+
+impl ttf_parser::OutlineBuilder for GlyphPathBuilder<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let (x, y) = self.map(x, y);
+        self.path.move_to(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        let (x, y) = self.map(x, y);
+        self.path.line_to(x, y);
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let control = self.map(x1, y1);
+        let point = self.map(x, y);
+        self.path.quad_to(control, point);
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let control1 = self.map(x1, y1);
+        let control2 = self.map(x2, y2);
+        let point = self.map(x, y);
+        self.path.cubic_to(control1, control2, point);
+    }
+
+    fn close(&mut self) {
+        self.path.close();
     }
 }
 

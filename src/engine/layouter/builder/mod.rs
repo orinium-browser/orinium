@@ -1053,10 +1053,10 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
             }
 
             // ── Inline SVG ──
-            // An `<svg>` is atomic: its vector content rides on the layout
-            // node instead of being laid out as child boxes. Collect the
-            // viewBox and its single-color `<path>` subtree up front.
-            let svg_content = if html_node.tag_name() == Some("svg") {
+            // An `<svg>` is atomic even when it has no viewBox or paintable
+            // child shapes. Its children must not participate in HTML flow.
+            let is_svg_element = html_node.tag_name() == Some("svg");
+            let svg_content = if is_svg_element {
                 collect_svg(
                     snapshot,
                     stack[top_idx].dom,
@@ -1067,10 +1067,10 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
                 None
             };
 
-            // Per CSS-SIZING the auto height of an atomic SVG with a definite
-            // width and an intrinsic aspect ratio (its viewBox) is the width
-            // divided by that ratio (used when only a width is specified,
-            // e.g. `svg { width: 100px }` with no height).
+            // SVG viewBox dimensions provide an intrinsic ratio even when the
+            // CSS width is percentage-based. With both dimensions auto, use
+            // the SVG replaced-element default object size (300×150), fitting
+            // the viewBox ratio into it.
             if let Some(SvgContent {
                 view_box: (_, _, vbw, vbh),
                 ..
@@ -1078,20 +1078,39 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
                 && *vbw > 0.0
                 && *vbh > 0.0
             {
-                if container_style.aspect_ratio.is_some_and(|r| r.auto) {
-                    style.aspect_ratio = Some(ui_layout::AspectRatio::new(*vbw / *vbh));
-                } else if style.aspect_ratio.is_none()
-                    && matches!(style.size.height, LengthOrAuto::Auto)
-                    && let LengthOrAuto::Length(Length::Px(width_px)) = style.size.width
-                    && width_px > 0.0
+                let svg_ratio = *vbw / *vbh;
+                if container_style.aspect_ratio.is_none()
+                    || container_style.aspect_ratio.is_some_and(|ratio| ratio.auto)
                 {
-                    style.size.height = LengthOrAuto::Length(Length::Px(width_px * *vbh / *vbw));
+                    style.aspect_ratio = Some(ui_layout::AspectRatio::new(svg_ratio));
+                }
+                if matches!(style.size.width, LengthOrAuto::Auto)
+                    && matches!(style.size.height, LengthOrAuto::Auto)
+                {
+                    let ratio = container_style
+                        .aspect_ratio
+                        .map(|ratio| ratio.numerator / ratio.denominator)
+                        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+                        .unwrap_or(svg_ratio);
+                    let (width, height) = if ratio > 2.0 {
+                        (300.0, 300.0 / ratio)
+                    } else {
+                        (150.0 * ratio, 150.0)
+                    };
+                    style.size.width = LengthOrAuto::Length(Length::Px(width));
+                    style.size.height = LengthOrAuto::Length(Length::Px(height));
+                }
+            } else if is_svg_element {
+                if matches!(style.size.width, LengthOrAuto::Auto) {
+                    style.size.width = LengthOrAuto::Length(Length::Px(300.0));
+                }
+                if matches!(style.size.height, LengthOrAuto::Auto) {
+                    style.size.height = LengthOrAuto::Length(Length::Px(150.0));
                 }
             }
 
             // An `<svg>` has no layout children; capture this early so it can
             // survive the move of `svg_content` into the kind construction.
-            let is_svg_element = svg_content.is_some();
 
             let child = Arc::new(InheritedCss {
                 custom_props: custom_properties,
@@ -1367,12 +1386,17 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
             };
 
             let kind = if let Some(SvgContent {
-                view_box, shapes, ..
+                view_box,
+                preserve_aspect_ratio,
+                shapes,
+                text_paths,
             }) = svg_content
             {
                 NodeKind::Svg {
                     view_box,
+                    preserve_aspect_ratio,
                     shapes,
+                    text_paths,
                     scroll_x: overflow.x,
                     scroll_y: overflow.y,
                     scroll_offset_x: 0.0,

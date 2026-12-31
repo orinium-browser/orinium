@@ -15,7 +15,7 @@ use crate::engine::layouter::types::{
     RadialSizeKind, TextFlowStyle, TextStyle,
 };
 use crate::engine::renderer_model::{
-    AffineTransform, Brush, DrawCommand, Image, Paint, Path, Rect,
+    AffineTransform, Brush, DrawCommand, Image, Paint, Path, Rect, TextPathAnchor,
 };
 
 /// A single vertex: NDC position plus linear-space color.
@@ -71,6 +71,20 @@ pub trait TextLayoutSource {
         style: &TextStyle,
         flow_style: TextFlowStyle,
     ) -> Option<Arc<TextLayout>>;
+
+    /// Shapes text and places its glyph outlines along the first subpath.
+    /// Implementations without outline access can leave textPath unsupported.
+    fn outline_text_on_path(
+        &mut self,
+        _text: &str,
+        _style: &TextStyle,
+        _flow_style: TextFlowStyle,
+        _path: &Path,
+        _start_offset: f32,
+        _anchor: TextPathAnchor,
+    ) -> Option<Path> {
+        None
+    }
 }
 
 /// The result of interpreting a command list: CPU-side vertices and text.
@@ -229,6 +243,43 @@ impl MeshBuilder {
                     self.emit_text(text, *x, *y, tstr, style, flow_style, &t, &clip);
                     for section in sections_before..self.mesh.sections.len() {
                         self.mesh.draw_items.push(DrawItem::Text(section));
+                    }
+                }
+                DrawCommand::DrawTextPath {
+                    path,
+                    start_offset,
+                    anchor,
+                    text: text_str,
+                    style,
+                    flow_style,
+                    paint,
+                } => {
+                    let t = *self.transform_stack.last().unwrap();
+                    let clip = *self.clip_stack.last().unwrap();
+                    if let Some(source) = text.as_mut()
+                        && let Some(glyph_path) = source.outline_text_on_path(
+                            text_str,
+                            style,
+                            *flow_style,
+                            path,
+                            *start_offset,
+                            *anchor,
+                        )
+                    {
+                        let vertices_before = self.mesh.vertices.len() as u32;
+                        let images_before = self.mesh.images.len();
+                        self.emit_fill(&t, &clip, &glyph_path, paint);
+                        if self.mesh.images.len() > images_before {
+                            self.mesh.draw_items.push(DrawItem::Image(images_before));
+                        } else {
+                            let vertex_count = self.mesh.vertices.len() as u32 - vertices_before;
+                            if vertex_count > 0 {
+                                self.mesh.draw_items.push(DrawItem::Fill {
+                                    vertex_start: vertices_before,
+                                    vertex_count,
+                                });
+                            }
+                        }
                     }
                 }
                 DrawCommand::SystemUi { .. } => {

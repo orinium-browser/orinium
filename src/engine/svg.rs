@@ -18,8 +18,9 @@
 //! segments, expanded into cubic Béziers), `<rect>`, `<circle>`, `<ellipse>`,
 //! container `<g>`/`<a>`/`<symbol>` with composed `transform`/`opacity`
 //! attributes, `fill-rule`, and `opacity`/`fill-opacity` (approximated as a
-//! per-shape alpha multiplier). `<use>`/`<clipPath>`/gradients, strokes, and
-//! text are out of scope.
+//! per-shape alpha multiplier). Inline SVG also supports basic `<textPath>`
+//! fill text. Standalone rasterization still omits text. `<use>`/`<clipPath>`/
+//! gradients and strokes remain outside the standalone rasterizer's scope.
 
 mod rasterize;
 
@@ -36,18 +37,50 @@ use crate::engine::layouter::css_resolver::resolve_inline_value;
 use crate::engine::layouter::dom_snapshot::{DomSnapshot, NodeId};
 use crate::engine::layouter::resolve_css_color;
 use crate::engine::layouter::types::{
-    Color, ColorScheme, ColorStop, Gradient, GradientKind, GradientSpread,
+    Color, ColorScheme, ColorStop, FontStyle, FontWeight, Gradient, GradientKind, GradientSpread,
+    LineHeight, TextAlign, TextFlowStyle, TextStyle, VerticalAlign, WhiteSpace,
 };
-use crate::engine::renderer_model::Path;
 use crate::engine::renderer_model::{
-    AffineTransform, Brush, DrawCommand, FillRule, Paint, StrokeCap, StrokeJoin, ellipse_path,
-    line_path, polygon_path, polyline_path, rect_path, rounded_rect_path, stroke_path,
-    transform_path,
+    AffineTransform, Brush, DrawCommand, FillRule, StrokeCap, StrokeJoin, ellipse_path, line_path,
+    polygon_path, polyline_path, rect_path, rounded_rect_path, stroke_path, transform_path,
 };
+use crate::engine::renderer_model::{Paint, Path, TextPathAnchor};
 use crate::separated_css_values_pat;
 
 /// An `SVG viewBox` rectangle: `(min-x, min-y, width, height)`.
 pub type ViewBox = (f32, f32, f32, f32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgAlign {
+    Min,
+    Mid,
+    Max,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgScaleMode {
+    Meet,
+    Slice,
+    None,
+}
+
+/// SVG's `preserveAspectRatio` viewport fitting policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SvgPreserveAspectRatio {
+    pub x: SvgAlign,
+    pub y: SvgAlign,
+    pub scale: SvgScaleMode,
+}
+
+impl Default for SvgPreserveAspectRatio {
+    fn default() -> Self {
+        Self {
+            x: SvgAlign::Mid,
+            y: SvgAlign::Mid,
+            scale: SvgScaleMode::Meet,
+        }
+    }
+}
 
 /// A single shape inside an inline SVG: a viewBox-space path, its paint
 /// (solid color or gradient), and the fill rule (default nonzero). `stroke`
@@ -119,7 +152,22 @@ impl SvgStroke {
 #[derive(Debug, Clone)]
 pub struct SvgContent {
     pub view_box: ViewBox,
+    pub preserve_aspect_ratio: SvgPreserveAspectRatio,
     pub shapes: Vec<SvgShape>,
+    pub text_paths: Vec<SvgTextPath>,
+}
+
+/// Text content laid out along an SVG `<textPath>`.
+#[derive(Debug, Clone)]
+pub struct SvgTextPath {
+    pub path: Path,
+    pub text_transform: AffineTransform,
+    pub text: String,
+    pub start_offset: f32,
+    pub anchor: TextPathAnchor,
+    pub style: TextStyle,
+    pub flow_style: TextFlowStyle,
+    pub paint: Paint,
 }
 
 /// Translates an SVG path `d` string into a [`Path`].
@@ -405,6 +453,53 @@ pub fn parse_view_box(value: &str) -> ViewBox {
         nums.next().unwrap_or(0.0),
         nums.next().unwrap_or(0.0),
     )
+}
+
+pub fn parse_preserve_aspect_ratio(value: &str) -> SvgPreserveAspectRatio {
+    let mut words = value.split_ascii_whitespace();
+    let Some(mut align) = words.next() else {
+        return SvgPreserveAspectRatio::default();
+    };
+    if align.eq_ignore_ascii_case("defer") {
+        let Some(next) = words.next() else {
+            return SvgPreserveAspectRatio::default();
+        };
+        align = next;
+    }
+    if align.eq_ignore_ascii_case("none") {
+        return SvgPreserveAspectRatio {
+            scale: SvgScaleMode::None,
+            ..SvgPreserveAspectRatio::default()
+        };
+    }
+
+    let (x, y) = if let Some(rest) = align.strip_prefix('x') {
+        if let Some((x, y)) = rest.split_once('Y') {
+            let x = match x {
+                "Min" => SvgAlign::Min,
+                "Mid" => SvgAlign::Mid,
+                "Max" => SvgAlign::Max,
+                _ => return SvgPreserveAspectRatio::default(),
+            };
+            let y = match y {
+                "Min" => SvgAlign::Min,
+                "Mid" => SvgAlign::Mid,
+                "Max" => SvgAlign::Max,
+                _ => return SvgPreserveAspectRatio::default(),
+            };
+            (x, y)
+        } else {
+            return SvgPreserveAspectRatio::default();
+        }
+    } else {
+        return SvgPreserveAspectRatio::default();
+    };
+    let scale = match words.next() {
+        Some("slice") => SvgScaleMode::Slice,
+        Some("meet") | None => SvgScaleMode::Meet,
+        Some(_) => return SvgPreserveAspectRatio::default(),
+    };
+    SvgPreserveAspectRatio { x, y, scale }
 }
 
 /// Parses a `points` attribute into a vertex list, tolerating commas,
@@ -951,10 +1046,22 @@ pub fn collect_svg(
     COLLECT_SVG_MISSES.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
 
     let content = {
-        let view_box = parse_view_box(snapshot.node(svg_id).kind.get_attr("viewBox")?);
-        if view_box.2 <= 0.0 || view_box.3 <= 0.0 {
-            return None;
-        }
+        // SVGs without a viewBox still paint in their viewport coordinate
+        // system. A zero-sized viewBox is the sentinel for the identity map.
+        let view_box = snapshot
+            .node(svg_id)
+            .kind
+            .get_attr("viewBox")
+            .map(parse_view_box)
+            .filter(|(x, y, width, height)| {
+                x.is_finite()
+                    && y.is_finite()
+                    && width.is_finite()
+                    && height.is_finite()
+                    && *width > 0.0
+                    && *height > 0.0
+            })
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
         let mut gradients = HashMap::new();
         for &child in snapshot.children(svg_id) {
             collect_gradient_defs(snapshot, child, color_scheme, text_color, &mut gradients);
@@ -985,16 +1092,231 @@ pub fn collect_svg(
                 &mut shapes,
             );
         }
-        if shapes.is_empty() {
-            return None;
+        let mut text_paths = Vec::new();
+        for &child in snapshot.children(svg_id) {
+            collect_text_paths(
+                snapshot,
+                svg_id,
+                child,
+                None,
+                color_scheme,
+                text_color,
+                &id_map,
+                &mut text_paths,
+            );
         }
-        SvgContent { view_box, shapes }
+        SvgContent {
+            view_box,
+            preserve_aspect_ratio: snapshot
+                .node(svg_id)
+                .kind
+                .get_attr("preserveAspectRatio")
+                .map(parse_preserve_aspect_ratio)
+                .unwrap_or_default(),
+            shapes,
+            text_paths,
+        }
     };
     svg_content_cache()
         .lock()
         .unwrap()
         .put(svg_id, (signature, content.clone()));
     Some(content)
+}
+
+fn collect_text_paths(
+    snapshot: &DomSnapshot,
+    svg_root: NodeId,
+    id: NodeId,
+    text_root: Option<NodeId>,
+    color_scheme: ColorScheme,
+    text_color: Color,
+    id_map: &HashMap<String, NodeId>,
+    out: &mut Vec<SvgTextPath>,
+) {
+    let el = &snapshot.node(id).kind;
+    let text_root = if el.tag_name() == Some("text") {
+        Some(id)
+    } else {
+        text_root
+    };
+
+    if el.tag_name() == Some("textPath")
+        && let Some(text_root) = text_root
+    {
+        'collect_text_path: {
+            let Some(reference) = el
+                .svg_attr("href")
+                .or_else(|| el.svg_attr("xlink:href"))
+                .and_then(parse_use_ref)
+            else {
+                break 'collect_text_path;
+            };
+            let Some(path_id) = id_map.get(&reference).copied() else {
+                break 'collect_text_path;
+            };
+            let Some(mut path) = element_shape(&snapshot.node(path_id).kind) else {
+                break 'collect_text_path;
+            };
+            let Some(path_transform) = transform_to_root(snapshot, svg_root, path_id) else {
+                break 'collect_text_path;
+            };
+            path = transform_path(&path, &path_transform);
+            let Some(points) = path.subpaths().into_iter().find(|points| points.len() >= 2) else {
+                break 'collect_text_path;
+            };
+            let path_length = points
+                .windows(2)
+                .map(|pair| (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1))
+                .sum::<f32>();
+            if path_length <= 0.0 {
+                break 'collect_text_path;
+            }
+
+            let text_element = &snapshot.node(text_root).kind;
+            let mut text = String::new();
+            collect_text_content(snapshot, id, &mut text);
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.is_empty() {
+                break 'collect_text_path;
+            }
+
+            let start_offset = el
+                .svg_attr("startOffset")
+                .or_else(|| text_element.svg_attr("startOffset"))
+                .map(|value| {
+                    let value = value.trim();
+                    value.strip_suffix('%').map_or_else(
+                        || parse_len(value).unwrap_or(0.0),
+                        |percent| parse_len(percent).unwrap_or(0.0) * path_length / 100.0,
+                    )
+                })
+                .unwrap_or(0.0);
+            let anchor = match presentation_value(text_element, "text-anchor")
+                .or_else(|| presentation_value(el, "text-anchor"))
+                .unwrap_or("start")
+            {
+                "middle" => TextPathAnchor::Middle,
+                "end" => TextPathAnchor::End,
+                _ => TextPathAnchor::Start,
+            };
+
+            let mut style = TextStyle::default();
+            style.font_style = match presentation_value(text_element, "font-style")
+                .or_else(|| presentation_value(el, "font-style"))
+            {
+                Some("italic") => FontStyle::Italic,
+                Some("oblique") => FontStyle::Oblique,
+                _ => FontStyle::Normal,
+            };
+            style.font_weight = presentation_value(text_element, "font-weight")
+                .or_else(|| presentation_value(el, "font-weight"))
+                .and_then(|value| match value.trim() {
+                    "normal" => Some(FontWeight::NORMAL),
+                    "bold" => Some(FontWeight::BOLD),
+                    value => value.parse::<u16>().ok().map(FontWeight),
+                })
+                .unwrap_or_default();
+            if let Some(families) = presentation_value(text_element, "font-family")
+                .or_else(|| presentation_value(el, "font-family"))
+            {
+                style.font_families = families
+                    .split(',')
+                    .map(|family| family.trim().trim_matches(['\'', '"']).to_owned())
+                    .filter(|family| !family.is_empty())
+                    .collect();
+            }
+            let font_size = presentation_value(text_element, "font-size")
+                .or_else(|| presentation_value(el, "font-size"))
+                .and_then(parse_len)
+                .unwrap_or(16.0)
+                .max(0.0);
+            let mut flow_style = TextFlowStyle::default();
+            flow_style.font_size = font_size;
+            flow_style.line_height = LineHeight::Px(font_size * 1.2);
+            flow_style.text_align = TextAlign::Left;
+            flow_style.vertical_align = VerticalAlign::Baseline;
+            flow_style.white_space = WhiteSpace::Nowrap;
+
+            let fill_value =
+                presentation_value(el, "fill").or_else(|| presentation_value(text_element, "fill"));
+            let Some(fill_color) = fill_value
+                .map(|value| parse_svg_fill(value, color_scheme, text_color))
+                .unwrap_or(Some(Color(0, 0, 0, 255)))
+            else {
+                break 'collect_text_path;
+            };
+            style.color = fill_color;
+            let opacity = numeric_presentation_value(text_element, "opacity")
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0)
+                * numeric_presentation_value(el, "opacity")
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0)
+                * numeric_presentation_value(text_element, "fill-opacity")
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0)
+                * numeric_presentation_value(el, "fill-opacity")
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
+            let text_transform =
+                transform_to_root(snapshot, svg_root, id).unwrap_or_else(AffineTransform::identity);
+            out.push(SvgTextPath {
+                path,
+                text_transform,
+                text,
+                start_offset,
+                anchor,
+                style,
+                flow_style,
+                paint: Paint {
+                    brush: Brush::Solid(fill_color),
+                    opacity,
+                },
+            });
+        }
+    }
+
+    for &child in snapshot.children(id) {
+        collect_text_paths(
+            snapshot,
+            svg_root,
+            child,
+            text_root,
+            color_scheme,
+            text_color,
+            id_map,
+            out,
+        );
+    }
+}
+
+fn collect_text_content(snapshot: &DomSnapshot, id: NodeId, out: &mut String) {
+    match &snapshot.node(id).kind {
+        crate::engine::html::HtmlNodeType::Text(text) => out.push_str(text),
+        _ => {
+            for &child in snapshot.children(id) {
+                collect_text_content(snapshot, child, out);
+            }
+        }
+    }
+}
+
+fn transform_to_root(snapshot: &DomSnapshot, root: NodeId, id: NodeId) -> Option<AffineTransform> {
+    let mut chain = Vec::new();
+    let mut current = id;
+    while current != root {
+        chain.push(current);
+        current = snapshot.parent(current)?;
+    }
+    let mut transform = AffineTransform::identity();
+    for node in chain.into_iter().rev() {
+        if let Some(value) = snapshot.node(node).kind.get_attr("transform") {
+            let next = parse_transform(value).ok()?;
+            transform = transform.then(&next);
+        }
+    }
+    Some(transform)
 }
 
 /// Collects `<clipPath>` definitions under `root` into `out`, keyed by their
@@ -1427,18 +1749,44 @@ fn element_shape(el: &impl SvgElement) -> Option<Path> {
 /// `xMidYMid meet` (the SVG default: fit the whole box inside the viewport,
 /// centered). Without a usable `viewBox`, coordinates map 1:1.
 pub fn viewbox_meet_transform(view_box: ViewBox, vw: f32, vh: f32) -> AffineTransform {
+    viewbox_transform(view_box, vw, vh, SvgPreserveAspectRatio::default())
+}
+
+pub fn viewbox_transform(
+    view_box: ViewBox,
+    vw: f32,
+    vh: f32,
+    preserve: SvgPreserveAspectRatio,
+) -> AffineTransform {
     let (vx, vy, vbw, vbh) = view_box;
     if vbw <= 0.0 || vbh <= 0.0 {
         return AffineTransform::identity();
     }
-    let scale = (vw / vbw).min(vh / vbh);
-    let tx = (vw - vbw * scale) * 0.5;
-    let ty = (vh - vbh * scale) * 0.5;
+    let sx = vw / vbw;
+    let sy = vh / vbh;
+    let (sx, sy) = match preserve.scale {
+        SvgScaleMode::None => (sx, sy),
+        SvgScaleMode::Meet => {
+            let scale = sx.min(sy);
+            (scale, scale)
+        }
+        SvgScaleMode::Slice => {
+            let scale = sx.max(sy);
+            (scale, scale)
+        }
+    };
+    let align_factor = |align| match align {
+        SvgAlign::Min => 0.0,
+        SvgAlign::Mid => 0.5,
+        SvgAlign::Max => 1.0,
+    };
+    let tx = (vw - vbw * sx) * align_factor(preserve.x);
+    let ty = (vh - vbh * sy) * align_factor(preserve.y);
     AffineTransform {
-        m11: scale,
-        m22: scale,
-        dx: tx - vx * scale,
-        dy: ty - vy * scale,
+        m11: sx,
+        m22: sy,
+        dx: tx - vx * sx,
+        dy: ty - vy * sy,
         ..AffineTransform::identity()
     }
 }
@@ -1460,12 +1808,36 @@ pub fn emit_commands(
     shapes: &[SvgShape],
     opacity: f32,
 ) {
+    emit_commands_with_aspect_ratio(
+        cmd_buf,
+        content_box,
+        is_inline,
+        view_box,
+        SvgPreserveAspectRatio::default(),
+        shapes,
+        opacity,
+    );
+}
+
+pub fn emit_commands_with_aspect_ratio(
+    cmd_buf: &mut Vec<DrawCommand>,
+    content_box: (f32, f32, f32, f32),
+    is_inline: bool,
+    view_box: ViewBox,
+    preserve: SvgPreserveAspectRatio,
+    shapes: &[SvgShape],
+    opacity: f32,
+) {
     let (cx, cy, cw, ch) = content_box;
     if cw <= 0.0 || ch <= 0.0 {
         return;
     }
     let (ox, oy) = if is_inline { (cx, cy) } else { (0.0, 0.0) };
-    let mut transform = viewbox_meet_transform(view_box, cw, ch);
+    cmd_buf.push(DrawCommand::PushClip {
+        path: rect_path(ox, oy, cw, ch),
+        rule: FillRule::NonZero,
+    });
+    let mut transform = viewbox_transform(view_box, cw, ch, preserve);
     transform.dx += ox;
     transform.dy += oy;
     cmd_buf.push(DrawCommand::PushTransform { transform });
@@ -1503,6 +1875,53 @@ pub fn emit_commands(
         }
     }
     cmd_buf.push(DrawCommand::PopTransform);
+    cmd_buf.push(DrawCommand::PopClip);
+}
+
+/// Emits the shaped textPath commands after regular SVG geometry so text keeps
+/// the element's document paint order.
+pub fn emit_text_path_commands(
+    cmd_buf: &mut Vec<DrawCommand>,
+    content_box: (f32, f32, f32, f32),
+    is_inline: bool,
+    view_box: ViewBox,
+    preserve: SvgPreserveAspectRatio,
+    text_paths: &[SvgTextPath],
+    opacity: f32,
+) {
+    let (cx, cy, cw, ch) = content_box;
+    if cw <= 0.0 || ch <= 0.0 || text_paths.is_empty() {
+        return;
+    }
+    let (ox, oy) = if is_inline { (cx, cy) } else { (0.0, 0.0) };
+    cmd_buf.push(DrawCommand::PushClip {
+        path: rect_path(ox, oy, cw, ch),
+        rule: FillRule::NonZero,
+    });
+    let mut transform = viewbox_transform(view_box, cw, ch, preserve);
+    transform.dx += ox;
+    transform.dy += oy;
+    cmd_buf.push(DrawCommand::PushTransform { transform });
+    for text_path in text_paths {
+        cmd_buf.push(DrawCommand::PushTransform {
+            transform: text_path.text_transform,
+        });
+        cmd_buf.push(DrawCommand::DrawTextPath {
+            path: text_path.path.clone(),
+            start_offset: text_path.start_offset,
+            anchor: text_path.anchor,
+            text: text_path.text.as_str().into(),
+            style: text_path.style.clone(),
+            flow_style: text_path.flow_style,
+            paint: Paint {
+                brush: text_path.paint.brush.clone(),
+                opacity: text_path.paint.opacity * opacity,
+            },
+        });
+        cmd_buf.push(DrawCommand::PopTransform);
+    }
+    cmd_buf.push(DrawCommand::PopTransform);
+    cmd_buf.push(DrawCommand::PopClip);
 }
 
 /// SVG path number lexer: reads sign-separated floats per the path `d`

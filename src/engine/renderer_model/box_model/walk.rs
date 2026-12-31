@@ -288,7 +288,9 @@ pub(super) fn generate_draw_commands_inner(
         // box right after the box is established, à la `emit_canvas_background`.
         NodeKind::Svg {
             view_box,
+            preserve_aspect_ratio,
             shapes,
+            text_paths,
             scroll_x,
             scroll_y,
             scroll_offset_x,
@@ -318,7 +320,7 @@ pub(super) fn generate_draw_commands_inner(
                 && box_visible
                 && let Some(bm) = layout.layout_box.iter().next()
             {
-                emit_commands(
+                crate::engine::svg::emit_commands_with_aspect_ratio(
                     cmd_buf,
                     (
                         bm.content_box.x,
@@ -328,7 +330,22 @@ pub(super) fn generate_draw_commands_inner(
                     ),
                     is_inline,
                     *view_box,
+                    *preserve_aspect_ratio,
                     shapes,
+                    effective_opacity,
+                );
+                crate::engine::svg::emit_text_path_commands(
+                    cmd_buf,
+                    (
+                        bm.content_box.x,
+                        bm.content_box.y,
+                        bm.content_box.width,
+                        bm.content_box.height,
+                    ),
+                    is_inline,
+                    *view_box,
+                    *preserve_aspect_ratio,
+                    text_paths,
                     effective_opacity,
                 );
             }

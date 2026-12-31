@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::engine::renderer_model::{AffineTransform, Image};
-use crate::engine::svg::SvgShape;
+use crate::engine::svg::{SvgPreserveAspectRatio, SvgShape, SvgTextPath};
 use crate::engine::ui::custom_node::CustomNode;
 
 use super::dom_snapshot::NodeId;
@@ -84,17 +84,21 @@ pub enum NodeKind {
         text_style: TextStyle,
         text_flow_style: TextFlowStyle,
     },
-    /// Inline SVG (`<svg viewBox>` + monochrome `<path>` fills).
+    /// Inline SVG (`<svg viewBox>` + vector fills and textPath runs).
     ///
     /// The vector content is carried directly on the layout node: a transform
-    /// maps the `viewBox` rectangle onto the element's content box and each
-    /// subpath is emitted as a solid-color `DrawCommand::Fill` (see
-    /// `crate::engine::svg::emit_commands`).
+    /// maps the `viewBox` rectangle onto the element's content box, vector
+    /// shapes are emitted as fills, and `<textPath>` runs are shaped into
+    /// glyph outlines during mesh construction.
     Svg {
         /// `viewBox="min-x min-y width height"`.
         view_box: (f32, f32, f32, f32),
+        /// `preserveAspectRatio` viewport fitting behavior.
+        preserve_aspect_ratio: SvgPreserveAspectRatio,
         /// Subpaths painted in document order.
         shapes: Vec<SvgShape>,
+        /// SVG `<textPath>` runs painted in document order after their paths.
+        text_paths: Vec<SvgTextPath>,
         scroll_x: bool,
         scroll_y: bool,
         scroll_offset_x: f32,
