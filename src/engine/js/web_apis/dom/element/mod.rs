@@ -411,7 +411,11 @@ pub(crate) fn accessor_property(
         value: JSValue::undefined(),
         enumerable: true,
         writable: false,
-        configurable: false,
+        // Web IDL attributes live on interface prototypes as configurable
+        // accessors. React and similar libraries install an own-property
+        // value tracker on form controls, which must be allowed to shadow
+        // this prototype accessor.
+        configurable: true,
         getter: Some(JSValue::from_native_function(getter)),
         setter: Some(JSValue::from_native_function(setter)),
     }

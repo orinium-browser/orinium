@@ -2172,6 +2172,32 @@ fn form_properties_reflect_to_dom_attributes() {
 }
 
 #[test]
+fn form_value_accessor_can_be_shadowed_by_a_value_tracker() {
+    let (mut runtime, dom) = runtime_from_html(r#"<input id="field">"#);
+    runtime.run_script(
+        r#"
+            const field = document.getElementById("field");
+            let prototype = Object.getPrototypeOf(field);
+            let native;
+            while (prototype && !native) {
+                native = Object.getOwnPropertyDescriptor(prototype, "value");
+                prototype = Object.getPrototypeOf(prototype);
+            }
+            Object.defineProperty(field, "value", {
+                configurable: true,
+                get: function () { return native.get.call(this); },
+                set: function (value) { native.set.call(this, value); }
+            });
+            field.value = "tracked";
+            "#,
+        None,
+    );
+
+    let field = dom.get_element_by_id("field").unwrap();
+    assert_eq!(field.borrow().value.get_attr("value"), Some("tracked"));
+}
+
+#[test]
 fn form_properties_are_accessors_on_the_element_prototype() {
     let (mut runtime, dom) = runtime_from_html(r#"<input id="field">"#);
     runtime.run_script(
