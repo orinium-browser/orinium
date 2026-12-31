@@ -42,12 +42,11 @@
                         return element("li", { key: technology }, technology);
                     })
                 ),
-                element("input", {
-                    id: "controlled-input",
-                    className: "w-full border rounded px-3 py-2",
-                    value: "React controlled input",
-                    readOnly: true
-                }),
+                element(
+                    "p",
+                    { className: "w-full border rounded px-3 py-2 text-gray-700" },
+                    "React DOM rendering is working"
+                ),
                 element(
                     "button",
                     {
