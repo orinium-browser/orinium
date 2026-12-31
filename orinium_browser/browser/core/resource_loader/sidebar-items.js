@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["BrowserNetworkError"],"struct":["BrowserNetworkMessage","BrowserResourceLoader","BrowserResponse","DataURI","FileURI","ResourceURI"]};
+window.SIDEBAR_ITEMS = {"enum":["BrowserNetworkError"],"struct":["BlobURL","BrowserNetworkMessage","BrowserResourceLoader","BrowserResponse","DataURI","FileURI","ResourceURI"]};
