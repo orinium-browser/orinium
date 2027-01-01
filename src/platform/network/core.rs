@@ -23,7 +23,7 @@ use rustls_native_certs::load_native_certs;
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
 use std::sync::{Arc, RwLock};
-use tokio::{net::TcpStream, runtime::Runtime, task::LocalSet};
+use tokio::{net::TcpStream, runtime::Runtime};
 use tokio_rustls::TlsConnector;
 
 #[cfg(test)]
@@ -34,49 +34,43 @@ mod tls_tests;
 /// responses.
 const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
-/// Per-thread driver for the shared network state.
-///
-/// The tokio runtime and its [`LocalSet`] are `!Send`, so each pool worker
-/// owns one of these; the expensive state they operate on lives in the
-/// [`SharedNetState`] behind an `Arc` and is reused across workers.
-///
-/// The [`SenderPool`] deliberately lives *here*, not in the shared state: a
-/// pooled connection's driver task is spawned onto the creating worker's
-/// local set and is only polled while that worker runs a fetch. Sharing
-/// senders across runtimes would let one worker check out a connection whose
-/// driver is parked on another (idle) worker, leaving the request awaiting
-/// frames nobody ever reads.
+/// Owns a runtime for synchronous callers such as headless examples and tests.
 pub struct AsyncNetworkCore {
-    local: LocalSet,
     rt: Runtime,
+    client: NetworkClient,
+}
+
+/// Clones share connections only within the runtime driving their IO.
+#[derive(Clone)]
+pub(super) struct NetworkClient {
     inner: Arc<SharedNetState>,
-    sender_pool: Arc<std::sync::RwLock<SenderPool>>,
+    sender_pool: Arc<RwLock<SenderPool>>,
+}
+
+pub(super) fn network_runtime() -> Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build network runtime")
 }
 
 impl AsyncNetworkCore {
     pub fn new(inner: Arc<SharedNetState>) -> Self {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("failed to build tokio runtime");
-
-        let local = LocalSet::new();
-
         Self {
-            rt,
-            local,
-            inner,
-            sender_pool: Arc::new(std::sync::RwLock::new(SenderPool::new())),
+            rt: network_runtime(),
+            client: NetworkClient::new(inner),
         }
     }
 
-    /// Runs a fetch to completion on this worker's local set.
     pub fn fetch_request_blocking(
         &self,
         request: &NetworkRequest,
     ) -> Result<Response, NetworkError> {
-        self.local
-            .block_on(&self.rt, async { self.fetch_request(request).await })
+        self.rt.block_on(self.fetch_request(request))
+    }
+
+    pub async fn fetch_request(&self, request: &NetworkRequest) -> Result<Response, NetworkError> {
+        self.client.fetch_request(request).await
     }
 }
 
@@ -118,13 +112,7 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
-/// TLS, cache and config shared by every fetch worker.
-///
-/// All fields are thread-safe: the cache is internally synchronized, and the
-/// config is swapped atomically through an `Arc` so workers observe updates
-/// without blocking a fetch in progress. Connection pools are *not* shared:
-/// each [`AsyncNetworkCore`] owns its pool because a connection is only valid
-/// on the runtime that drives it.
+/// TLS, cookies, cache and config shared by the IPC loop and network tasks.
 pub struct SharedNetState {
     tls_config: Arc<ClientConfig>,
     insecure_tls_config: Arc<ClientConfig>,
@@ -159,6 +147,10 @@ impl SharedNetState {
             self.cookies.clear();
         }
         *active = Arc::new(config);
+    }
+
+    pub(super) fn max_connections(&self) -> usize {
+        self.network_config.read().unwrap().max_connections
     }
 
     /// Removes all cached responses.
@@ -207,8 +199,18 @@ impl Default for SharedNetState {
     }
 }
 
-impl AsyncNetworkCore {
-    pub async fn fetch_request(&self, request: &NetworkRequest) -> Result<Response, NetworkError> {
+impl NetworkClient {
+    pub(super) fn new(inner: Arc<SharedNetState>) -> Self {
+        Self {
+            inner,
+            sender_pool: Arc::new(RwLock::new(SenderPool::new())),
+        }
+    }
+
+    pub(super) async fn fetch_request(
+        &self,
+        request: &NetworkRequest,
+    ) -> Result<Response, NetworkError> {
         let mut current: Uri = request.url.parse().map_err(|_| NetworkError::InvalidUri)?;
         let mut method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| NetworkError::HttpRequestFailed)?;
@@ -475,7 +477,14 @@ impl AsyncNetworkCore {
             .get("content-encoding")
             .and_then(|v| v.to_str().ok())
             .map(|v| v.to_string());
-        let body = Self::decode_content(content_encoding.as_deref(), body)?;
+        let body = if let Some(encoding) = content_encoding {
+            // Large compressed responses must not stop the shared IO loop.
+            tokio::task::spawn_blocking(move || Self::decode_content(Some(&encoding), body))
+                .await
+                .map_err(|_| NetworkError::HttpResponseFailed)??
+        } else {
+            body
+        };
 
         Ok(Response {
             url,
@@ -587,10 +596,10 @@ impl AsyncNetworkCore {
 
     fn spawn_connection_task<F>(&self, conn: F, key: HostKey)
     where
-        F: std::future::Future<Output = Result<(), hyper::Error>> + 'static,
+        F: std::future::Future<Output = Result<(), hyper::Error>> + Send + 'static,
     {
         let pool = Arc::clone(&self.sender_pool);
-        tokio::task::spawn_local(async move {
+        tokio::spawn(async move {
             let _ = conn.await;
             // Another connection to the same host may have completed first.
             pool.write().unwrap().prune_closed(&key);
@@ -951,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn pooled_connections_are_not_shared_between_worker_runtimes() {
+    fn pooled_connections_are_not_shared_between_runtimes() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = spawn_keep_alive_server(listener);
 
@@ -959,20 +968,20 @@ mod tests {
         let core_a = AsyncNetworkCore::new(Arc::clone(&shared));
         let core_b = AsyncNetworkCore::new(shared);
 
-        // Worker A fetches and returns its keep-alive connection to its own
-        // pool; the connection stays open on A's local set.
+        // Core A fetches and returns its keep-alive connection to its own
+        // pool; the connection stays open on A's runtime.
         let first = core_a
             .fetch_request_blocking(&NetworkRequest::get(format!("http://{address}/first")))
             .unwrap();
         assert_eq!(first.body, b"ok:GET /first HTTP/1.1");
-        assert!(!core_a.sender_pool.read().unwrap().is_empty());
+        assert!(!core_a.client.sender_pool.read().unwrap().is_empty());
 
-        // Worker B must open its own connection for the same host instead of
+        // Core B must open its own connection for the same host instead of
         // checking out the sender parked on A's idle runtime, where nobody
         // would ever poll it.
         assert!(
-            core_b.sender_pool.read().unwrap().is_empty(),
-            "A's pooled connection must not be visible to another worker"
+            core_b.client.sender_pool.read().unwrap().is_empty(),
+            "A's pooled connection must not be visible to another runtime"
         );
         let second = core_b
             .fetch_request_blocking(&NetworkRequest::get(format!("http://{address}/second")))
@@ -996,7 +1005,7 @@ mod tests {
         let compressed = encoder.finish().unwrap();
 
         let decoded =
-            AsyncNetworkCore::decode_content(Some("gzip"), compressed).expect("decodes gzip");
+            NetworkClient::decode_content(Some("gzip"), compressed).expect("decodes gzip");
         assert_eq!(decoded, b"hello world");
     }
 
@@ -1017,7 +1026,7 @@ mod tests {
         );
 
         assert!(matches!(
-            AsyncNetworkCore::decode_content(Some("gzip"), compressed),
+            NetworkClient::decode_content(Some("gzip"), compressed),
             Err(NetworkError::ResponseTooLarge)
         ));
     }

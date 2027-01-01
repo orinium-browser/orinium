@@ -1,5 +1,6 @@
 //! Exercise actual ALPN and wire protocols with a private loopback trust store.
 use super::*;
+use crate::platform::network::{NetworkMessage, dispatch_fetches};
 use rustls::{
     ServerConfig,
     pki_types::{PrivateKeyDer, pem::PemObject},
@@ -23,10 +24,65 @@ fn test_state() -> Arc<SharedNetState> {
 
 fn run(test: impl AsyncFnOnce(&AsyncNetworkCore)) {
     let core = AsyncNetworkCore::new(test_state());
-    core.local.block_on(&core.rt, async {
+    core.rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), test(&core))
             .await
             .unwrap();
+    });
+}
+
+struct Dispatcher {
+    requests: tokio::sync::mpsc::Sender<(NetworkRequest, usize)>,
+    messages: ipc_channel::ipc::IpcReceiver<NetworkMessage>,
+}
+
+impl Dispatcher {
+    fn new(state: Arc<SharedNetState>) -> Self {
+        let (requests, pending) = tokio::sync::mpsc::channel(8);
+        let (tx, messages) = ipc_channel::ipc::channel().unwrap();
+        tokio::spawn(dispatch_fetches(state, pending, tx));
+        Self { requests, messages }
+    }
+
+    async fn get(&self, url: String, id: usize) {
+        self.requests
+            .send((NetworkRequest::get(url), id))
+            .await
+            .unwrap();
+    }
+
+    async fn receive(&self) -> NetworkMessage {
+        loop {
+            if let Ok(message) = self.messages.try_recv() {
+                return message;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+#[test]
+fn dispatcher_delivers_fast_http1_response_while_first_request_is_pending() {
+    run(async |_| {
+        let dispatcher = Dispatcher::new(test_state());
+        let server = Server::new(&[b"http/1.1"]).await;
+        dispatcher.get(server.url("/slow"), 1).await;
+        let mut slow = server.accept(Some(b"http/1.1")).await;
+        slow.read_u8().await.unwrap();
+
+        dispatcher.get(server.url("/fast"), 2).await;
+        let mut fast = server.accept(Some(b"http/1.1")).await;
+        fast.read_u8().await.unwrap();
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        fast.write_all(reply).await.unwrap();
+        let first = dispatcher.receive().await;
+        assert_eq!(first.msg_id, 2);
+        assert_eq!(first.response.unwrap().body, b"ok");
+
+        slow.write_all(reply).await.unwrap();
+        let last = dispatcher.receive().await;
+        assert_eq!(last.msg_id, 1);
+        assert_eq!(last.response.unwrap().body, b"ok");
     });
 }
 

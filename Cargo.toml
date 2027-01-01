@@ -56,7 +56,7 @@ smol_str = "0.3.6"
 stacker = "0.1.25"
 swash = { version = "0.2.10", features = ["render", "scale"] }
 symphonia = { version = "0.6.0", features = ["aac", "flac", "mp3", "vorbis", "wav"] }
-tokio = { version = "1.52", features = ["fs", "io-std", "net", "rt", "time"] }
+tokio = { version = "1.52", features = ["fs", "io-std", "net", "rt", "sync", "time"] }
 tokio-rustls = "0.26.4"
 ttf-parser = "0.25.1"
 ui_layout = { git = "https://github.com/098orin/ui_layout-rs.git", rev = "9f886c8086cc147e0f7f5600958a6c462e903341" }
