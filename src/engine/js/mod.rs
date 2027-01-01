@@ -2225,7 +2225,7 @@ impl JsRuntime {
         let mut first_error = None;
         let mut ran_handler = false;
         let mut canceled = false;
-        for current_target in path {
+        for (phase_index, current_target) in path.into_iter().enumerate() {
             let Some(dom_id) = node_dom_id(&JSValue::from_object(Rc::clone(&current_target)))
             else {
                 continue;
@@ -2246,6 +2246,10 @@ impl JsRuntime {
 
             ran_handler = true;
             let event = make_event("click", Rc::clone(&target), Rc::clone(&current_target));
+            event.borrow_mut().set(
+                "eventPhase".to_string(),
+                JSValue::from_number(if phase_index == 0 { 2.0 } else { 3.0 }),
+            );
             if has_onclick
                 && let Err(err) = self.engine.call(
                     onclick,

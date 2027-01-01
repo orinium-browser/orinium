@@ -252,7 +252,13 @@ pub(super) fn element_click(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue
     );
     event.set("bubbles".to_string(), JSValue::from_bool(true));
     event.set("cancelable".to_string(), JSValue::from_bool(true));
+    // Populate the primary-button fields expected by delegated MouseEvent
+    // consumers, including React's click plugin.
+    event.set("composed".to_string(), JSValue::from_bool(true));
     event.set("detail".to_string(), JSValue::from_number(1.0));
+    event.set("button".to_string(), JSValue::from_number(0.0));
+    event.set("buttons".to_string(), JSValue::from_number(0.0));
+    event.set("which".to_string(), JSValue::from_number(1.0));
     event.set("defaultPrevented".to_string(), JSValue::from_bool(false));
     event.set("cancelBubble".to_string(), JSValue::from_bool(false));
     event.set("eventPhase".to_string(), JSValue::from_number(0.0));
