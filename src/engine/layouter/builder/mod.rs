@@ -1151,6 +1151,24 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
                     .filter(|_| tag != "img")
                     .cloned();
                 if let Some(node) = &reused {
+                    if tag == "button" {
+                        let label = normalize_whitespace(
+                            &snapshot.inner_text(stack[top_idx].dom),
+                            WhiteSpace::Normal,
+                        )
+                        .into_owned();
+                        node.set_label(label);
+                    } else if tag == "input" {
+                        let input_type = html_node
+                            .get_attr("type")
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if matches!(input_type.as_str(), "button" | "submit" | "reset") {
+                            node.set_label(
+                                html_node.get_attr("value").unwrap_or_default().to_string(),
+                            );
+                        }
+                    }
                     let checked = snapshot.node(stack[top_idx].dom).checked;
                     node.set_checked(checked);
                 }
