@@ -520,10 +520,13 @@ impl WebView {
     }
 
     pub fn on_dynamic_script_fetch_failed(&mut self, node_id: u64) {
-        self.script.send(JsTask::DispatchElementEvent {
-            dom_id: node_id,
-            event_type: "error".to_string(),
-        });
+        self.script.send_script(
+            JsTask::DispatchElementEvent {
+                dom_id: node_id,
+                event_type: "error".to_string(),
+            },
+            self.layout.layout_pending,
+        );
     }
 
     pub fn on_dynamic_style_fetched(&mut self, node_id: u64, source: String, stylesheet_url: &Url) {

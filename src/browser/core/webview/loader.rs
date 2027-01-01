@@ -566,11 +566,20 @@ impl PageLoader {
         );
     }
 
-    fn dispatch_js_element_event(script: &mut ScriptRuntime, dom_id: u64, event_type: &str) {
-        script.send(JsTask::DispatchElementEvent {
-            dom_id,
-            event_type: event_type.to_string(),
-        });
+    fn dispatch_js_element_event(
+        script: &mut ScriptRuntime,
+        layout_pending: bool,
+        dom_id: u64,
+        event_type: &str,
+    ) {
+        Self::queue_script_task(
+            script,
+            layout_pending,
+            JsTask::DispatchElementEvent {
+                dom_id,
+                event_type: event_type.to_string(),
+            },
+        );
     }
 
     pub(super) fn on_dynamic_script_fetched(
@@ -590,7 +599,7 @@ impl PageLoader {
                 node_id: Some(node_id),
             },
         );
-        Self::dispatch_js_element_event(script, node_id, "load");
+        Self::dispatch_js_element_event(script, layout_pending, node_id, "load");
     }
 
     fn advance_classic_scripts(

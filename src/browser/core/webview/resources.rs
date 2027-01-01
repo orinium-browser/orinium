@@ -491,10 +491,13 @@ impl ResourcePipeline {
                         },
                         layout_pending,
                     );
-                    script.send(JsTask::DispatchElementEvent {
-                        dom_id: request.node_id,
-                        event_type: "load".to_string(),
-                    });
+                    script.send_script(
+                        JsTask::DispatchElementEvent {
+                            dom_id: request.node_id,
+                            event_type: "load".to_string(),
+                        },
+                        layout_pending,
+                    );
                 }
                 JsDynamicScriptSource::External(source) => {
                     match resolve_with_base(base_url, &source) {
@@ -516,10 +519,13 @@ impl ResourcePipeline {
                         }
                         Err(error) => {
                             log::warn!("Failed to resolve dynamic script URL: {error}");
-                            script.send(JsTask::DispatchElementEvent {
-                                dom_id: request.node_id,
-                                event_type: "error".to_string(),
-                            });
+                            script.send_script(
+                                JsTask::DispatchElementEvent {
+                                    dom_id: request.node_id,
+                                    event_type: "error".to_string(),
+                                },
+                                layout_pending,
+                            );
                         }
                     }
                 }
