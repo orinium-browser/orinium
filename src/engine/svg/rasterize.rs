@@ -1319,19 +1319,14 @@ mod tests {
         let svg = br##"<svg width="4" height="3" viewBox="0 0 4 3"><rect width="4" height="3" fill="#ff0000"/></svg>"##;
         let markup = std::str::from_utf8(svg).unwrap();
         let commands = super::svg_to_draw_commands(markup, None).expect("converts");
-        assert!(!commands.is_empty());
-        // Every command produced for a solid rect is a GPU Fill.
-        assert!(
-            commands
-                .iter()
-                .all(|cmd| matches!(cmd, DrawCommand::Fill { .. }))
-        );
-        // The first fill path must be non-empty viewport-space geometry.
-        let first_fill = match &commands[0] {
-            DrawCommand::Fill { path, .. } => path.clone(),
-            _ => panic!("expected Fill"),
+        // The stream is clipped to the viewport; the shape itself is a single Fill.
+        assert_eq!(commands.len(), 3);
+        assert!(matches!(&commands[0], DrawCommand::PushClip { .. }));
+        let DrawCommand::Fill { path, .. } = &commands[1] else {
+            panic!("expected Fill");
         };
-        assert!(!first_fill.commands().is_empty());
+        assert!(!path.commands().is_empty());
+        assert!(matches!(&commands[2], DrawCommand::PopClip));
     }
 
     #[test]
@@ -1340,13 +1335,12 @@ mod tests {
             br##"<svg width="4" height="4" viewBox="0 0 4 4"><rect width="4" height="4" fill="#000000" stroke="#ff0000" stroke-width="1"/></svg>"##;
         let markup = std::str::from_utf8(svg).unwrap();
         let commands = super::svg_to_draw_commands(markup, None).expect("converts");
-        // A rect with fill + stroke emits two GPU Fills: one for the fill, one for the outline.
-        assert_eq!(commands.len(), 2);
-        assert!(
-            commands
-                .iter()
-                .all(|cmd| matches!(cmd, DrawCommand::Fill { .. }))
-        );
+        // The viewport clip wraps the fill and the stroke outline Fill.
+        assert_eq!(commands.len(), 4);
+        assert!(matches!(&commands[0], DrawCommand::PushClip { .. }));
+        assert!(matches!(&commands[1], DrawCommand::Fill { .. }));
+        assert!(matches!(&commands[2], DrawCommand::Fill { .. }));
+        assert!(matches!(&commands[3], DrawCommand::PopClip));
     }
 
     #[test]

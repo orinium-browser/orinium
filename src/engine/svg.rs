@@ -2543,18 +2543,21 @@ mod tests {
             std::slice::from_ref(&shape),
             0.5,
         );
-        assert_eq!(buf.len(), 3);
-        let DrawCommand::PushTransform { transform } = &buf[0] else {
+        // The viewport clip wraps the transform, the fill, and the pops.
+        assert_eq!(buf.len(), 5);
+        assert!(matches!(&buf[0], DrawCommand::PushClip { .. }));
+        let DrawCommand::PushTransform { transform } = &buf[1] else {
             panic!("expected transform");
         };
         assert!((transform.m11 - 1.0).abs() < 1e-6);
         assert!((transform.dx - 5.0).abs() < 1e-6);
-        let DrawCommand::Fill { paint, rule, .. } = &buf[1] else {
+        let DrawCommand::Fill { paint, rule, .. } = &buf[2] else {
             panic!("expected fill");
         };
         assert!(matches!(*rule, FillRule::EvenOdd));
         assert!((paint.opacity - 0.5).abs() < 1e-6);
-        assert!(matches!(&buf[2], DrawCommand::PopTransform));
+        assert!(matches!(&buf[3], DrawCommand::PopTransform));
+        assert!(matches!(&buf[4], DrawCommand::PopClip));
     }
 
     #[test]
@@ -2575,11 +2578,15 @@ mod tests {
             std::slice::from_ref(&shape),
             1.0,
         );
-        let DrawCommand::PushTransform { transform } = &buf[0] else {
+        assert_eq!(buf.len(), 5);
+        assert!(matches!(&buf[0], DrawCommand::PushClip { .. }));
+        let DrawCommand::PushTransform { transform } = &buf[1] else {
             panic!("expected transform");
         };
         assert!((transform.dx - 30.0).abs() < 1e-6);
         assert!((transform.dy - 40.0).abs() < 1e-6);
+        assert!(matches!(&buf[3], DrawCommand::PopTransform));
+        assert!(matches!(&buf[4], DrawCommand::PopClip));
     }
 
     #[test]
@@ -2639,14 +2646,20 @@ mod tests {
     }
 
     #[test]
-    fn collect_svg_returns_none_without_usable_viewbox_or_paths() {
+    fn collect_svg_defaults_missing_viewbox_and_allows_empty_shapes() {
         let no_viewbox = TreeNode::new(element("svg", &[]));
         let (snapshot, _) = DomSnapshot::from_tree(&no_viewbox);
-        assert!(collect_svg(&snapshot, 0, ColorScheme::Light, Color::default()).is_none());
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+            .expect("viewBox-less SVG uses the identity map");
+        assert_eq!(content.view_box, (0.0, 0.0, 0.0, 0.0));
+        assert!(content.shapes.is_empty());
 
         let empty = TreeNode::new(element("svg", &[("viewBox", "0 0 10 10")]));
         let (snapshot, _) = DomSnapshot::from_tree(&empty);
-        assert!(collect_svg(&snapshot, 0, ColorScheme::Light, Color::default()).is_none());
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+            .expect("SVG without shapes is still collected");
+        assert_eq!(content.view_box, (0.0, 0.0, 10.0, 10.0));
+        assert!(content.shapes.is_empty());
     }
 
     #[test]
@@ -2836,11 +2849,13 @@ mod tests {
             std::slice::from_ref(&shape),
             1.0,
         );
-        // Push + shape fill + stroke fill + pop.
-        assert_eq!(buf.len(), 4);
+        // Viewport clip + push + shape fill + stroke fill + pops.
+        assert_eq!(buf.len(), 6);
+        assert!(matches!(&buf[0], DrawCommand::PushClip { .. }));
+        assert!(matches!(&buf[1], DrawCommand::PushTransform { .. }));
         let DrawCommand::Fill {
             paint: fill_paint, ..
-        } = &buf[1]
+        } = &buf[2]
         else {
             panic!("expected shape fill");
         };
@@ -2853,7 +2868,7 @@ mod tests {
             path: stroke_path,
             paint,
             rule,
-        } = &buf[2]
+        } = &buf[3]
         else {
             panic!("expected stroke fill");
         };
@@ -2869,6 +2884,8 @@ mod tests {
         assert!((bb.height - 2.0).abs() < 1e-3);
         assert!((bb.x - 0.0).abs() < 1e-3);
         assert!((bb.width - 10.0).abs() < 1e-3);
+        assert!(matches!(&buf[4], DrawCommand::PopTransform));
+        assert!(matches!(&buf[5], DrawCommand::PopClip));
     }
 
     #[test]
@@ -3221,18 +3238,22 @@ mod tests {
             std::slice::from_ref(&shape),
             1.0,
         );
-        let DrawCommand::Fill { paint, .. } = &buf[1] else {
+        assert!(matches!(&buf[0], DrawCommand::PushClip { .. }));
+        assert!(matches!(&buf[1], DrawCommand::PushTransform { .. }));
+        let DrawCommand::Fill { paint, .. } = &buf[2] else {
             panic!("expected fill");
         };
         assert!(matches!(paint.brush, Brush::Gradient(_)));
         let DrawCommand::Fill {
             paint: stroke_paint,
             ..
-        } = &buf[2]
+        } = &buf[3]
         else {
             panic!("expected stroke fill");
         };
         assert!(matches!(stroke_paint.brush, Brush::Gradient(_)));
+        assert!(matches!(&buf[4], DrawCommand::PopTransform));
+        assert!(matches!(&buf[5], DrawCommand::PopClip));
     }
 
     #[test]
@@ -3587,9 +3608,10 @@ mod tests {
         TreeNode::add_child(&use_a, Rc::clone(&use_b));
 
         let (snapshot, _refs) = DomSnapshot::from_tree(&svg);
-        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default());
-        // Circular reference is detected: no shapes are produced.
-        assert!(content.is_none());
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+            .expect("circular <use> terminates without infinite recursion");
+        // The cycle is skipped, so no shapes are produced.
+        assert!(content.shapes.is_empty());
     }
 
     /// `<use>` SVG rasterizes identically through inline and standalone pipelines.
@@ -3782,11 +3804,11 @@ mod tests {
     fn standalone_svg_draw_commands_match_software_rasterize() {
         let svg = r##"<svg width="4" height="4" viewBox="0 0 4 4"><rect width="4" height="4" fill="#ff0000"/></svg>"##;
         let commands = super::rasterize::svg_to_draw_commands(svg, Some((4, 4))).expect("converts");
-        assert!(
-            commands
-                .iter()
-                .all(|cmd| matches!(cmd, DrawCommand::Fill { .. }))
-        );
+        // The stream is clipped to the viewport; the shape itself is a single Fill.
+        assert_eq!(commands.len(), 3);
+        assert!(matches!(&commands[0], DrawCommand::PushClip { .. }));
+        assert!(matches!(&commands[1], DrawCommand::Fill { .. }));
+        assert!(matches!(&commands[2], DrawCommand::PopClip));
         let command_pixels = rasterize_commands(&commands, 4, 4);
         let software = super::rasterize::rasterize(svg, Some((4, 4))).expect("rasterizes");
         assert_eq!((software.width, software.height), (4, 4));
