@@ -6003,20 +6003,31 @@ fn element_prototype_exposes_selector_and_adjacency_helpers() {
     let (mut runtime, dom) = runtime_from_html(
         r#"<div id="host" class="outer"><span id="target" class="inner"></span></div>"#,
     );
+    runtime.set_document_url("https://example.com/");
     runtime.run_script(
             r#"
             var out = [];
             out.push("matches:" + Element.prototype.matches.call(document.getElementById("target"), ".inner"));
             out.push("closest:" + Element.prototype.closest.call(document.getElementById("target"), ".outer").id);
+            out.push("query:" + Element.prototype.querySelector.call(document.getElementById("host"), ".inner").id);
+            out.push("queryAll:" + Element.prototype.querySelectorAll.call(document.getElementById("host"), "span").length);
+            Element.prototype.setAttribute.call(document.getElementById("target"), "data-x", "yes");
+            out.push("attr:" + Element.prototype.getAttribute.call(document.getElementById("target"), "data-x") + ":" + Element.prototype.hasAttribute.call(document.getElementById("target"), "data-x"));
+            out.push("attrProto:" + typeof Element.prototype.removeAttribute + ":" + typeof Element.prototype.focus + ":" + typeof Element.prototype.blur);
             out.push("insert:" + typeof Element.prototype.insertAdjacentElement);
             var added = document.getElementById("target").insertAdjacentElement("beforebegin", document.createElement("i"));
             out.push("inserted:" + (added && added.tagName));
+            var a = document.createElement("a");
+            a.href = "/watch?v=1";
+            out.push("anchor:" + a.pathname + ":" + a.search + ":" + a.hostname);
             document.getElementById("host").setAttribute("data-out", out.join(";"));
             "#, None);
     let host = dom.get_element_by_id("host").unwrap();
     assert_eq!(
         host.borrow().value.get_attr("data-out"),
-        Some("matches:true;closest:host;insert:function;inserted:I")
+        Some(
+            "matches:true;closest:host;query:target;queryAll:1;attr:yes:true;attrProto:function:function:function;insert:function;inserted:I;anchor:/watch:?v=1:example.com"
+        )
     );
 }
 

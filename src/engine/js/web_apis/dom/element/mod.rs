@@ -94,6 +94,21 @@ pub(crate) fn make_element_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSO
         "href".to_string(),
         accessor_property(get_element_href, set_element_href),
     );
+    for (name, getter) in [
+        (
+            "pathname",
+            get_element_pathname as pixi_byte::NativeFunctionType,
+        ),
+        ("search", get_element_search),
+        ("hash", get_element_hash),
+        ("protocol", get_element_protocol),
+        ("host", get_element_host),
+        ("hostname", get_element_hostname),
+        ("port", get_element_port),
+        ("origin", get_element_origin),
+    ] {
+        prototype.define_property(name.to_string(), read_only_accessor_property(getter));
+    }
     prototype.define_property(
         "rel".to_string(),
         accessor_property(get_element_rel, set_element_rel),
@@ -206,6 +221,14 @@ pub(crate) fn make_element_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSO
         JSValue::from_native_function(element_matches),
     );
     prototype.set(
+        "querySelector".to_string(),
+        JSValue::from_native_function(element_query_selector),
+    );
+    prototype.set(
+        "querySelectorAll".to_string(),
+        JSValue::from_native_function(element_query_selector_all),
+    );
+    prototype.set(
         "insertAdjacentElement".to_string(),
         JSValue::from_native_function(element_insert_adjacent_element),
     );
@@ -218,12 +241,44 @@ pub(crate) fn make_element_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSO
         JSValue::from_native_function(element_insert_adjacent_text),
     );
     prototype.set(
+        "getAttribute".to_string(),
+        JSValue::from_native_function(get_attribute),
+    );
+    prototype.set(
+        "setAttribute".to_string(),
+        JSValue::from_native_function(set_attribute),
+    );
+    prototype.set(
+        "setAttributeNS".to_string(),
+        JSValue::from_native_function(set_attribute_ns),
+    );
+    prototype.set(
+        "hasAttribute".to_string(),
+        JSValue::from_native_function(has_attribute),
+    );
+    prototype.set(
+        "removeAttribute".to_string(),
+        JSValue::from_native_function(remove_attribute),
+    );
+    prototype.set(
         "getAttributeNames".to_string(),
         JSValue::from_native_function(get_attribute_names),
     );
     prototype.set(
         "hasAttributes".to_string(),
         JSValue::from_native_function(has_attributes),
+    );
+    prototype.set(
+        "focus".to_string(),
+        JSValue::from_native_function(focus_element),
+    );
+    prototype.set(
+        "blur".to_string(),
+        JSValue::from_native_function(blur_element),
+    );
+    prototype.set(
+        "click".to_string(),
+        JSValue::from_native_function(element_click),
     );
     prototype.define_property(
         "previousElementSibling".to_string(),

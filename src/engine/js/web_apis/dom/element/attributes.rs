@@ -480,6 +480,57 @@ pub(super) fn set_element_href(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSVa
     set_reflected_string_property(vm, &args, "href")
 }
 
+fn element_url(vm: &mut VM, element: &JSValue) -> Option<url::Url> {
+    let href = reflected_url_property(vm, std::slice::from_ref(element), "href").ok()?;
+    let href = href.as_string()?.to_string();
+    if href.is_empty() {
+        return None;
+    }
+    url::Url::parse(&href).ok()
+}
+
+macro_rules! url_component_accessors {
+    ($getter:ident, $extract:expr) => {
+        pub(super) fn $getter(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+            let element = args.first().unwrap_or(&UNDEFINED);
+            let value = element_url(vm, element).map($extract).unwrap_or_default();
+            Ok(JSValue::from_string(value))
+        }
+    };
+}
+
+url_component_accessors!(get_element_pathname, |url: url::Url| url.path().to_string());
+url_component_accessors!(get_element_search, |url: url::Url| url
+    .query()
+    .map(|query| format!("?{query}"))
+    .unwrap_or_default());
+url_component_accessors!(get_element_hash, |url: url::Url| url
+    .fragment()
+    .map(|fragment| format!("#{fragment}"))
+    .unwrap_or_default());
+url_component_accessors!(get_element_protocol, |url: url::Url| format!(
+    "{}:",
+    url.scheme()
+));
+url_component_accessors!(get_element_hostname, |url: url::Url| url
+    .host_str()
+    .unwrap_or("")
+    .to_string());
+url_component_accessors!(get_element_host, |url: url::Url| {
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_string(),
+        _ => String::new(),
+    }
+});
+url_component_accessors!(get_element_port, |url: url::Url| url
+    .port()
+    .map(|port| port.to_string())
+    .unwrap_or_default());
+url_component_accessors!(get_element_origin, |url: url::Url| url
+    .origin()
+    .ascii_serialization());
+
 reflected_string_accessors!(get_element_rel, set_element_rel, "rel");
 
 reflected_string_accessors!(get_meta_content, set_meta_content, "content");
