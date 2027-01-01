@@ -78,6 +78,11 @@ impl PipelineHarness {
         self.load_url(url)
     }
 
+    /// Mutable access to the tab for tests that drive input directly.
+    pub(crate) fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tab
+    }
+
     /// Advances the pipeline by one GUI-like frame.
     pub(crate) fn step(&mut self) {
         // The GUI keeps the layout applied for the window size and publishes
