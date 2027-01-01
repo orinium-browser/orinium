@@ -118,6 +118,86 @@ fn pointer_move_between_press_and_release_keeps_click_pending() {
 }
 
 #[test]
+fn tab_mouse_click_dispatches_to_hit_button_and_requests_redraw() {
+    let mut tab = Tab::default();
+    tab.navigate(url("https://example.test/click"));
+    tab.on_fetch_succeeded_html(
+        r#"<body style="margin:0"><div id="root"><button id="counter" data-count="0">Click me</button></div>
+            <script>document.getElementById("root").addEventListener("click", function (event) {
+                if (event.target.id !== "counter") return;
+                event.target.setAttribute("data-count", String(Number(event.target.getAttribute("data-count")) + 1));
+            });</script></body>"#.into(),
+    );
+
+    let mut commands = Vec::new();
+    tab.draw(&mut commands, 800.0, 600.0);
+    for _ in 0..500 {
+        tab.tick();
+        if tab.has_layout() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    tab.draw(&mut commands, 800.0, 600.0);
+
+    let button = tab
+        .webview
+        .as_ref()
+        .unwrap()
+        .document_info()
+        .unwrap()
+        .dom
+        .get_element_by_id("counter")
+        .unwrap();
+    let button_dom_id = tab
+        .webview
+        .as_ref()
+        .unwrap()
+        .document_info()
+        .unwrap()
+        .dom
+        .find_all(|_| true)
+        .iter()
+        .position(|node| std::rc::Rc::ptr_eq(node, &button))
+        .expect("button is in the layout DOM map") as u32;
+
+    // Find a point inside the button and use its layout DOM id as the target.
+    let point = (0..800)
+        .step_by(8)
+        .flat_map(|y| (0..800).step_by(8).map(move |x| (x as f32, y as f32)))
+        .find(|&(x, y)| {
+            crate::engine::input::hit_dom_id(&tab.hit_test(x, y)) == Some(button_dom_id)
+        })
+        .expect("the button is hit-testable");
+
+    tab.handle_mouse_input(point.0, point.1, ElementState::Pressed);
+    let (needs_redraw, _) = tab.handle_mouse_input(point.0, point.1, ElementState::Released);
+    assert!(needs_redraw, "queued click requests a redraw");
+
+    for _ in 0..500 {
+        tab.tick();
+        let count = tab
+            .webview
+            .as_ref()
+            .unwrap()
+            .document_info()
+            .and_then(|info| info.dom.get_element_by_id("counter"))
+            .and_then(|button| {
+                button
+                    .borrow()
+                    .value
+                    .get_attr("data-count")
+                    .map(str::to_string)
+            });
+        if count.as_deref() == Some("1") {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("the clicked button's DOM handler did not update the count");
+}
+
+#[test]
 fn clicking_in_a_padded_input_places_the_caret_and_dismisses_a_popup() {
     use crate::engine::input::hit_custom_node;
     use crate::engine::ui::input_text_types::InputTextKey;

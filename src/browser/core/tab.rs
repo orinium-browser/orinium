@@ -585,7 +585,8 @@ impl Tab {
 
     /// Dispatches a click on a DOM node to the page's JS `onclick` handler.
     ///
-    /// Returns whether the click mutated the DOM and needs a redraw.
+    /// Returns whether the click was queued and needs another frame to apply
+    /// any DOM updates produced by the JavaScript worker.
     pub fn on_js_click(&mut self, dom_id: u32) -> bool {
         self.webview
             .as_mut()

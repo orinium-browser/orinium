@@ -622,8 +622,9 @@ impl WebView {
         else {
             return false;
         };
-        self.script.send(JsTask::Click { dom_id: js_dom_id });
-        false
+        // The click runs on the JS worker. Request another frame so the next
+        // tick can collect its DOM snapshot and paint any resulting updates.
+        self.script.send(JsTask::Click { dom_id: js_dom_id })
     }
 
     pub fn set_text_measurer(&mut self, measurer: Option<Arc<PlatformTextMeasurer>>) {
