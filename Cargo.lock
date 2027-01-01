@@ -3104,6 +3104,7 @@ dependencies = [
  "etagere",
  "flate2",
  "getrandom 0.4.4",
+ "h2",
  "http-body-util",
  "hyper",
  "hyper-util",

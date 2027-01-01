@@ -1,0 +1,159 @@
+//! Exercise actual ALPN and wire protocols with a private loopback trust store.
+use super::*;
+use rustls::{
+    ServerConfig,
+    pki_types::{PrivateKeyDer, pem::PemObject},
+};
+use std::time::Duration;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
+
+const IDENTITY: &[u8] = include_bytes!("loopback-test.pem");
+
+fn test_state() -> Arc<SharedNetState> {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(IDENTITY).unwrap())
+        .unwrap();
+    Arc::new(SharedNetState::with_roots(roots))
+}
+
+fn run(test: impl AsyncFnOnce(&AsyncNetworkCore)) {
+    let core = AsyncNetworkCore::new(test_state());
+    core.local.block_on(&core.rt, async {
+        tokio::time::timeout(Duration::from_secs(5), test(&core))
+            .await
+            .unwrap();
+    });
+}
+
+struct Server {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+}
+
+impl Server {
+    async fn new(protocols: &[&[u8]]) -> Self {
+        let mut config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(IDENTITY).unwrap()],
+            PrivateKeyDer::from_pem_slice(IDENTITY).unwrap(),
+        )
+        .unwrap();
+        config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+        Self {
+            listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("https://{}{path}", self.listener.local_addr().unwrap())
+    }
+
+    async fn accept(&self, expected: Option<&[u8]>) -> TlsStream<TcpStream> {
+        let (tcp, _) = self.listener.accept().await.unwrap();
+        let stream = self.acceptor.accept(tcp).await.unwrap();
+        assert_eq!(stream.get_ref().1.alpn_protocol(), expected);
+        stream
+    }
+}
+
+fn reply(mut stream: h2::server::SendResponse<Bytes>, body: &'static [u8]) {
+    stream
+        .send_response(hyper::Response::new(()), false)
+        .unwrap()
+        .send_data(Bytes::from_static(body), true)
+        .unwrap();
+}
+
+#[test]
+fn negotiates_h2_and_sends_only_valid_request_headers() {
+    run(async |core| {
+        let server = Server::new(&[b"h2"]).await;
+        let url = server.url("/submit?value=1");
+        let task = tokio::spawn(async move {
+            let socket = server.accept(Some(b"h2")).await;
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let (request, respond) = connection.accept().await.unwrap().unwrap();
+            // Keep driving the connection while collecting DATA and flushing the reply.
+            tokio::spawn(async move { while connection.accept().await.is_some() {} });
+            assert_eq!(request.uri().to_string(), server.url("/submit?value=1"));
+            assert_eq!(request.method(), Method::POST);
+            for name in [
+                "connection",
+                "x-hop",
+                "keep-alive",
+                "proxy-connection",
+                "transfer-encoding",
+                "upgrade",
+                "host",
+            ] {
+                assert!(!request.headers().contains_key(name), "{name}");
+            }
+            assert_eq!(request.headers().get_all("te").iter().count(), 1);
+            assert_eq!(request.headers()["te"], "trailers");
+            let mut body = request.into_body();
+            assert_eq!(body.data().await.unwrap().unwrap(), "hello");
+            reply(respond, b"ok");
+        });
+        let result = core
+            .fetch_request(&NetworkRequest {
+                method: "POST".into(),
+                headers: [
+                    ("Connection", "X-Hop"),
+                    ("X-Hop", "omit"),
+                    ("Keep-Alive", "timeout=5"),
+                    ("Proxy-Connection", "keep-alive"),
+                    ("Transfer-Encoding", "chunked"),
+                    ("Upgrade", "h2c"),
+                    ("Host", "ignored.test"),
+                    ("TE", "Trailers"),
+                    ("te", "gzip"),
+                ]
+                .map(|(k, v)| (k.into(), v.into()))
+                .to_vec(),
+                body: b"hello".to_vec(),
+                ..NetworkRequest::get(url)
+            })
+            .await;
+        task.await.unwrap();
+        assert_eq!(result.unwrap().body, b"ok");
+    });
+}
+
+#[test]
+fn falls_back_to_http1_with_or_without_alpn() {
+    run(async |core| {
+        for protocol in [Some(b"http/1.1".as_slice()), None] {
+            let server = Server::new(protocol.as_slice()).await;
+            let url = server.url("/page");
+            let task = tokio::spawn(async move {
+                let mut socket = server.accept(protocol).await;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"GET /page HTTP/1.1\r\n"));
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                socket.shutdown().await.unwrap();
+            });
+            let result = core.fetch_request(&NetworkRequest::get(url)).await;
+            task.await.unwrap();
+            assert_eq!(result.unwrap().body, b"ok");
+        }
+    });
+}

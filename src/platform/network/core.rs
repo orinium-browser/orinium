@@ -26,6 +26,9 @@ use std::sync::{Arc, RwLock};
 use tokio::{net::TcpStream, runtime::Runtime, task::LocalSet};
 use tokio_rustls::TlsConnector;
 
+#[cfg(test)]
+mod tls_tests;
+
 /// Upper bound on a decoded response body (before or after decompression),
 /// guarding against memory exhaustion from oversized or decompression-bomb
 /// responses.
@@ -132,9 +135,17 @@ pub struct SharedNetState {
 
 impl SharedNetState {
     pub fn new() -> Self {
+        let mut roots = RootCertStore::empty();
+        for cert in load_native_certs().certs {
+            let _ = roots.add(cert);
+        }
+        Self::with_roots(roots)
+    }
+
+    fn with_roots(roots: RootCertStore) -> Self {
         Self {
-            tls_config: Arc::new(Self::build_tls_config(true)),
-            insecure_tls_config: Arc::new(Self::build_tls_config(false)),
+            tls_config: Arc::new(Self::build_tls_config(Some(roots))),
+            insecure_tls_config: Arc::new(Self::build_tls_config(None)),
             network_config: RwLock::new(Arc::new(NetworkConfig::default())),
             cache: super::Cache::new(),
             cookies: super::CookieStore::new(),
@@ -164,18 +175,11 @@ impl SharedNetState {
         }
     }
 
-    fn build_tls_config(verify_certs: bool) -> ClientConfig {
-        let mut roots = RootCertStore::empty();
-        let result = load_native_certs();
-
-        for cert in result.certs {
-            let _ = roots.add(cert);
-        }
-
+    fn build_tls_config(roots: Option<RootCertStore>) -> ClientConfig {
         let provider = CryptoProvider::get_default()
             .map(Arc::clone)
             .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-        let mut config = if verify_certs {
+        let mut config = if let Some(roots) = roots {
             ClientConfig::builder_with_provider(Arc::clone(&provider))
                 .with_safe_default_protocol_versions()
                 .expect("rustls default protocol versions must be usable")
@@ -192,7 +196,7 @@ impl SharedNetState {
                 .with_no_client_auth()
         };
 
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         config
     }
 }
@@ -348,11 +352,9 @@ impl AsyncNetworkCore {
         // HTTP/2 derives `:authority` from the request URI (a relative URI is
         // rejected), while HTTP/1.1 wants an origin-form target plus a `Host`
         // header, which hyper refuses to add for us.
+        let authority = uri.authority().ok_or(NetworkError::MissingHost)?.as_str();
+        let authority = authority.rsplit('@').next().unwrap_or(host);
         let request_uri = if is_h2 {
-            let authority = uri
-                .authority()
-                .map(|a| a.as_str().to_string())
-                .unwrap_or_else(|| format!("{}:{}", host, port));
             format!(
                 "{}://{}{}",
                 scheme,
@@ -370,8 +372,7 @@ impl AsyncNetworkCore {
                 self.inner.network_config.read().unwrap().user_agent.clone(),
             );
         if !is_h2 {
-            let authority = uri.authority().ok_or(NetworkError::MissingHost)?.as_str();
-            request = request.header("Host", authority.rsplit('@').next().unwrap_or(host));
+            request = request.header("Host", authority);
         }
         if !headers
             .iter()
@@ -398,6 +399,18 @@ impl AsyncNetworkCore {
             request = request.header("Accept-Encoding", "gzip, deflate, br");
         }
         for (name, value) in headers {
+            // hyper strips connection-specific fields, including names listed in
+            // Connection. Keep :authority authoritative and validate every TE
+            // value, even when the caller supplied multiple fields.
+            if is_h2 && name.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            if is_h2 && name.eq_ignore_ascii_case("te") {
+                if value.trim().eq_ignore_ascii_case("trailers") {
+                    request = request.header("te", "trailers");
+                }
+                continue;
+            }
             request = request.header(name, value);
         }
         let req = request
