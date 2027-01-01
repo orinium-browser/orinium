@@ -426,7 +426,11 @@ fn run() -> Result<()> {
                         js_runtime.run_due_timers();
                         pump_fetches(&mut js_runtime, &loader);
                         js_runtime.settle();
+                        // React's MessageChannel scheduler and frame-based
+                        // work need the host clock to advance between pumps.
+                        std::thread::sleep(std::time::Duration::from_millis(16));
                     }
+                    js_runtime.dispatch_window_load();
                     let first = js_runtime.eval_value(&script);
                     for _ in 0..200 {
                         js_runtime.run_due_timers();
