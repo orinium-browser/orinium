@@ -988,6 +988,13 @@ fn dispatch_attribute_changed(
         return;
     };
 
+    // A wrapper can be exposed before its constructor has run (for example a
+    // node inside a template fragment). Do not deliver attribute reactions yet;
+    // the upgrade reports the attributes the element carries at that time.
+    if !sync && !custom_element_flag(vm, dom_id, CE_CONSTRUCTED_FLAG) {
+        return;
+    }
+
     // Only fire if the attribute is in observedAttributes.
     if !definition
         .observed_attributes
