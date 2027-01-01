@@ -363,7 +363,12 @@ impl Transport<'_> {
 
         let mut retried = false;
         loop {
-            let mut sender = self.get_or_create_sender(&key).await?;
+            // Include TLS negotiation and the wait for a shared handshake in
+            // each request's own connection budget.
+            let mut sender =
+                tokio::time::timeout(self.config.connect_timeout, self.get_or_create_sender(&key))
+                    .await
+                    .map_err(|_| NetworkError::Timeout)??;
             let is_h2 = matches!(sender, HttpSender::Http2(_));
             let req = self.build_request(uri, method, headers, body, is_h2)?;
             let result = match &mut sender {
@@ -589,10 +594,8 @@ impl Transport<'_> {
 
     async fn create_connection(&self, key: &HostKey) -> Result<HttpSender, NetworkError> {
         let addr = format!("{}:{}", key.host, key.port);
-        let connect_timeout = self.config.connect_timeout;
-        let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
+        let stream = TcpStream::connect(&addr)
             .await
-            .map_err(|_| NetworkError::Timeout)?
             .map_err(|_| NetworkError::ConnectionFailed)?;
 
         if key.scheme == Scheme::HTTPS {

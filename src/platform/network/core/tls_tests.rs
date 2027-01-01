@@ -273,6 +273,51 @@ fn reset_post_is_not_replayed_and_other_streams_still_work() {
     });
 }
 
+#[test]
+fn connection_timeout_includes_a_stalled_tls_handshake() {
+    run(async |core| {
+        let server = Server::new(&[b"h2"]).await;
+        core.client.inner.set_network_config(NetworkConfig {
+            connect_timeout: Duration::from_millis(200),
+            ..Default::default()
+        });
+        // TCP succeeds, but the server never completes TLS.
+        let result = core
+            .fetch_request(&NetworkRequest::get(server.url("/")))
+            .await;
+        assert!(matches!(result, Err(NetworkError::Timeout)));
+    });
+}
+
+#[test]
+fn a_stream_timeout_does_not_cancel_another_request_on_the_socket() {
+    run(async |_| {
+        let state = test_state();
+        let dispatcher = Dispatcher::new(Arc::clone(&state));
+        let server = Server::new(&[b"h2"]).await;
+        dispatcher.get(server.url("/long"), 1).await;
+        let socket = server.accept(Some(b"h2")).await;
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        let (_, long) = connection.accept().await.unwrap().unwrap();
+
+        state.set_network_config(NetworkConfig {
+            read_timeout: Duration::from_millis(250),
+            ..Default::default()
+        });
+        dispatcher.get(server.url("/short"), 2).await;
+        let (_, _short) = connection.accept().await.unwrap().unwrap();
+        tokio::spawn(async move { while connection.accept().await.is_some() {} });
+        let timed_out = dispatcher.receive().await;
+        assert_eq!(timed_out.msg_id, 2);
+        assert!(matches!(timed_out.response, Err(NetworkError::Timeout)));
+
+        reply(long, b"done");
+        let completed = dispatcher.receive().await;
+        assert_eq!(completed.msg_id, 1);
+        assert_eq!(completed.response.unwrap().body, b"done");
+    });
+}
+
 struct Server {
     listener: TcpListener,
     acceptor: TlsAcceptor,
