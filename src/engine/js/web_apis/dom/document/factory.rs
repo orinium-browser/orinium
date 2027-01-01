@@ -29,6 +29,28 @@ pub(super) fn image_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSV
     Ok(value)
 }
 
+/// `new Audio(src)` — creates an `<audio>` element just like
+/// `document.createElement('audio')`.
+pub(super) fn audio_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let node = TreeNode::new(HtmlNodeType::Element {
+        tag_name: "audio".to_string(),
+        attributes: Vec::new(),
+    });
+    let value = expose_detached_node(vm, node).unwrap_or(JSValue::null());
+    if let (Some(node_id), Some(src)) = (
+        node_dom_id(&value),
+        args.first().and_then(JSValue::as_string),
+    ) {
+        let src = src.to_string();
+        let _ = with_host_mut(vm, |host| {
+            if let Some(node) = host.refs.get(&node_id).and_then(|n| n.upgrade()) {
+                node.borrow_mut().value.set_attr("src", src);
+            }
+        });
+    }
+    Ok(value)
+}
+
 /// Records the creating document on a freshly created node.
 ///
 /// `Node.ownerDocument` must be correct before the node is inserted anywhere,

@@ -112,6 +112,10 @@ pub(crate) fn install_document(engine: &mut pixi_byte::JSEngine) {
         "Image".to_string(),
         JSValue::from_native_function(image_constructor),
     );
+    engine.global_mut().borrow_mut().set(
+        "Audio".to_string(),
+        JSValue::from_native_function(audio_constructor),
+    );
 
     super::super::stylesheet::install(engine);
 
