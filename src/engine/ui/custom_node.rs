@@ -190,6 +190,10 @@ pub trait CustomNode: std::fmt::Debug + Send + Sync + 'static {
     /// Updates the checked state for checkbox/radio controls.
     fn set_checked(&self, _checked: bool) {}
 
+    /// Updates a label derived from the element's current content, such as
+    /// the text of a `<button>`.
+    fn set_label(&self, _label: String) {}
+
     /// Returns whether this node is currently hovered.
     fn is_hovered(&self) -> bool {
         false
