@@ -1,5 +1,6 @@
 //! Optional public document checks. No profile, sign-in, scripts, or writes.
 //! Run with cargo test --test site_document_test -- --ignored --nocapture
+//! Set RUST_LOG=network=debug to see the transport selected for each request.
 use orinium_browser::{
     engine::html::{Parser, parser::DomTree},
     platform::network::{AsyncNetworkCore, NetworkRequest, SharedNetState},
@@ -7,6 +8,7 @@ use orinium_browser::{
 use std::sync::Arc;
 
 fn check_document(url: &str) {
+    let _ = env_logger::builder().is_test(true).try_init();
     let client = AsyncNetworkCore::new(Arc::new(SharedNetState::new()));
     let response = client
         .fetch_request_blocking(&NetworkRequest::get(url))
