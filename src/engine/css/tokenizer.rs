@@ -119,6 +119,16 @@ pub struct Tokenizer {
     pos: usize,
 }
 
+/// A saved tokenizer cursor position.
+///
+/// The tokenizer input is immutable after construction, so restoring a
+/// checkpoint only needs the cursor fields and never clones the input buffer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TokenizerCheckpoint {
+    pos: usize,
+    current: Option<char>,
+}
+
 impl Tokenizer {
     /// Create a new tokenizer from a CSS source string.
     pub fn new(input: &str) -> Self {
@@ -131,6 +141,20 @@ impl Tokenizer {
             current,
             pos: 0,
         }
+    }
+
+    /// Capture the current cursor position.
+    pub(crate) fn checkpoint(&self) -> TokenizerCheckpoint {
+        TokenizerCheckpoint {
+            pos: self.pos,
+            current: self.current,
+        }
+    }
+
+    /// Restore a previously captured cursor position.
+    pub(crate) fn restore(&mut self, checkpoint: TokenizerCheckpoint) {
+        self.pos = checkpoint.pos;
+        self.current = checkpoint.current;
     }
 
     /// Advance to the next character.

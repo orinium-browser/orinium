@@ -20,7 +20,7 @@ use std::fmt;
 
 use crate::engine::css::values::ValueSeparator;
 
-use super::tokenizer::{Token, Tokenizer};
+use super::tokenizer::{Token, Tokenizer, TokenizerCheckpoint};
 use super::values::{CssValue, SeparatedCssValues, Unit};
 
 /// Node kinds used in the CSS syntax tree.
@@ -415,6 +415,16 @@ pub struct Parser {
     lookahead: VecDeque<Token>,
 }
 
+/// A saved parser state used for lossy error recovery.
+///
+/// Only the cursor-dependent state is captured; the tokenizer input itself is
+/// immutable and stays in place.
+struct ParserCheckpoint {
+    tokenizer: TokenizerCheckpoint,
+    brace_depth: usize,
+    lookahead: VecDeque<Token>,
+}
+
 /// Parser error kinds
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParserErrorKind {
@@ -587,6 +597,20 @@ impl Parser {
         }
     }
 
+    fn checkpoint(&self) -> ParserCheckpoint {
+        ParserCheckpoint {
+            tokenizer: self.tokenizer.checkpoint(),
+            brace_depth: self.brace_depth,
+            lookahead: self.lookahead.clone(),
+        }
+    }
+
+    fn restore(&mut self, checkpoint: ParserCheckpoint) {
+        self.tokenizer.restore(checkpoint.tokenizer);
+        self.brace_depth = checkpoint.brace_depth;
+        self.lookahead = checkpoint.lookahead;
+    }
+
     /// Parse the entire CSS source into a syntax tree.
     ///
     /// This method consumes tokens until `Token::EOF` is reached and constructs
@@ -646,34 +670,39 @@ impl Parser {
 
         loop {
             let token = self.peek_token().clone();
-            let checkpoint = self.clone();
             match token {
                 Token::EOF => break,
                 Token::Whitespace | Token::Comment(_) => {
                     self.consume_token();
                 }
-                Token::AtKeyword(_) => match self.parse_at_rule() {
-                    Ok(node) => stylesheet.children.push(node),
-                    Err(error) => {
-                        log::warn!(
-                            target: "CssParser",
-                            "Skipping unsupported at-rule: {error}"
-                        );
-                        *self = checkpoint;
-                        self.recover_top_level_item();
+                Token::AtKeyword(_) => {
+                    let checkpoint = self.checkpoint();
+                    match self.parse_at_rule() {
+                        Ok(node) => stylesheet.children.push(node),
+                        Err(error) => {
+                            log::warn!(
+                                target: "CssParser",
+                                "Skipping unsupported at-rule: {error}"
+                            );
+                            self.restore(checkpoint);
+                            self.recover_top_level_item();
+                        }
                     }
-                },
-                _ => match self.parse_rule() {
-                    Ok(node) => stylesheet.children.push(node),
-                    Err(error) => {
-                        log::warn!(
-                            target: "CssParser",
-                            "Skipping unsupported CSS rule: {error}"
-                        );
-                        *self = checkpoint;
-                        self.recover_top_level_item();
+                }
+                _ => {
+                    let checkpoint = self.checkpoint();
+                    match self.parse_rule() {
+                        Ok(node) => stylesheet.children.push(node),
+                        Err(error) => {
+                            log::warn!(
+                                target: "CssParser",
+                                "Skipping unsupported CSS rule: {error}"
+                            );
+                            self.restore(checkpoint);
+                            self.recover_top_level_item();
+                        }
                     }
-                },
+                }
             }
         }
 
