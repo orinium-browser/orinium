@@ -198,6 +198,15 @@ pub(crate) fn make_element_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSO
         accessor_property(get_element_defer, set_element_defer),
     );
     prototype.set(
+        "play".to_string(),
+        JSValue::from_native_function(element_media_play),
+    );
+    prototype.set("pause".to_string(), JSValue::from_native_function(noop));
+    prototype.set(
+        "load".to_string(),
+        JSValue::from_native_function(element_media_load),
+    );
+    prototype.set(
         "getContext".to_string(),
         JSValue::from_native_function(canvas_get_context),
     );
@@ -518,6 +527,19 @@ pub(crate) fn configurable_accessor_property(
         getter: Some(JSValue::from_native_function(getter)),
         setter: Some(JSValue::from_native_function(setter)),
     }
+}
+
+fn element_media_load(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    if dom_node(vm, args.first().unwrap_or(&UNDEFINED)).is_none() {
+        return Err(JSError::TypeError(
+            "load called on incompatible receiver".to_string(),
+        ));
+    }
+    Ok(JSValue::undefined())
+}
+
+fn element_media_play(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
+    resolved_promise(vm, JSValue::undefined())
 }
 
 const CANVAS_NODE_ID: &str = "__orinium_canvas_node_id";
