@@ -815,7 +815,7 @@ pub(super) fn insert_adjacent(
             };
             let parent_value = expose_node(vm, Rc::clone(&parent)).unwrap_or(JSValue::null());
             let reference = if position == "beforebegin" {
-                Some(this_value.clone())
+                Some(this_value)
             } else {
                 let siblings = parent.borrow().children().to_vec();
                 siblings
@@ -829,9 +829,9 @@ pub(super) fn insert_adjacent(
         "afterbegin" => {
             let first = this.borrow().children().first().cloned();
             let reference = first.and_then(|child| expose_node(vm, child));
-            (this_value.clone(), reference)
+            (this_value, reference)
         }
-        _ => (this_value.clone(), None),
+        _ => (this_value, None),
     };
 
     let values: Vec<JSValue> = if parse_html {

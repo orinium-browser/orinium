@@ -154,7 +154,7 @@ fn worker_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
             worker_id: page_endpoint,
             worker_endpoint,
             url: resolved.to_string(),
-            name: name.clone(),
+            name: name,
             origin,
             module,
             shared_port: None,

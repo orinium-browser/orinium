@@ -50,7 +50,7 @@ pub(super) fn apply(
                 DEFAULT_TEXT_FLOW_STYLE,
                 value,
                 {
-                    let px = match value.as_separated_slice() {
+                    match value.as_separated_slice() {
                         separated_css_values_pat![Keyword(k)] => {
                             match k.to_ascii_lowercase().as_str() {
                                 // CSS 2.1 §15.7 absolute sizes, keyed to a 16px medium.
@@ -72,8 +72,7 @@ pub(super) fn apply(
                             let len = resolve_css_len(name, single, text_flow_style)?;
                             Some(resolve_font_size_px(&len, text_flow_style.font_size)?)
                         }
-                    }?;
-                    px
+                    }?
                 }
             );
         }

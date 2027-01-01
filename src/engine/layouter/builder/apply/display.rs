@@ -54,7 +54,7 @@ pub(super) fn apply(
                     *style = DEFAULT_STYLE.clone();
                     *container_style = DEFAULT_CONTAINER_STYLE.clone();
                     *text_style = DEFAULT_TEXT_STYLE.clone();
-                    *text_flow_style = DEFAULT_TEXT_FLOW_STYLE.clone();
+                    *text_flow_style = *DEFAULT_TEXT_FLOW_STYLE;
                     overflow.x = false;
                     overflow.y = false;
                 }
@@ -62,7 +62,7 @@ pub(super) fn apply(
                     *style = parent_style.clone();
                     *container_style = parent_container_style.clone();
                     *text_style = parent_text_style.clone();
-                    *text_flow_style = parent_text_flow_style.clone();
+                    *text_flow_style = *parent_text_flow_style;
                 }
                 _ => return None,
             }

@@ -22,13 +22,13 @@ where
         [v, h] => {
             let v = eval(v)?;
             let h = eval(h)?;
-            set(v.clone(), h.clone(), v.clone(), h);
+            set(v.clone(), h.clone(), v, h);
         }
         [t, h, b] => {
             let t = eval(t)?;
             let h = eval(h)?;
             let b = eval(b)?;
-            set(t.clone(), h.clone(), b.clone(), h);
+            set(t, h.clone(), b, h);
         }
         [t, r, b, l] => {
             let t = eval(t)?;
@@ -75,13 +75,13 @@ pub(super) fn expand_radius_axis(
         [v, h] => {
             let v = eval(v)?;
             let h = eval(h)?;
-            Some([v.clone(), h.clone(), v.clone(), h])
+            Some([v.clone(), h.clone(), v, h])
         }
         [t, h, b] => {
             let t = eval(t)?;
             let h = eval(h)?;
             let b = eval(b)?;
-            Some([t.clone(), h.clone(), b.clone(), h])
+            Some([t, h.clone(), b, h])
         }
         [t, r, b, l] => {
             let t = eval(t)?;

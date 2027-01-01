@@ -173,7 +173,7 @@ pub(super) fn draw_background(
                     });
                 } else {
                     cmd_buf.push(DrawCommand::PushClip {
-                        path: clip_path.clone(),
+                        path: clip_path,
                         rule: FillRule::NonZero,
                     });
                     cmd_buf.push(DrawCommand::Fill {

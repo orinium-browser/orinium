@@ -22,6 +22,7 @@ use crate::engine::tree::{NodeRef, TreeNode};
 use crate::platform::locale;
 
 /// Owns the JS worker, its mirror DOM mapping, and script wait queues.
+#[derive(Default)]
 pub(super) struct ScriptRuntime {
     /// JS runtime on a background thread, sharing a mirror of the document.
     pub(super) processor: Option<JsProcessor>,
@@ -51,24 +52,6 @@ pub(super) struct ScriptRuntime {
     deferred_script_results: HashMap<usize, Option<JsTask>>,
     /// Whether the JS thread still owns module scripts that have not settled.
     pending_module_scripts: bool,
-}
-
-impl Default for ScriptRuntime {
-    fn default() -> Self {
-        Self {
-            processor: None,
-            dom_ids: HashMap::new(),
-            pending_tasks: 0,
-            pending_counted: HashSet::new(),
-            dom_dirty: false,
-            in_flight_timer_version: None,
-            next_timer_due: None,
-            awaiting_layout: Vec::new(),
-            pending_script_fetches: HashMap::new(),
-            deferred_script_results: HashMap::new(),
-            pending_module_scripts: false,
-        }
-    }
 }
 
 impl ScriptRuntime {

@@ -627,7 +627,7 @@ impl JsRuntime {
                     "type".to_string(),
                     JSValue::from_string("change".to_string()),
                 );
-                event_obj.set("media".to_string(), JSValue::from_string(media.clone()));
+                event_obj.set("media".to_string(), JSValue::from_string(media));
                 event_obj.set("matches".to_string(), JSValue::from_bool(new_matches));
                 let event_rc = Rc::new(RefCell::new(event_obj));
                 for cb in listeners {

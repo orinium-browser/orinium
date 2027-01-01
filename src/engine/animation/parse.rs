@@ -203,10 +203,7 @@ fn value_list<T>(
     parse: impl Fn(&SeparatedCssValues) -> Vec<T>,
     default: impl Fn() -> Vec<T>,
 ) -> Vec<T> {
-    value
-        .as_ref()
-        .map(|value| parse(value))
-        .unwrap_or_else(default)
+    value.as_ref().map(parse).unwrap_or_else(default)
 }
 
 /// Build transition specs from resolved longhand/shorthand declaration values.

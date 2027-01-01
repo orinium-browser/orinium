@@ -525,26 +525,25 @@ impl BrowserUi {
         };
 
         // Ctrl+V: paste from the system clipboard into the focused text field.
-        if ctrl {
-            if let winit::keyboard::Key::Character(ch) = &event.logical_key {
-                if ch == "v" || ch == "V" {
-                    if let Some(text) = self.clipboard_reader.as_ref().and_then(|r| r()) {
-                        if self.renderer.chrome.accepts_text_input() {
-                            return match self.renderer.chrome.paste(&text) {
-                                ChromeAction::Repaint => BrowserCommand::RequestRedraw,
-                                _ => BrowserCommand::None,
-                            };
-                        }
-                        let Some(tab) = self.tab(tab_id) else {
-                            return BrowserCommand::None;
-                        };
-                        if tab.dispatch_text_input(InputTextEvent::Paste(text)) {
-                            return BrowserCommand::RequestRedraw;
-                        }
-                    }
+        if ctrl
+            && let winit::keyboard::Key::Character(ch) = &event.logical_key
+            && (ch == "v" || ch == "V")
+        {
+            if let Some(text) = self.clipboard_reader.as_ref().and_then(|r| r()) {
+                if self.renderer.chrome.accepts_text_input() {
+                    return match self.renderer.chrome.paste(&text) {
+                        ChromeAction::Repaint => BrowserCommand::RequestRedraw,
+                        _ => BrowserCommand::None,
+                    };
+                }
+                let Some(tab) = self.tab(tab_id) else {
                     return BrowserCommand::None;
+                };
+                if tab.dispatch_text_input(InputTextEvent::Paste(text)) {
+                    return BrowserCommand::RequestRedraw;
                 }
             }
+            return BrowserCommand::None;
         }
 
         // While the chrome owns text input (e.g. the address bar is focused),

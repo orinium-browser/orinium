@@ -922,7 +922,8 @@ fn apply_sticky_offset(
     // Shift sticky boxes so each specified inset stays within the visible area
     // of the nearest scrollport. Fixed boxes are positioned relative to the
     // viewport, so sticky offsets never apply to them.
-    let sticky_pushed = if is_sticky && !is_fixed {
+
+    if is_sticky && !is_fixed {
         match layout.layout_box.iter().next() {
             Some(bm) => {
                 let (dx, dy) = bm
@@ -935,8 +936,7 @@ fn apply_sticky_offset(
         }
     } else {
         false
-    };
-    sticky_pushed
+    }
 }
 
 /// Compute scroll offsets and the scrollport state passed down to children.

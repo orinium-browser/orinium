@@ -459,10 +459,11 @@ impl JsRuntime {
             }
             let other = other.borrow();
             for name in other.keys() {
-                if name != "default" && !exports.has_own_property(&name) {
-                    if let Some(property) = other.get_property_descriptor(&name) {
-                        exports.define_property(name, property);
-                    }
+                if name != "default"
+                    && !exports.has_own_property(&name)
+                    && let Some(property) = other.get_property_descriptor(&name)
+                {
+                    exports.define_property(name, property);
                 }
             }
         }

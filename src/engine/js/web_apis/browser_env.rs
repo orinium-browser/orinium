@@ -479,7 +479,7 @@ pub(crate) fn media_query_add_event_listener(
     _vm: &mut VM,
     args: Vec<JSValue>,
 ) -> JSResult<JSValue> {
-    let Some(this) = args.get(0).and_then(JSValue::as_object) else {
+    let Some(this) = args.first().and_then(JSValue::as_object) else {
         return Ok(JSValue::undefined());
     };
     let event_type = args.get(1).map(|v| v.to_string()).unwrap_or_default();
@@ -510,7 +510,7 @@ pub(crate) fn media_query_remove_event_listener(
     _vm: &mut VM,
     args: Vec<JSValue>,
 ) -> JSResult<JSValue> {
-    let Some(this) = args.get(0).and_then(JSValue::as_object) else {
+    let Some(this) = args.first().and_then(JSValue::as_object) else {
         return Ok(JSValue::undefined());
     };
     let event_type = args.get(1).map(|v| v.to_string()).unwrap_or_default();
@@ -539,7 +539,7 @@ pub(crate) fn media_query_remove_event_listener(
 
 pub(crate) fn media_query_add_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let cb = args.get(1).cloned().unwrap_or(JSValue::undefined());
-    let this = args.get(0).cloned().unwrap_or(JSValue::undefined());
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
     let add = if let Some(obj) = this.as_object() {
         obj.borrow().get("addEventListener")
     } else {
@@ -548,7 +548,7 @@ pub(crate) fn media_query_add_listener(vm: &mut VM, args: Vec<JSValue>) -> JSRes
     if let Some(f) = add.as_object() {
         let _ = vm.call(
             JSValue::from_object(f),
-            this.clone(),
+            this,
             vec![JSValue::from_string("change".to_string()), cb],
         );
     }
@@ -557,7 +557,7 @@ pub(crate) fn media_query_add_listener(vm: &mut VM, args: Vec<JSValue>) -> JSRes
 
 pub(crate) fn media_query_remove_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let cb = args.get(1).cloned().unwrap_or(JSValue::undefined());
-    let this = args.get(0).cloned().unwrap_or(JSValue::undefined());
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
     let rem = if let Some(obj) = this.as_object() {
         obj.borrow().get("removeEventListener")
     } else {
@@ -566,7 +566,7 @@ pub(crate) fn media_query_remove_listener(vm: &mut VM, args: Vec<JSValue>) -> JS
     if let Some(f) = rem.as_object() {
         let _ = vm.call(
             JSValue::from_object(f),
-            this.clone(),
+            this,
             vec![JSValue::from_string("change".to_string()), cb],
         );
     }

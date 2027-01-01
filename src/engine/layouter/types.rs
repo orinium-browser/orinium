@@ -898,20 +898,15 @@ pub struct BoxShadow {
 }
 
 /// Content-based sizing for one grid column track.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum GridColumnSizing {
+    #[default]
     Normal,
     MinContent,
     MaxContent,
     FitContent(ui_layout::LengthOrAuto),
     MinMax(Box<GridColumnSizing>, Box<GridColumnSizing>),
     Repeat(ui_layout::GridRepeat, Vec<GridColumnSizing>),
-}
-
-impl Default for GridColumnSizing {
-    fn default() -> Self {
-        Self::Normal
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
