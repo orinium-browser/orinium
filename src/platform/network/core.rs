@@ -361,24 +361,53 @@ impl Transport<'_> {
             port,
         };
 
-        let mut sender = self.get_or_create_sender(&key).await?;
+        let mut retried = false;
+        loop {
+            let mut sender = self.get_or_create_sender(&key).await?;
+            let is_h2 = matches!(sender, HttpSender::Http2(_));
+            let req = self.build_request(uri, method, headers, body, is_h2)?;
+            let result = match &mut sender {
+                HttpSender::Http1(s) => s.try_send_request(req).await,
+                HttpSender::Http2(s) => s.try_send_request(req).await,
+            };
+            let mut response = match result {
+                Ok(response) => response,
+                // GOAWAY can race with ready(). Only a returned request is
+                // guaranteed by hyper to have never reached the wire.
+                Err(error) if !retried && error.message().is_some() => {
+                    retried = true;
+                    continue;
+                }
+                Err(_) => return Err(NetworkError::HttpRequestFailed),
+            };
+            let response = Self::collect_response(uri.to_string(), &mut response).await?;
+            if !is_h2 {
+                self.sender_pool
+                    .write()
+                    .unwrap()
+                    .add_connection(key, sender);
+            }
+            return Ok(response);
+        }
+    }
 
-        let is_h2 = matches!(sender, HttpSender::Http2(_));
-        log::debug!(
-            target: "network",
-            "send via {} to {}",
-            if is_h2 { "h2" } else { "http1" },
-            uri
-        );
+    fn build_request(
+        &self,
+        uri: &Uri,
+        method: &Method,
+        headers: &[(String, String)],
+        body: &[u8],
+        is_h2: bool,
+    ) -> Result<Request<Full<Bytes>>, NetworkError> {
         // HTTP/2 derives `:authority` from the request URI (a relative URI is
         // rejected), while HTTP/1.1 wants an origin-form target plus a `Host`
         // header, which hyper refuses to add for us.
         let authority = uri.authority().ok_or(NetworkError::MissingHost)?.as_str();
-        let authority = authority.rsplit('@').next().unwrap_or(host);
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
         let request_uri = if is_h2 {
             format!(
                 "{}://{}{}",
-                scheme,
+                uri.scheme().unwrap_or(&Scheme::HTTP),
                 authority,
                 uri.path_and_query().map_or("/", |p| p.as_str())
             )
@@ -443,27 +472,7 @@ impl Transport<'_> {
             req.headers().keys().collect::<Vec<_>>()
         );
 
-        let mut res = match &mut sender {
-            HttpSender::Http1(s) => s
-                .send_request(req)
-                .await
-                .map_err(|_| NetworkError::HttpRequestFailed)?,
-            HttpSender::Http2(s) => s
-                .send_request(req)
-                .await
-                .map_err(|_| NetworkError::HttpRequestFailed)?,
-        };
-
-        let response = Self::collect_response(uri.to_string(), &mut res).await?;
-
-        if !is_h2 {
-            self.sender_pool
-                .write()
-                .unwrap()
-                .add_connection(key, sender);
-        }
-
-        Ok(response)
+        Ok(req)
     }
 
     async fn collect_response(
@@ -571,8 +580,7 @@ impl Transport<'_> {
                     Err(_) => continue, // The initiating fetch was cancelled.
                 },
             };
-            // Only check out a replacement before dispatch. Never replay a
-            // request after it has been handed to the transport.
+            // Skip stale pooled connections before constructing the request.
             if sender.ready().await.is_ok() {
                 return Ok(sender);
             }

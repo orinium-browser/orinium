@@ -202,6 +202,77 @@ fn enabling_verification_uses_a_fresh_tls_connection_and_response() {
     });
 }
 
+#[test]
+fn goaway_moves_new_requests_to_a_fresh_socket_while_old_streams_finish() {
+    run(async |_| {
+        let dispatcher = Dispatcher::new(test_state());
+        let server = Server::new(&[b"h2"]).await;
+        dispatcher.get(server.url("/old"), 1).await;
+        let socket = server.accept(Some(b"h2")).await;
+        let mut old = h2::server::handshake(socket).await.unwrap();
+        let (_, delayed) = old.accept().await.unwrap().unwrap();
+        let mut ping = old.ping_pong().unwrap();
+        old.graceful_shutdown();
+        tokio::spawn(async move { while old.accept().await.is_some() {} });
+        // A round trip ensures the client has processed the GOAWAY.
+        tokio::time::timeout(Duration::from_secs(2), ping.ping(h2::Ping::opaque()))
+            .await
+            .expect("GOAWAY round trip")
+            .unwrap();
+
+        dispatcher.get(server.url("/new"), 2).await;
+        let socket = tokio::time::timeout(Duration::from_secs(2), server.accept(Some(b"h2")))
+            .await
+            .expect("new connection after GOAWAY");
+        let mut new = h2::server::handshake(socket).await.unwrap();
+        let (request, respond) = new.accept().await.unwrap().unwrap();
+        assert_eq!(request.uri().path(), "/new");
+        reply(respond, b"new");
+        tokio::spawn(async move { while new.accept().await.is_some() {} });
+        let first = dispatcher.receive().await;
+        assert_eq!(first.msg_id, 2);
+        assert_eq!(first.response.unwrap().body, b"new");
+
+        reply(delayed, b"old");
+        let last = dispatcher.receive().await;
+        assert_eq!(last.msg_id, 1);
+        assert_eq!(last.response.unwrap().body, b"old");
+    });
+}
+
+#[test]
+fn reset_post_is_not_replayed_and_other_streams_still_work() {
+    run(async |core| {
+        let server = Server::new(&[b"h2"]).await;
+        let url = server.url("/submit");
+        let next = server.url("/next");
+        let task = tokio::spawn(async move {
+            let socket = server.accept(Some(b"h2")).await;
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let (post, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(post.method(), Method::POST);
+            respond.send_reset(h2::Reason::CANCEL);
+            let (get, respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(get.method(), Method::GET);
+            assert_eq!(get.uri().path(), "/next");
+            reply(respond, b"next");
+            tokio::spawn(async move { while connection.accept().await.is_some() {} });
+        });
+        let post = NetworkRequest {
+            method: "POST".into(),
+            body: b"submit once".to_vec(),
+            ..NetworkRequest::get(url)
+        };
+        assert!(matches!(
+            core.fetch_request(&post).await,
+            Err(NetworkError::HttpRequestFailed)
+        ));
+        let next = core.fetch_request(&NetworkRequest::get(next)).await;
+        task.await.unwrap();
+        assert_eq!(next.unwrap().body, b"next");
+    });
+}
+
 struct Server {
     listener: TcpListener,
     acceptor: TlsAcceptor,
