@@ -1,12 +1,17 @@
 //! HTTP Sender Pool.
 //! HTTP/1 と HTTP/2 の Sender を統一的に管理できるプール。
 
+use super::NetworkError;
 use http_body_util::Full;
 use hyper::{
     body::Bytes,
     client::conn::{http1, http2},
 };
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::RwLock,
+};
+use tokio::sync::oneshot;
 
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 pub struct HostKey {
@@ -40,12 +45,53 @@ impl HttpSender {
 type Http1Sender = http1::SendRequest<Full<Bytes>>;
 type Http2Sender = http2::SendRequest<Full<Bytes>>;
 
+// Only the negotiated protocol can be shared for HTTP/1.1. In that case
+// each waiter must establish a separate connection.
+type Negotiated = Result<Option<Http2Sender>, NetworkError>;
+
+pub(super) enum Checkout<'a> {
+    Reuse(HttpSender),
+    Connect,
+    Negotiate(Negotiation<'a>),
+    Wait(oneshot::Receiver<Negotiated>),
+}
+
+/// Registers one in-progress TLS handshake. Cancellation (including timeout)
+/// drops every waiter sender so another request can take over.
+pub(super) struct Negotiation<'a> {
+    pool: &'a RwLock<SenderPool>,
+    key: &'a HostKey,
+}
+
+impl Negotiation<'_> {
+    pub(super) fn finish(self, result: &Result<HttpSender, NetworkError>) {
+        let outcome = match result {
+            Ok(HttpSender::Http1(_)) => Ok(None),
+            Ok(HttpSender::Http2(sender)) => Ok(Some(sender.clone())),
+            Err(error) => Err(error.clone()),
+        };
+        let mut pool = self.pool.write().unwrap();
+        if let Some(waiters) = pool.negotiating.get_mut(self.key) {
+            for waiter in waiters.drain(..) {
+                let _ = waiter.send(outcome.clone());
+            }
+        }
+    }
+}
+
+impl Drop for Negotiation<'_> {
+    fn drop(&mut self) {
+        self.pool.write().unwrap().negotiating.remove(self.key);
+    }
+}
+
 #[derive(Default)]
 pub struct SenderPool {
     // HTTP/1.1 senders are exclusively checked out until the body is read.
     idle_http1: HashMap<HostKey, Vec<Http1Sender>>,
     // Each clone opens a stream on the same HTTP/2 connection.
     shared_http2: HashMap<HostKey, Http2Sender>,
+    negotiating: HashMap<HostKey, Vec<oneshot::Sender<Negotiated>>>,
 }
 
 impl SenderPool {
@@ -53,6 +99,27 @@ impl SenderPool {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn checkout<'a>(pool: &'a RwLock<Self>, key: &'a HostKey) -> Checkout<'a> {
+        let mut state = pool.write().unwrap();
+        if let Some(sender) = state.get_connection(key) {
+            return Checkout::Reuse(sender);
+        }
+        if key.scheme != hyper::http::uri::Scheme::HTTPS {
+            return Checkout::Connect;
+        }
+        match state.negotiating.entry(key.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(Vec::new());
+                Checkout::Negotiate(Negotiation { pool, key })
+            }
+            Entry::Occupied(mut entry) => {
+                let (tx, rx) = oneshot::channel();
+                entry.get_mut().push(tx);
+                Checkout::Wait(rx)
+            }
+        }
     }
 
     pub fn get_connection(&mut self, key: &HostKey) -> Option<HttpSender> {

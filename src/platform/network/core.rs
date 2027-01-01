@@ -1,6 +1,7 @@
 //! ネットワークコア
 //! HTTP通信とレスポンス処理を担当する。
 
+use super::sender_pool::Checkout;
 use super::{HostKey, HttpSender, NetworkConfig, NetworkError, NetworkRequest, SenderPool};
 
 use brotli_decompressor::Decompressor as BrotliDecompressor;
@@ -540,16 +541,27 @@ impl NetworkClient {
 
     async fn get_or_create_sender(&self, key: &HostKey) -> Result<HttpSender, NetworkError> {
         loop {
-            let pooled = self.sender_pool.write().unwrap().get_connection(key);
-            let Some(mut sender) = pooled else { break };
-            // Check before dispatch. A request that has already been sent
-            // must never be replayed just because its transport failed.
+            let mut sender = match SenderPool::checkout(&self.sender_pool, key) {
+                Checkout::Reuse(sender) => sender,
+                Checkout::Connect => return self.create_connection(key).await,
+                Checkout::Negotiate(pending) => {
+                    let result = self.create_connection(key).await;
+                    pending.finish(&result);
+                    return result;
+                }
+                Checkout::Wait(waiter) => match waiter.await {
+                    Ok(Ok(Some(sender))) => HttpSender::Http2(sender),
+                    Ok(Ok(None)) => return self.create_connection(key).await,
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => continue, // The initiating fetch was cancelled.
+                },
+            };
+            // Only check out a replacement before dispatch. Never replay a
+            // request after it has been handed to the transport.
             if sender.ready().await.is_ok() {
                 return Ok(sender);
             }
         }
-
-        self.create_connection(key).await
     }
 
     async fn create_connection(&self, key: &HostKey) -> Result<HttpSender, NetworkError> {

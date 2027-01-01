@@ -113,6 +113,63 @@ fn shares_an_open_h2_connection_before_the_first_response() {
     });
 }
 
+#[test]
+fn concurrent_cold_fetches_negotiate_once_and_share_the_same_socket() {
+    run(async |_| {
+        let dispatcher = Dispatcher::new(test_state());
+        let server = Server::new(&[b"h2"]).await;
+        for id in 1..=6 {
+            dispatcher.get(server.url(&format!("/{id}")), id).await;
+        }
+        // Accept exactly one transport. A second handshake would stall here.
+        let socket = server.accept(Some(b"h2")).await;
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        let mut streams = Vec::new();
+        for _ in 0..6 {
+            let (_, respond) = connection.accept().await.unwrap().unwrap();
+            streams.push(respond);
+        }
+        for stream in streams {
+            reply(stream, b"ok");
+        }
+        tokio::spawn(async move { while connection.accept().await.is_some() {} });
+        let mut ids = Vec::new();
+        for _ in 0..6 {
+            let message = dispatcher.receive().await;
+            assert_eq!(message.response.unwrap().body, b"ok");
+            ids.push(message.msg_id);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+    });
+}
+
+#[test]
+fn cancelled_tls_handshake_allows_a_waiter_to_open_a_connection() {
+    run(async |core| {
+        let server = Server::new(&[b"h2"]).await;
+        let fetch = |path| {
+            let client = core.client.clone();
+            let request = NetworkRequest::get(server.url(path));
+            tokio::spawn(async move { client.fetch_request(&request).await })
+        };
+        let first = fetch("/cancel");
+        let (_stalled, _) = server.listener.accept().await.unwrap();
+        let second = fetch("/second");
+        tokio::task::yield_now().await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+
+        let socket = server.accept(Some(b"h2")).await;
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        let (request, respond) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(request.uri().path(), "/second");
+        reply(respond, b"second");
+        tokio::spawn(async move { while connection.accept().await.is_some() {} });
+        assert_eq!(second.await.unwrap().unwrap().body, b"second");
+    });
+}
+
 struct Server {
     listener: TcpListener,
     acceptor: TlsAcceptor,
