@@ -1115,6 +1115,12 @@ fn event_target_and_window_constructors_supported() {
             const t = new EventTarget();
             results.push("inst:" + typeof t.addEventListener + ":" + typeof t.dispatchEvent);
 
+            // Node inherits EventTarget, so ShadyDOM's prefixed event methods
+            // on EventTarget.prototype are visible on elements.
+            results.push("node.proto:" + (Object.getPrototypeOf(Node.prototype) === EventTarget.prototype));
+            EventTarget.prototype.__shady_dispatchEvent = function () {};
+            results.push("el.shady:" + (typeof document.createElement("div").__shady_dispatchEvent === "function"));
+
             document.getElementById("result").setAttribute("data-eventtarget", results.join(";"));
             "##, None);
 
@@ -1127,7 +1133,7 @@ fn event_target_and_window_constructors_supported() {
         .to_string();
     assert_eq!(
         data,
-        "et:object;et.proto:true;win:true;win.proto:true;xhr:object;xhr.proto:true;et.true,true,true;win.true,true,true;node.true,true,true;xr.true,true,true;node.methods:function:function;el:object;df:object;doc:object;inst:function:function",
+        "et:object;et.proto:true;win:true;win.proto:true;xhr:object;xhr.proto:true;et.true,true,true;win.true,true,true;node.true,true,true;xr.true,true,true;node.methods:function:function;el:object;df:object;doc:object;inst:function:function;node.proto:true;el.shady:true",
         "got: {data}"
     );
 }

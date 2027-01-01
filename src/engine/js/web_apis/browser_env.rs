@@ -141,6 +141,24 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
     let event_constructor = make_event_constructor(false);
     let custom_event_constructor = make_event_constructor(true);
     let event_target_constructor = make_event_target_constructor();
+    // Node inherits EventTarget in the DOM. The polyfill patches
+    // EventTarget.prototype and expects Node instances to see those methods
+    // (e.g. `__shady_dispatchEvent` on elements).
+    let object_prototype = Rc::clone(&engine.vm().object_prototype);
+    if let Some(node_prototype) =
+        with_host(engine.vm(), |host| host.node_prototype.clone()).flatten()
+        && let Some(event_target_prototype) = event_target_constructor
+            .borrow()
+            .get("prototype")
+            .as_object()
+    {
+        event_target_prototype
+            .borrow_mut()
+            .set_prototype(Some(object_prototype));
+        node_prototype
+            .borrow_mut()
+            .set_prototype(Some(event_target_prototype));
+    }
     // Stub constructors for the remaining UI/event interfaces. YouTube
     // feature-detects `typeof window.<X> === "function"` (notably
     // `KeyboardEvent`, `MouseEvent`) before dispatching synthetic events;
