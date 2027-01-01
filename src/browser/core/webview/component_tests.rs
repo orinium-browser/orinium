@@ -62,6 +62,44 @@ fn page_loader_parses_document_sources_and_resolves_base_url() {
 }
 
 #[test]
+fn resource_pipeline_extracts_css_images_on_worker() {
+    let mut resources = ResourcePipeline::new();
+    let base = Url::parse("https://example.test/css/main.css").unwrap();
+    resources.queue_css_images(
+        r#"
+            @font-face { src: url("/fonts/scratch.woff2"); }
+            .logo { background: white url('/images/logo.svg') no-repeat center; }
+            .hero { background-image: url("../images/hero.png"); }
+            "#,
+        &base,
+    );
+    assert!(resources.pending_images.is_empty());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while resources.pending_images.len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "CSS image extraction did not finish before the timeout"
+        );
+        resources.poll_css_images();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        resources.pending_images,
+        vec![
+            (
+                "/images/logo.svg".to_string(),
+                Url::parse("https://example.test/images/logo.svg").unwrap()
+            ),
+            (
+                "../images/hero.png".to_string(),
+                Url::parse("https://example.test/images/hero.png").unwrap()
+            ),
+        ]
+    );
+}
+
+#[test]
 fn page_loader_preserves_script_document_order_and_execution_modes() {
     let (loader, _resources, _layout, _script) = parsed_loader(
         r#"<html><body>

@@ -405,13 +405,15 @@ fn computed_style_lists_winning_declarations_sorted_by_name() {
 
 #[test]
 fn collects_background_images_without_treating_fonts_as_page_images() {
-    let sources = collect_css_image_sources(
+    let stylesheet = CssParser::new(
         r#"
             @font-face { src: url("/fonts/scratch.woff2"); }
             .logo { background: white url('/images/logo.svg') no-repeat center; }
             .hero { background-image: url("../images/hero.png"); }
             "#,
-    );
+    )
+    .parse_lossy();
+    let sources = collect_css_image_sources(&stylesheet);
     assert_eq!(
         sources,
         vec![

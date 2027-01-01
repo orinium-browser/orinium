@@ -393,6 +393,7 @@ impl WebView {
 
     pub fn tick(&mut self) -> Vec<WebViewTask> {
         let mut tasks = Vec::new();
+        self.resources.poll_css_images();
         self.loader.tick_page(
             &mut self.layout,
             &mut self.resources,

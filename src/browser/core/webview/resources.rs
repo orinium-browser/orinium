@@ -2,7 +2,37 @@
 //! network fetch queues owned by the web view.
 
 use super::*;
+use crate::engine::background_worker::BackgroundWorker;
 use crate::engine::url::resolve_url;
+
+struct CssImageJob {
+    generation: u64,
+    css: String,
+    base_url: Url,
+}
+
+struct CssImageJobResult {
+    generation: u64,
+    images: Vec<(String, Url)>,
+}
+
+fn spawn_css_image_worker() -> BackgroundWorker<CssImageJob, CssImageJobResult> {
+    BackgroundWorker::new(1, |job: CssImageJob| {
+        let stylesheet = CssParser::new(&job.css).parse_lossy();
+        let images = collect_css_image_sources(&stylesheet)
+            .into_iter()
+            .filter_map(|source| {
+                resolve_url(&job.base_url, &source)
+                    .ok()
+                    .map(|url| (source, url))
+            })
+            .collect();
+        CssImageJobResult {
+            generation: job.generation,
+            images,
+        }
+    })
+}
 
 pub(super) struct ResourcePipeline {
     pub(super) pending_images: Vec<(String, Url)>,
@@ -12,6 +42,9 @@ pub(super) struct ResourcePipeline {
     pub(super) pending_image_decodes: usize,
     pub(super) decoded_image_events: Vec<String>,
     pub(super) audio: HashMap<String, Arc<[u8]>>,
+    requested_images: HashSet<String>,
+    css_image_worker: Option<BackgroundWorker<CssImageJob, CssImageJobResult>>,
+    css_image_generation: u64,
 
     pub(super) pending_js_fetches: Vec<JsFetchRequest>,
     pub(super) pending_module_fetches: Vec<JsModuleFetchRequest>,
@@ -34,6 +67,9 @@ impl ResourcePipeline {
             pending_image_decodes: 0,
             decoded_image_events: Vec::new(),
             audio: HashMap::new(),
+            requested_images: HashSet::new(),
+            css_image_worker: None,
+            css_image_generation: 0,
             pending_js_fetches: Vec::new(),
             pending_module_fetches: Vec::new(),
             pending_module_fetch_urls: HashMap::new(),
@@ -53,6 +89,8 @@ impl ResourcePipeline {
         self.images.clear();
         self.decoded_image_events.clear();
         self.audio.clear();
+        self.requested_images.clear();
+        self.css_image_generation += 1;
         self.pending_js_fetches.clear();
         self.pending_devtools_requests.clear();
         self.pending_dynamic_scripts.clear();
@@ -65,6 +103,8 @@ impl ResourcePipeline {
 
     /// Clears per-document JS resource queues when fresh HTML is loaded.
     pub(super) fn reset_document_state(&mut self) {
+        self.requested_images.clear();
+        self.css_image_generation += 1;
         self.pending_module_fetches.clear();
         self.pending_module_fetch_urls.clear();
         self.pending_js_fetches.clear();
@@ -91,24 +131,57 @@ impl ResourcePipeline {
         images: Vec<(String, Url)>,
         audio: Vec<(String, Url)>,
     ) {
+        for (source, _) in &images {
+            self.requested_images.insert(source.clone());
+        }
         self.pending_images = images;
         self.pending_audio = audio;
     }
 
+    /// Queues CSS image extraction on a background worker. Results arrive on a
+    /// later call to [`Self::poll_css_images`], so the main thread never parses
+    /// stylesheets just to discover their background images.
     pub(super) fn queue_css_images(&mut self, css: &str, base_url: &Url) {
-        for source in collect_css_image_sources(css) {
-            if self.images.contains_key(&source)
-                || self
-                    .pending_images
-                    .iter()
-                    .any(|(pending, _)| pending == &source)
-            {
-                continue;
-            }
-            if let Ok(url) = resolve_url(base_url, &source) {
-                self.pending_images.push((source, url));
+        let job = CssImageJob {
+            generation: self.css_image_generation,
+            css: css.to_string(),
+            base_url: base_url.clone(),
+        };
+        self.css_image_worker
+            .get_or_insert_with(spawn_css_image_worker)
+            .send(job);
+    }
+
+    /// Drains completed CSS image extraction jobs and queues any newly found
+    /// images for fetching.
+    pub(super) fn poll_css_images(&mut self) {
+        let mut results = Vec::new();
+        if let Some(worker) = &self.css_image_worker {
+            while let Some(result) = worker.try_receive() {
+                results.push(result);
             }
         }
+        for result in results {
+            if result.generation != self.css_image_generation {
+                continue;
+            }
+            for (source, url) in result.images {
+                self.push_pending_image(source, url);
+            }
+        }
+    }
+
+    fn push_pending_image(&mut self, source: String, url: Url) {
+        if self.images.contains_key(&source)
+            || self
+                .pending_images
+                .iter()
+                .any(|(pending, _)| pending == &source)
+            || !self.requested_images.insert(source.clone())
+        {
+            return;
+        }
+        self.pending_images.push((source, url));
     }
 
     pub(super) fn emit_initial_resources(
@@ -545,7 +618,7 @@ fn resolve_with_base(base_url: Option<&Url>, url: &str) -> Result<Url, url::Pars
     resolve_url(base, url)
 }
 
-pub(super) fn collect_css_image_sources(css: &str) -> Vec<String> {
+pub(super) fn collect_css_image_sources(stylesheet: &CssNode) -> Vec<String> {
     fn collect_value(value: &CssValue, sources: &mut Vec<String>) {
         match value {
             CssValue::Function(name, arguments) if name.eq_ignore_ascii_case("url") => {
@@ -589,8 +662,7 @@ pub(super) fn collect_css_image_sources(css: &str) -> Vec<String> {
         }
     }
 
-    let stylesheet = CssParser::new(css).parse_lossy();
     let mut sources = Vec::new();
-    visit(&stylesheet, &mut sources);
+    visit(stylesheet, &mut sources);
     sources
 }
