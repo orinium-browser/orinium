@@ -203,16 +203,239 @@ pub(crate) fn intl_plural_rules_select(_vm: &mut VM, _args: Vec<JSValue>) -> JSR
 
 pub(crate) fn intl_relative_time_constructor(
     _vm: &mut VM,
-    _args: Vec<JSValue>,
+    args: Vec<JSValue>,
 ) -> JSResult<JSValue> {
+    if let Some(this) = args.first().and_then(JSValue::as_object) {
+        let locale = match args.get(1) {
+            Some(value) if value.as_string().is_some() => value.to_string(),
+            Some(value) => value
+                .as_object()
+                .map(|locales| {
+                    let first = locales.borrow().get_index(0);
+                    if first.is_undefined() {
+                        String::new()
+                    } else {
+                        first.to_string()
+                    }
+                })
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        this.borrow_mut()
+            .set("__intl_locale".to_string(), JSValue::from_string(locale));
+        if let Some(options) = args.get(2).and_then(JSValue::as_object) {
+            this.borrow_mut().set(
+                "__intl_options".to_string(),
+                JSValue::from_object(Rc::clone(&options)),
+            );
+        }
+    }
     Ok(JSValue::undefined())
+}
+
+fn relative_time_option(args: &[JSValue], key: &str) -> Option<String> {
+    let this = args.first()?.as_object()?;
+    let options = this.borrow().get("__intl_options");
+    let value = options.as_object()?.borrow().get(key);
+    (!value.is_undefined()).then(|| value.to_string())
+}
+
+fn relative_time_locale(args: &[JSValue]) -> String {
+    args.first()
+        .and_then(JSValue::as_object)
+        .map(|this| this.borrow().get("__intl_locale").to_string())
+        .filter(|locale| !locale.is_empty())
+        .unwrap_or_else(|| "en-US".to_string())
+}
+
+fn relative_time_operands(args: &[JSValue]) -> JSResult<(f64, String)> {
+    let value = args.get(1).map(JSValue::to_number).unwrap_or(f64::NAN);
+    if !value.is_finite() {
+        return Err(JSError::RangeError(
+            "Invalid relative time value".to_string(),
+        ));
+    }
+    let unit = args
+        .get(2)
+        .map(JSValue::to_string)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    const UNITS: [&str; 8] = [
+        "year", "quarter", "month", "week", "day", "hour", "minute", "second",
+    ];
+    if !UNITS.contains(&unit.as_str()) {
+        return Err(JSError::RangeError(format!("Invalid unit: {unit}")));
+    }
+    Ok((value, unit))
+}
+
+fn relative_unit_word(unit: &str, plural: bool, style: &str, japanese: bool) -> String {
+    if japanese {
+        return match unit {
+            "year" => "\u{5e74}",
+            "quarter" => "\u{56db}\u{534a}\u{671f}",
+            "month" => "\u{304b}\u{6708}",
+            "week" => "\u{9031}\u{9593}",
+            "day" => "\u{65e5}",
+            "hour" => "\u{6642}\u{9593}",
+            "minute" => "\u{5206}",
+            "second" => "\u{79d2}",
+            other => other,
+        }
+        .to_string();
+    }
+    let base = match (unit, style) {
+        (u, "narrow") => match u {
+            "year" => "y",
+            "quarter" => "q",
+            "month" => "mo",
+            "week" => "w",
+            "day" => "d",
+            "hour" => "h",
+            "minute" => "m",
+            "second" => "s",
+            other => other,
+        }
+        .to_string(),
+        (u, "short") => match u {
+            "year" => "yr.",
+            "quarter" => "qtr.",
+            "month" => "mo.",
+            "week" => "wk.",
+            "day" => "day",
+            "hour" => "hr.",
+            "minute" => "min.",
+            "second" => "sec.",
+            other => other,
+        }
+        .to_string(),
+        _ => unit.to_string(),
+    };
+    if plural && style != "narrow" && !base.ends_with('.') {
+        format!("{base}s")
+    } else {
+        base
+    }
+}
+
+fn relative_time_parts(args: &[JSValue]) -> JSResult<Vec<(&'static str, String)>> {
+    let (value, unit) = relative_time_operands(args)?;
+    let style = relative_time_option(args, "style").unwrap_or_else(|| "long".to_string());
+    let numeric = relative_time_option(args, "numeric").unwrap_or_else(|| "always".to_string());
+    let locale = relative_time_locale(args);
+    let japanese = locale.to_ascii_lowercase().starts_with("ja");
+    let magnitude = value.abs();
+    let number = if magnitude.fract() == 0.0 {
+        format!("{}", magnitude.trunc() as i64)
+    } else {
+        format!("{magnitude}")
+    };
+    let plural = magnitude != 1.0;
+    if numeric == "auto" {
+        if japanese && unit == "day" {
+            let word = match value {
+                -1.0 => Some("\u{6628}\u{65e5}"),
+                0.0 => Some("\u{4eca}\u{65e5}"),
+                1.0 => Some("\u{660e}\u{65e5}"),
+                _ => None,
+            };
+            if let Some(word) = word {
+                return Ok(vec![("literal", word.to_string())]);
+            }
+        } else if !japanese {
+            if unit == "day" {
+                if value == -1.0 {
+                    return Ok(vec![("literal", "yesterday".to_string())]);
+                }
+                if value == 0.0 {
+                    return Ok(vec![("literal", "today".to_string())]);
+                }
+                if value == 1.0 {
+                    return Ok(vec![("literal", "tomorrow".to_string())]);
+                }
+            }
+            let word = relative_unit_word(&unit, false, &style, false);
+            if value == 0.0 {
+                return Ok(vec![("literal", format!("this {word}"))]);
+            }
+            if value == -1.0 {
+                return Ok(vec![("literal", format!("last {word}"))]);
+            }
+            if value == 1.0 {
+                return Ok(vec![("literal", format!("next {word}"))]);
+            }
+        }
+    }
+    let word = relative_unit_word(&unit, plural, &style, japanese);
+    if japanese {
+        let suffix = if value < 0.0 { "\u{524d}" } else { "\u{5f8c}" };
+        return Ok(vec![
+            ("integer", number),
+            ("literal", " ".to_string()),
+            ("unit", word),
+            ("literal", suffix.to_string()),
+        ]);
+    }
+    if value < 0.0 {
+        Ok(vec![
+            ("integer", number),
+            ("literal", " ".to_string()),
+            ("unit", word),
+            ("literal", " ago".to_string()),
+        ])
+    } else {
+        Ok(vec![
+            ("literal", "in ".to_string()),
+            ("integer", number),
+            ("literal", " ".to_string()),
+            ("unit", word),
+        ])
+    }
+}
+
+pub(crate) fn intl_relative_time_format(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let parts = relative_time_parts(&args)?;
+    Ok(JSValue::from_string(
+        parts.into_iter().map(|(_, value)| value).collect(),
+    ))
+}
+
+pub(crate) fn intl_relative_time_format_to_parts(
+    vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
+    let parts = relative_time_parts(&args)?;
+    let values = parts
+        .into_iter()
+        .map(|(kind, value)| {
+            let mut part = JSObject::new();
+            part.set("type".to_string(), JSValue::from_string(kind.to_string()));
+            part.set("value".to_string(), JSValue::from_string(value));
+            JSValue::from_object(Rc::new(RefCell::new(part)))
+        })
+        .collect();
+    Ok(vm.array_from_values(values))
 }
 
 pub(crate) fn intl_relative_time_resolved_options(
     _vm: &mut VM,
-    _args: Vec<JSValue>,
+    args: Vec<JSValue>,
 ) -> JSResult<JSValue> {
     let mut options = JSObject::new();
+    let locale = canonicalize_locale(&relative_time_locale(&args));
+    options.set("locale".to_string(), JSValue::from_string(locale));
+    options.set(
+        "style".to_string(),
+        JSValue::from_string(
+            relative_time_option(&args, "style").unwrap_or_else(|| "long".to_string()),
+        ),
+    );
+    options.set(
+        "numeric".to_string(),
+        JSValue::from_string(
+            relative_time_option(&args, "numeric").unwrap_or_else(|| "always".to_string()),
+        ),
+    );
     options.set(
         "numberingSystem".to_string(),
         JSValue::from_string("latn".to_string()),

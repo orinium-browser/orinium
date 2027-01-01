@@ -31,12 +31,18 @@ pub fn hit_custom_node<'a>(path: &'a HitPath<'a>) -> Option<&'a Arc<dyn CustomNo
     })
 }
 
-/// Returns the innermost DOM node id on a hit path, if any.
+/// Returns the innermost element DOM id on a hit path, if any.
 ///
 /// The hit path is ordered child→parent, so the first node carrying a
-/// [`InfoNode::dom_id`] is the deepest DOM-backed element under the pointer.
+/// [`InfoNode::dom_id`] is usually the deepest DOM-backed node under the
+/// pointer. Text runs carry text-node ids for layout mapping, but browser
+/// pointer events target their containing element, so skip those ids here.
 pub fn hit_dom_id(path: &HitPath<'_>) -> Option<u32> {
-    path.iter().find_map(|hit| hit.info.dom_id)
+    path.iter().find_map(|hit| {
+        (!matches!(hit.info.kind, NodeKind::Text { .. }))
+            .then_some(hit.info.dom_id)
+            .flatten()
+    })
 }
 
 /// Returns the root-to-target DOM node id path for the hit, if any.
@@ -1281,6 +1287,35 @@ mod tests {
 
         let path = hit_test(&layout, &info, 15.0, 15.0);
         assert_eq!(hit_dom_id(&path), Some(42));
+    }
+
+    #[test]
+    fn hit_dom_id_promotes_text_hits_to_the_containing_element() {
+        let text_layout = LayoutNode::new(ui_layout::Style::default());
+        let element_layout = LayoutNode::new(ui_layout::Style::default());
+        let text_info = InfoNode {
+            kind: NodeKind::Text {
+                text: "click".to_string(),
+                style: TextStyle::default(),
+                flow_style: TextFlowStyle::default(),
+                text_id: 0,
+            },
+            children: Vec::new(),
+            dom_id: Some(42),
+        };
+        let element_info = container_info(false, Some(7));
+        let path = vec![
+            HitItem {
+                layout: &text_layout,
+                info: &text_info,
+            },
+            HitItem {
+                layout: &element_layout,
+                info: &element_info,
+            },
+        ];
+
+        assert_eq!(hit_dom_id(&path), Some(7));
     }
 
     #[test]

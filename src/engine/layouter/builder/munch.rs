@@ -45,10 +45,11 @@ macro_rules! munch {
         if $it.is_empty() {
             Err(ParseError::MissingArgument)
         } else {
-            let $ident: Vec<$inner> = std::iter::from_fn(|| $it.next())
-                .map(|group| <$inner as ArgResolver>::resolve($name, $tfs, group))
-                .collect::<Option<Vec<$inner>>>()
-                .ok_or(ParseError::InvalidValue)?;
+            let mut $ident: Vec<$inner> = Vec::new();
+            while let Some(group) = $it.next() {
+                $ident.push(<$inner as ArgResolver>::resolve($name, $tfs, group)
+                    .ok_or(ParseError::InvalidValue)?);
+            }
             munch!([$it, $name, $tfs] [] [plain $body])
         }
     };

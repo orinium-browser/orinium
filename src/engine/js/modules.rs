@@ -192,9 +192,9 @@ impl JsRuntime {
             return key;
         }
         let id = with_host_mut(self.engine.vm(), |host| {
-            host.next_fetch_id += 1;
-            let id = host.next_fetch_id;
-            host.fetch_requests.push(JsFetchRequest {
+            host.fetch.next_id += 1;
+            let id = host.fetch.next_id;
+            host.fetch.requests.push(JsFetchRequest {
                 id,
                 url: url.to_string(),
                 method: "GET".into(),
@@ -459,10 +459,11 @@ impl JsRuntime {
             }
             let other = other.borrow();
             for name in other.keys() {
-                if name != "default" && !exports.has_own_property(&name) {
-                    if let Some(property) = other.get_property_descriptor(&name) {
-                        exports.define_property(name, property);
-                    }
+                if name != "default"
+                    && !exports.has_own_property(&name)
+                    && let Some(property) = other.get_property_descriptor(&name)
+                {
+                    exports.define_property(name, property);
                 }
             }
         }

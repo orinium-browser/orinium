@@ -58,12 +58,16 @@ class YtCard extends HTMLElement {
     // nested `<yt-badge>` does not exist before this insertion.
     const box = document.createElement("div");
     box.setAttribute("class", "card");
-    box.innerHTML =
-      "<span class='title'></span>" +
-      "<span class='meta'>Channel " + this.getAttribute("data-index") + "</span>" +
-      "<yt-badge></yt-badge>";
-    const title = box.querySelector(".title");
+    const title = document.createElement("span");
+    title.setAttribute("class", "title");
     title.textContent = this.getAttribute("data-title") || "untitled";
+    const meta = document.createElement("span");
+    meta.setAttribute("class", "meta");
+    meta.textContent = "Channel " + (this.getAttribute("data-index") || "");
+    const badge = document.createElement("yt-badge");
+    box.appendChild(title);
+    box.appendChild(meta);
+    box.appendChild(badge);
     this.appendChild(box);
   }
   disconnectedCallback() {

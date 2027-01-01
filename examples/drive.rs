@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use url::Url;
 
-use orinium_browser::browser::core::resource_loader::DataURI;
+use orinium_browser::browser::core::resource_loader::{BrowserResponse, DataURI};
 use orinium_browser::browser::core::webview::{
     ClassicScript, FetchKind, JsPolicy, WebView, WebViewTask,
 };
@@ -383,6 +383,7 @@ impl Probe {
             FetchKind::Iframe { .. } => "iframe",
             FetchKind::CssImport { .. } => "css-import",
             FetchKind::JsModule { .. } => "js-module",
+            FetchKind::WorkerScript { .. } => "worker-script",
         };
         self.bump(label);
 
@@ -524,6 +525,18 @@ impl Probe {
                     Err(e) => self.wv.on_module_fetch_failed(request_id, e.to_string()),
                 }
             }
+            kind @ FetchKind::WorkerScript { .. } => {
+                if let Some(r) = fetch_ok(&self.core, &url) {
+                    let response = BrowserResponse {
+                        url: r.url,
+                        status: r.status,
+                        status_text: r.reason_phrase,
+                        body: r.body,
+                        headers: r.headers,
+                    };
+                    self.wv.on_resource_fetched(kind, &response, &url);
+                }
+            }
         }
     }
 
@@ -586,7 +599,7 @@ impl Probe {
         let mut inline = 0;
         let mut external = 0;
         let mut modules = 0;
-        for script in &self.wv.classic_scripts {
+        for script in self.wv.classic_scripts() {
             match script {
                 ClassicScript::Inline(_) => inline += 1,
                 ClassicScript::External { .. } => external += 1,
@@ -643,7 +656,7 @@ impl Probe {
 /// Sends a probe-owned script to the JS thread, keeping the pending-task
 /// bookkeeping in sync.
 fn send_probe_script(wv: &mut WebView, source: &str) {
-    let sent = if let Some(processor) = wv.js_processor.as_ref() {
+    let sent = if let Some(processor) = wv.js_processor() {
         processor.send(JsTask::RunScript {
             source: source.to_string(),
             label: None,
@@ -653,7 +666,7 @@ fn send_probe_script(wv: &mut WebView, source: &str) {
         false
     };
     if sent {
-        wv.pending_js_tasks += 1;
+        wv.add_pending_js_task();
     }
 }
 
@@ -849,7 +862,7 @@ fn drive(target: Url) {
                 probe.dom_version(),
                 probe.dom_commits,
                 probe.scripts.len(),
-                probe.wv.pending_js_tasks,
+                probe.wv.pending_js_tasks(),
             );
         }
 

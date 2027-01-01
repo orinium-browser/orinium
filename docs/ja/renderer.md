@@ -1,134 +1,130 @@
 # platform::renderer
 
-### 起動フロー (Startup)
-1. プロセス起動
-   - コマンドラインまたはプロセスマネージャによりrendererが起動（`GpuRenderer::new()`）
+`platform::renderer` は、`Vec<DrawCommand>` を GPU で描く層です。
+この文書は GPU バックエンドと `DrawSink` の実装を説明します。
+ウィンドウイベントの流れは [render-process-flow.md](./render-process-flow.md)、
+ページから描画命令を作るまでの流れは [rendering-pipeline.md](./rendering-pipeline.md) を参照してください。
 
-2. 初期コンフィグ読み込み
-   - 設定（`RendererConfig` 構造体）を読み込み。必須フィールド例: width, height, backend, enable_vsync, memory_limits。
-   - 設定検証: 異常値があれば起動失敗（致命的エラー）。メインにエラーを返す場合は起動ハンドシェイク中に通知。
+## 1. モジュール構成
 
-3. ログ／メトリクス初期化
-   - 構造化ログ（JSON など）を初期化。
-   - メトリクス収集パイプライン（フレームタイム、メモリ、GPU 使用率）を登録。
+| ファイル                | 役割                                                                  |
+| ----------------------- | --------------------------------------------------------------------- |
+| `draw_sink.rs`          | 描画結果の受け取り先を定める `DrawSink` トレイトと `DrawError`        |
+| `gpu.rs`                | `wgpu` を使う `GpuRenderer`。`DrawSink` の既定実装                    |
+| `mesh.rs`               | `DrawCommand` を頂点・テキスト節・画像に変換する `MeshBuilder`        |
+| `image.rs`              | 画像テクスチャの準備と描画を行う `ImageRenderer`                      |
+| `text/text_renderer.rs` | テキストのレイアウト、グリフのラスタライズ、描画                      |
+| `text/atlas.rs`         | グリフキャッシュ（`GlyphAtlas`）                                      |
+| `text/global_font.rs`   | フォントシステムと追加フォントの読み込み                              |
+| `text_cache.rs`         | テキスト計測とレイアウトのキャッシュ                                  |
+| `text_measurer.rs`      | `engine::bridge::text::TextMeasurer` の実装（`PlatformTextMeasurer`） |
+| `shader/*.wgsl`         | 図形、テキスト、画像用の WGSL シェーダ                                |
 
-4. GPU バックエンド初期化
-   - 指定された backend を選択して GPU コンテキストを初期化（物理デバイス選択、スワップチェーン／表面の作成、コマンドプールの作成など）。
-   - 失敗時: 起動を中止してメインへ詳細を返す（`RenderError::GpuInit`）。
+## 2. 起動と初期化
 
-5. IPC エンドポイント作成（リスン）
-   - OS ネイティブの名前付きパイプ（Windows）や Unix ドメインソケット／TCP を作成して待ち受ける。
-   - 非同期リスナを起動し、メインプロセスからの接続を受け入れる準備をする。
+`GpuRenderer` の起動方法は 2 通りあります。
 
-出力: GPU コンテキスト確立済み、IPC 待受中の状態。
+- `GpuRenderer::new(window, font_path)`: OS ウィンドウに結び付けた描画に使います。
+  ウィンドウの `Arc<Window>` から `wgpu::Surface` を作ります。
+- `GpuRenderer::offscreen(width, height)`: ウィンドウを持たない描画に使います。
+  ヘッドレス比較用の `snapshot()` はこの経路で使います。
 
-### ハンドシェイク／認証フロー (Handshake & Auth)
+起動時は次の順で初期化します。
 
-1. メインプロセス接続開始
-   - メインからソケット接続、または既に親が渡したハンドルで通信チャネルが確立される。
+1. `wgpu::Instance` と `Surface` を作ります。
+2. GPU アダプタとデバイス、キューを取得します。
+3. Surface のフォーマットとサイズを決め、設定します。
+4. 図形用のメインパイプラインを作ります。
+5. `MeshBuilder`、画像用の `ImageRenderer`、必要なら `TextRenderer` を用意します。
 
-2. バージョン／能力交換
-   - 互いにメッセージを送り合い、プロトコルバージョン、サポートする機能（ex. 拡張シェーダ、capture_frame）、メッセージ圧縮方式を通知。
-   - メッセージ例: `HandshakeRequest { version: 1, features: [...] }` / `HandshakeResponse { accepted: true, renderer_version: "x.y" }`。
+バックエンドは環境変数 `ORINIUM_WGPU_BACKEND` で選べます（`gl`, `vulkan`, `metal`, `dx12`, `primary`）。
+指定が無い場合は環境に合わせて選びます。たとえば WSLg と Wayland の組み合わせでは GL を優先します。
 
-3. 認証（オプションだが推奨）
-   - 起動引数で渡されたトークンやプロセス間署名を検証して、通信を許可する。
-   - 失敗: 接続を切断しログを出す。
+## 3. DrawSink の契約
 
-4. 初期状態同期
-   - メインから初期描画状態（最初の DrawList/シーンツリー）、必要なリソースリスト（テクスチャ、フォント）を受け取る。
+`browser` 層は `GpuRenderer` を直接知りません。
+`DrawSink` トレイトを通して描画命令を渡します。
 
-成功後: Renderer は main のコマンド受信ループに入る準備ができている。
+```rust
+pub trait DrawSink {
+    fn upload(&mut self, commands: &[DrawCommand]);
+    fn present(&mut self) -> Result<(), DrawError>;
+    fn resize(&mut self, size: (u32, u32));
+    fn set_scale_factor(&mut self, scale_factor: f64);
+}
+```
 
-### 初期リソースロードフロー (Initial Resource Load)
+- `upload` は受け取った命令を記録し、次のフレームの準備をします。提示はしません。
+- `present` は記録した内容を描画して画面に出します。
+- `resize` と `set_scale_factor` は表示領域と表示倍率の変更を伝えます。
+- 失敗は `DrawError::Surface` または `DrawError::Rejected` で表します。
 
-1. リソース受領
-   - メインから `ResourceRequest` 一覧を受け取り、優先度（表示に必須かどうか）を付ける。
+`upload` と `present` が分かれているため、ウィンドウを持たない記録用の sink や offscreen の sink も作れます。
+既定の実装は `GpuRenderer` で、`platform::system::App` がウィンドウごとに 1 つ保持します。
 
-2. 非同期読み込みワーカーに委譲
-   - ファイル I/O、デコード（PNG/JPEG/フォントデコーディングなど）はワーカーで実行。
-   - 読み込み完了時にメインへ `ResourceLoaded(id)` を返すか、内部で即時アップロードする。
+## 4. 命令から描画までの流れ
 
-3. GPU アップロード
-   - データが GPU に転送可能な形になったら遅延アップロードキューへ push。
-   - アップロードは GPU 提出タイミングで実行して競合を避ける。
+```
+DrawCommand の列
+  │  DrawSink::upload
+  ▼
+GpuRenderer::parse_draw_commands
+  ├─ MeshBuilder::build
+  │    ├─ PushTransform / PushClip を積み重ねる
+  │    ├─ Fill を頂点（三角形）へ変換
+  │    ├─ DrawText をテキスト節へ変換
+  │    └─ 画像を含む塗りを画像項目へ変換
+  ├─ 頂点バッファを更新
+  ├─ ImageRenderer::prepare で画像テクスチャを準備
+  └─ TextRenderer::queue でテキスト節を登録
+       │
+       ▼
+DrawSink::present
+  └─ GpuRenderer::render
+       ├─ Surface からフレームを取得
+       └─ render_view
+            ├─ メインパイプラインで図形を描く
+            ├─ 画像項目を順に描く
+            └─ テキスト節を順に描く
+                 │
+                 ▼
+             画面に表示
+```
 
-4. フォールバック
-   - 読み込み失敗時はプレースホルダ（単色テクスチャなど）を用意し、`ResourceError` をメインへ通知する。
+`MeshBuilder` は `DrawItem` の列も作ります。
+`DrawItem` は図形、テキスト、画像の描画順を保つため、`render_view` はこの順序で描きます。
 
+## 5. 図形とクリップ
 
-### メインコマンド受信ループ（メッセージ処理ループ）
+- 座標変換は `PushTransform` / `PopTransform` で積み重ねます。
+- クリップは `PushClip` / `PopClip` で積み重ねます。
+- 塗りはパスを三角形に分割し、単色またはグラデーションの色を頂点に載せます。
+- クリップは画面矩形と交差させ、はみ出した頂点を切り取ります。
+- `DrawCommand::SystemUi` は現在描画していません。
 
-1. 受信スレッド / async ループ
-   - IPC 受信は非同期で行い、受け取った `RenderCommand` を受信キューに入れる。
-   - 重い処理（デコード、フォント生成）はワーカーへ投げる。
+## 6. テキスト
 
-2. コマンドの優先順位付け
-   - タイムクリティカルなコマンド（Resize, Draw）は優先度高。
-   - バッチング: 同一フレーム内の複数 Draw コマンドは合成して効率的に処理。
+- `PlatformTextMeasurer` はレイアウト中の文字幅と高さを測ります。
+- `TextRenderer` はテキスト節ごとにフォントと整形結果をキャッシュします。
+- グリフは `GlyphAtlas` にラスタライズしてアップロードします。
+- グラデーション付きのテキストや、画面外のテキストは必要に応じてカリングします。
+- フォントシステムは `text/global_font.rs` で共有します。
 
-3. コマンド適用
-   - 受信キューから取り出し、内部状態（シーングラフ、レイヤー状態）へ反映。
-   - 必要に応じてリソース参照を解決（存在しない場合は `ResourceRequest` をメインへ要求するか placeholder を使う）。
+## 7. 画像
 
-4. フレーム生成トリガ
-   - 受け取ったコマンドによりフレーム生成が要求されたら（明示的な `Draw`、または `VSync` トリガ）、`render_frame` を呼ぶ。
-   - VSync/Timer による定期更新がある場合はそれでもトリガが発生する。
+- `ImageRenderer` は画像項目ごとにテクスチャとバインドグループを用意します。
+- `ImageRenderer::prepare` がテクスチャの作成とアップロードを行います。
+- `draw_at` が対応する画像項目を描画します。
 
-### フレーム生成（render_frame）フロー — 各ステージ詳細
+## 8. ヘッドレス描画
 
-前提: このフローは 1 フレーム分の同期経路であり、GPU への提出（submit）が行われるまでを扱う。
+`GpuRenderer::offscreen` が作ったレンダラは `snapshot(commands)` を呼べます。
+`snapshot` はオフスクリーンのテクスチャへ描き、ピクセルを読み戻して `RgbaImage` を返します。
+Chrome との差分比較はこの経路を使います。手順は [site-compatibility.md](./site-compatibility.md) を参照してください。
 
-1. コマンド整理（Command Flattening）
-   - 現在の状態から当フレームで描画すべき DrawList を確定。
-   - レイヤー単位で変更検出（dirty flag）を使い、不要な再描画を回避。
+## 9. 関連ドキュメント
 
-2. ワールド→スクリーン変換（Coordinate/Clip）
-   - 各 DrawCommand の座標系をスクリーン空間へ変換。
-   - クリッピング領域を計算、オクルージョン（簡易）を実施して描画負荷を低減。
-
-3. プリパス（CPU サイド準備）
-   - 頂点バッファ／インデックスバッファの生成、ユニフォームデータ組み立て。
-   - テクスチャが未アップロードならアップロードキューへ登録。
-
-4. バッチ化・ソート
-   - シェーダ／ブレンドモード／テクスチャで DrawCall をソートしてバッチ化し、状態変更回数を削減。
-
-5. GPU コマンド生成
-   - GPU コマンドバッファを生成し、必須のパイプライン・バインディング・描画コマンドを記述。
-
-6. GPU 提出（submit）
-   - コマンドバッファを GPU に送信し、必要ならフェンスを張る。
-   - 非同期経路を採る場合、CPU はすぐ次の処理へ戻るが、リソースの lifetime 管理は注意する。
-
-7. プレゼンテーション
-   - スワップチェーン／表面に対して present を呼ぶ（vsync 有効時は垂直同期に従う）。
-   - 成功したら `RenderEvent::FramePresented` を生成してメインへ通知する場合がある。
-
-8. ポスト処理（必要なら）
-   - フレームキャプチャを要求されていたら同期的にピクセルを読み取り `CapturedFrame` を返す。
-   - GPU メモリ使用量の更新やガベージ回収トリガを検査。
-
-成功指標: フレーム生成完了（GPU へ submit した）、または明示的なエラーをメインへ返送。
-
-### リソース管理フロー（Resource lifecycle）
-
-1. リソース識別
-   - 各リソースは一意 ID（例: `Uuid`）で管理。
-   - 参照カウント＋世代番号で古いハンドルを無効化。
-
-2. ライフサイクル: Request → Load → Upload → Use → Evict
-   - Request: メインから `LoadResource(id, kind, data/url)` を受信。
-   - Load: ワーカーでデコード／最適化（mipmap 生成等）。
-   - Upload: GPU アップロードキューで GPU に転送。
-   - Use: DrawCommand で使用。
-   - Evict: LRU・閾値オーバー・明示的 `UnloadResource` により GPU/CPU から解放。
-
-3. アロケーションポリシー
-   - GPU メモリ予算を config により設定。超過時は低優先度リソースから解放。
-   - 重要リソース（UI の主要テクスチャ等）は手動でピン留め可能。
-
-4. エラーとフォールバック
-   - アップロード失敗やデコード失敗は `RenderEvent::Error(Resource(...))` を生成し、placeholder を使用。
-
-Generated by chatGPT-5
+- [render-process-flow.md](./render-process-flow.md): イベントループと再描画の流れ
+- [rendering-pipeline.md](./rendering-pipeline.md): ページ読み込みから描画命令生成まで
+- [architecture.md](./architecture.md): 層の構成と依存方向
+- [components.md](./components.md): `engine::ui` のカスタムコンポーネント

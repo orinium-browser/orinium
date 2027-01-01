@@ -19,6 +19,14 @@ pub(crate) fn install_url_apis(engine: &mut pixi_byte::JSEngine) {
     for name in ["toString", "toJSON"] {
         prototype.set(name.into(), JSValue::from_native_function(url_to_string));
     }
+    url_constructor_object.set(
+        "createObjectURL".to_string(),
+        JSValue::from_native_function(create_object_url),
+    );
+    url_constructor_object.set(
+        "revokeObjectURL".to_string(),
+        JSValue::from_native_function(revoke_object_url),
+    );
     url_constructor_object.define_property(
         "prototype".into(),
         Property::read_only(JSValue::from_object(Rc::new(RefCell::new(prototype)))),
@@ -43,6 +51,29 @@ pub(crate) fn install_url_apis(engine: &mut pixi_byte::JSEngine) {
         "URLSearchParams".to_string(),
         JSValue::from_object(Rc::new(RefCell::new(params_constructor_object))),
     );
+}
+
+/// `URL.createObjectURL(blob)` — registers the blob and returns a `blob:` URL
+/// carrying the document's origin.
+fn create_object_url(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let Some((data, mime)) = args.get(1).and_then(super::file::blob_snapshot) else {
+        return Err(JSError::TypeError(
+            "URL.createObjectURL: argument must be a Blob".to_string(),
+        ));
+    };
+    let origin =
+        crate::engine::js::common::runtime_origin(vm).unwrap_or_else(|| "null".to_string());
+    let url = super::blob_url::create_blob_url(&origin, data, mime);
+    Ok(JSValue::from_string(url))
+}
+
+/// `URL.revokeObjectURL(url)` — drops the blob URL entry. Malformed or
+/// unknown URLs are ignored.
+fn revoke_object_url(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    if let Some(value) = args.get(1) {
+        super::blob_url::revoke_blob_url(&value.to_string());
+    }
+    Ok(JSValue::undefined())
 }
 
 fn url_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {

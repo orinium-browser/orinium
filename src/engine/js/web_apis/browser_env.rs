@@ -6,7 +6,8 @@ use crate::engine::js::web_apis::console::{
     intl_date_time_format_resolved_options, intl_date_time_format_to_parts,
     intl_get_canonical_locales, intl_locale_constructor, intl_number_format_constructor,
     intl_number_format_format, intl_plural_rules_constructor, intl_plural_rules_select,
-    intl_relative_time_constructor, intl_relative_time_resolved_options, make_intl_constructor,
+    intl_relative_time_constructor, intl_relative_time_format, intl_relative_time_format_to_parts,
+    intl_relative_time_resolved_options, make_intl_constructor,
 };
 use crate::engine::js::web_apis::dom::document::{
     add_document_event_listener, remove_document_event_listener,
@@ -221,7 +222,11 @@ pub(crate) fn install_browser_environment(engine: &mut pixi_byte::JSEngine) {
         "RelativeTimeFormat".to_string(),
         make_intl_constructor(
             intl_relative_time_constructor,
-            &[("resolvedOptions", intl_relative_time_resolved_options)],
+            &[
+                ("format", intl_relative_time_format),
+                ("formatToParts", intl_relative_time_format_to_parts),
+                ("resolvedOptions", intl_relative_time_resolved_options),
+            ],
         ),
     );
     intl.set(
@@ -470,8 +475,11 @@ pub(crate) fn match_media(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> 
     Ok(JSValue::from_object(query_rc))
 }
 
-pub(crate) fn media_query_add_event_listener(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let Some(this) = args.get(0).and_then(JSValue::as_object) else {
+pub(crate) fn media_query_add_event_listener(
+    _vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
+    let Some(this) = args.first().and_then(JSValue::as_object) else {
         return Ok(JSValue::undefined());
     };
     let event_type = args.get(1).map(|v| v.to_string()).unwrap_or_default();
@@ -502,7 +510,7 @@ pub(crate) fn media_query_remove_event_listener(
     _vm: &mut VM,
     args: Vec<JSValue>,
 ) -> JSResult<JSValue> {
-    let Some(this) = args.get(0).and_then(JSValue::as_object) else {
+    let Some(this) = args.first().and_then(JSValue::as_object) else {
         return Ok(JSValue::undefined());
     };
     let event_type = args.get(1).map(|v| v.to_string()).unwrap_or_default();
@@ -531,7 +539,7 @@ pub(crate) fn media_query_remove_event_listener(
 
 pub(crate) fn media_query_add_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let cb = args.get(1).cloned().unwrap_or(JSValue::undefined());
-    let this = args.get(0).cloned().unwrap_or(JSValue::undefined());
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
     let add = if let Some(obj) = this.as_object() {
         obj.borrow().get("addEventListener")
     } else {
@@ -540,7 +548,7 @@ pub(crate) fn media_query_add_listener(vm: &mut VM, args: Vec<JSValue>) -> JSRes
     if let Some(f) = add.as_object() {
         let _ = vm.call(
             JSValue::from_object(f),
-            this.clone(),
+            this,
             vec![JSValue::from_string("change".to_string()), cb],
         );
     }
@@ -549,7 +557,7 @@ pub(crate) fn media_query_add_listener(vm: &mut VM, args: Vec<JSValue>) -> JSRes
 
 pub(crate) fn media_query_remove_listener(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let cb = args.get(1).cloned().unwrap_or(JSValue::undefined());
-    let this = args.get(0).cloned().unwrap_or(JSValue::undefined());
+    let this = args.first().cloned().unwrap_or(JSValue::undefined());
     let rem = if let Some(obj) = this.as_object() {
         obj.borrow().get("removeEventListener")
     } else {
@@ -558,7 +566,7 @@ pub(crate) fn media_query_remove_listener(vm: &mut VM, args: Vec<JSValue>) -> JS
     if let Some(f) = rem.as_object() {
         let _ = vm.call(
             JSValue::from_object(f),
-            this.clone(),
+            this,
             vec![JSValue::from_string("change".to_string()), cb],
         );
     }
@@ -583,10 +591,10 @@ fn request_animation_frame(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue>
         return Ok(JSValue::from_number(0.0));
     };
     let Some(id) = with_host_mut(vm, |host| {
-        host.next_timer_id += 1;
-        let id = host.next_timer_id;
+        host.timers.next_id += 1;
+        let id = host.timers.next_id;
         let timestamp = host.time_origin.elapsed().as_secs_f64() * 1_000.0;
-        host.timers.push(JsTimer {
+        host.timers.entries.push(JsTimer {
             id,
             callback,
             arguments: vec![JSValue::from_number(timestamp)],

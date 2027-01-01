@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 
 use serde_json::{Value, json};
 
-use crate::engine::css::values::CssValue;
+use crate::engine::css::values::SeparatedCssValues;
 use crate::engine::html::HtmlNodeType;
 use crate::engine::layouter::css_resolver::{MediaEnvironment, RuleSet};
 use crate::engine::layouter::dom_snapshot::NodeId;
@@ -44,7 +44,7 @@ impl DomIdRegistry {
 
     /// Returns the id previously assigned to `node`, assigning a fresh one
     /// if this is its first visit.
-    fn intern(&mut self, node: &NodeRef<HtmlNodeType>) -> u64 {
+    pub(super) fn intern(&mut self, node: &NodeRef<HtmlNodeType>) -> u64 {
         let address = Rc::as_ptr(node) as usize;
         if let Some(&id) = self.ids.get(&address) {
             return id;
@@ -147,7 +147,8 @@ fn style_inspection_target(
     dom_id: u64,
 ) -> Result<(NodeId, Option<String>), String> {
     let info = webview
-        .docment_info
+        .loader
+        .document_info
         .as_ref()
         .ok_or_else(|| "no document".to_string())?;
     let node = webview
@@ -158,6 +159,7 @@ fn style_inspection_target(
     let address = Rc::as_ptr(&node) as usize;
 
     let cache = webview
+        .layout
         .snapshot_cache
         .as_ref()
         .ok_or_else(|| "no layout snapshot yet".to_string())?;
@@ -166,6 +168,7 @@ fn style_inspection_target(
     }
 
     let node_id = webview
+        .layout
         .layout_dom_refs
         .iter()
         .position(|weak| {
@@ -184,16 +187,21 @@ fn style_inspection_target(
 
 /// One style-inspection answer: every matched rule plus the computed map of
 /// winning properties.
-type StyleInspection = (Vec<MatchedRule>, Vec<(String, CssValue)>);
+type StyleInspection = (Vec<MatchedRule>, Vec<(String, SeparatedCssValues)>);
 
 /// Replays the cascade for `dom_id`: every matched rule plus the computed
 /// (winning) property map.
 fn inspect_styles(webview: &WebView, dom_id: u64) -> Result<StyleInspection, String> {
     let (node_id, inline_style) = style_inspection_target(webview, dom_id)?;
-    let cache = webview.snapshot_cache.as_ref().expect("checked above");
+    let cache = webview
+        .layout
+        .snapshot_cache
+        .as_ref()
+        .expect("checked above");
 
-    let media_environment = MediaEnvironment::new(webview.viewport, webview.system_color_scheme);
-    let rule_set = RuleSet::from_declarations(&webview.resolved_styles, &media_environment);
+    let media_environment =
+        MediaEnvironment::new(webview.layout.viewport, webview.layout.system_color_scheme);
+    let rule_set = RuleSet::from_declarations(&webview.layout.resolved_styles, &media_environment);
     let rules = collect_matched_rules(&cache.snapshot, node_id, &rule_set, inline_style.as_deref());
 
     // Computed view: the applied declaration per property. Custom property
@@ -278,18 +286,27 @@ fn find_layout_target<'a>(
 fn layout_target(webview: &mut WebView, dom_id: u64) -> Result<(NodeId, LayoutTarget<'_>), String> {
     let (node_id, _) = style_inspection_target(webview, dom_id)?;
     let (layout, _) = webview
+        .layout
         .layout_and_info
         .as_mut()
         .ok_or_else(|| "no layout yet".to_string())?;
     if matches!(layout.layout_box, ui_layout::LayoutBox::None) {
         for _ in 0..3 {
-            ui_layout::LayoutEngine::layout(layout, webview.viewport.0, webview.viewport.1);
+            ui_layout::LayoutEngine::layout(
+                layout,
+                webview.layout.viewport.0,
+                webview.layout.viewport.1,
+            );
             if !crate::engine::layouter::constrain_auto_grid_track_items(layout) {
                 break;
             }
         }
     }
-    let (layout, info) = webview.layout_and_info.as_ref().expect("borrowed above");
+    let (layout, info) = webview
+        .layout
+        .layout_and_info
+        .as_ref()
+        .expect("borrowed above");
     find_layout_target(layout, info, node_id, (0.0, 0.0))
         .map(|target| (node_id, target))
         .ok_or_else(|| format!("domId {dom_id} has no layout box"))
@@ -419,8 +436,8 @@ pub(super) fn handle(webview: &mut WebView, method: &str, params: &str) -> Resul
                 "enabled": webview.js_trace_enabled,
                 "total": webview.js_trace_total,
                 "dropped": webview.js_trace_dropped,
-                "pendingTasks": webview.pending_js_tasks,
-                "timerInFlight": webview.in_flight_timer_version.is_some(),
+                "pendingTasks": webview.script.pending_tasks(),
+                "timerInFlight": webview.script.timer_in_flight(),
                 "active": webview
                     .js_trace_active
                     .iter()
@@ -435,8 +452,8 @@ pub(super) fn handle(webview: &mut WebView, method: &str, params: &str) -> Resul
         }
         "getActiveScripts" => {
             return Ok(json!({
-                "pendingTasks": webview.pending_js_tasks,
-                "timerInFlight": webview.in_flight_timer_version.is_some(),
+                "pendingTasks": webview.script.pending_tasks(),
+                "timerInFlight": webview.script.timer_in_flight(),
                 "active": webview
                     .js_trace_active
                     .iter()
@@ -457,10 +474,25 @@ pub(super) fn handle(webview: &mut WebView, method: &str, params: &str) -> Resul
             webview.clear_js_trace();
             return Ok(json!({ "enabled": webview.js_trace_enabled }));
         }
+        "selectElement" => {
+            let parsed: Value = serde_json::from_str(params).map_err(|e| e.to_string())?;
+            let dom_id = parsed
+                .get("domId")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "params must include a numeric domId".to_string())?;
+            // Verify the node exists.
+            webview
+                .inspector_ids
+                .borrow()
+                .node(dom_id)
+                .ok_or_else(|| format!("unknown domId: {dom_id}"))?;
+            webview.selected_dom_id = Some(dom_id);
+            return Ok(json!({ "ok": true }));
+        }
         _ => {}
     }
 
-    let Some(info) = webview.docment_info.as_ref() else {
+    let Some(info) = webview.loader.document_info.as_ref() else {
         return Err("no document".to_string());
     };
     match method {
@@ -471,13 +503,16 @@ pub(super) fn handle(webview: &mut WebView, method: &str, params: &str) -> Resul
             // lets the frontend detect cross-document navigation even when the
             // version counters happen to coincide.
             "domVersion": info.dom.version(),
-            "layoutVersion": webview.layout_applied_version,
+            "layoutVersion": webview.layout.layout_applied_version,
             "url": info.document_url.to_string(),
+            // Context-menu inspection is a one-shot selection request. Keeping
+            // this value sticky makes the frontend's polling loop reselect the
+            // inspected node after every manual selection in the tree.
+            "selectedDomId": webview.selected_dom_id.take(),
         })),
         "getDocument" => {
             let root = Rc::clone(&info.dom.root);
             let mut registry = webview.inspector_ids.borrow_mut();
-            registry.clear();
             Ok(registry.serialize_subtree(&root))
         }
         "getAttributes" => {

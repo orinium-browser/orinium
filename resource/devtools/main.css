@@ -256,7 +256,9 @@ main {
     max-height: 24vh;
     overflow: auto;
     padding: 6px 8px;
-    font: 12px Consolas, monospace;
+    font:
+        12px Consolas,
+        monospace;
 }
 
 .trace-active-empty {

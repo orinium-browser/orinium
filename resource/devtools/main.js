@@ -37,6 +37,8 @@
   var tree = null;
   var expanded = {};
   var selectedId = null;
+  var parentMapCache = null;
+  var cachedTree = null;
   var domVersion = null;
   var layoutVersion = null;
 
@@ -84,6 +86,35 @@
       node.children &&
       node.children.length
     );
+  }
+
+  // Build a map from child id to parent node by traversing the tree.
+  function buildParentMap(node, parentMap) {
+    if (!node) return;
+    if (node.children) {
+      for (var i = 0; i < node.children.length; i += 1) {
+        var child = node.children[i];
+        parentMap[child.id] = node;
+        buildParentMap(child, parentMap);
+      }
+    }
+  }
+
+  // Expand every ancestor of `domId` so the selected node becomes visible.
+  // The parent map is rebuilt only when the tree is replaced, so repeated
+  // calls do not traverse the whole DOM tree again.
+  function expandAncestors(domId) {
+    if (!tree) return;
+    if (cachedTree !== tree) {
+        parentMapCache = {};
+        buildParentMap(tree, parentMapCache);
+        cachedTree = tree;
+    }
+    var node = parentMapCache[domId];
+    while (node) {
+      expanded[node.id] = true;
+      node = parentMapCache[node.id];
+    }
   }
 
   function describe(node) {
@@ -530,6 +561,35 @@
     call("getVersion")
       .then(function (data) {
         setStatus("connected");
+
+        // A context-menu "Inspect" on the page sets selectedDomId. Select the
+        // element in the tree pane even when the DOM version hasn't changed.
+        // Check this before navigated/domChanged early returns so the
+        // selection is applied even if the tree is being refreshed.
+        var selectedDomId = data.selectedDomId;
+        if (selectedDomId !== null && selectedDomId !== selectedId) {
+          if (tree === null) {
+            // The tree hasn't been loaded yet: fetch it so we can locate the
+            // selected element on the next poll.
+            return refresh();
+          }
+          var node = findById(tree, selectedDomId);
+          if (node) {
+            expandAncestors(selectedDomId);
+            // 要素でないノード（テキスト等）がヒットした場合は、
+            // 親マップを辿って最寄りの要素祖先を選択対象にする。
+            var target = node;
+            while (target && target.type !== "element") {
+              target = parentMapCache[target.id];
+            }
+            if (target) {
+              select(target);
+            } else {
+              renderTree();
+            }
+          }
+        }
+
         var navigated = data.url !== targetUrl;
         var domChanged = data.domVersion !== domVersion;
         var layoutChanged = data.layoutVersion !== layoutVersion;

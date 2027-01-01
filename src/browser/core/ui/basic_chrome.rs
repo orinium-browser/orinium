@@ -696,8 +696,9 @@ impl Chrome for BasicChrome {
                     ScriptingMode::Enabled
                 };
 
-                self.toolbar.scripting_button.label =
-                    display_scripting(&self.scripting_mode).into();
+                self.toolbar
+                    .scripting_button
+                    .set_label(display_scripting(&self.scripting_mode).into());
 
                 ChromeAction::SetJsPolicy(self.scripting_mode.into())
             }
@@ -708,12 +709,14 @@ impl Chrome for BasicChrome {
             ChromeHit::DevToolsOrientation if clicked => {
                 self.debug_pane_vertical = !self.debug_pane_vertical;
                 // Update the orientation button label.
-                self.toolbar.devtools_orientation_button.label = if self.debug_pane_vertical {
-                    "↔"
-                } else {
-                    "↕"
-                }
-                .into();
+                self.toolbar.devtools_orientation_button.set_label(
+                    if self.debug_pane_vertical {
+                        "↔"
+                    } else {
+                        "↕"
+                    }
+                    .into(),
+                );
                 ChromeAction::None
             }
             _ => ChromeAction::None,
@@ -799,6 +802,10 @@ impl Chrome for BasicChrome {
     fn blur(&mut self) {
         self.toolbar.url_bar.set_focused(false);
         self.blur_debug_input();
+    }
+
+    fn open_devtools(&mut self) {
+        self.is_debug_open = true;
     }
 
     fn needs_repaint(&self) -> bool {

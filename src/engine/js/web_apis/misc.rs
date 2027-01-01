@@ -315,6 +315,7 @@ const FORM_DATA_METHODS: &[(&str, FormDataMethod)] = &[
     ("set", form_data_set),
     ("forEach", form_data_for_each),
     ("entries", form_data_entries),
+    ("@@iterator", form_data_entries),
     ("keys", form_data_keys),
     ("values", form_data_values),
     ("toString", form_data_to_string),
@@ -481,29 +482,64 @@ fn form_data_for_each(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn form_data_entries(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let form = form_data_receiver(&args)?;
-    let values = form_data_pairs(&form)
-        .into_iter()
-        .map(|(name, value)| {
-            vm.array_from_values(vec![
+fn form_data_iterator(args: &[JSValue], kind: &str) -> JSResult<JSValue> {
+    let form = form_data_receiver(args)?;
+    let mut iter = JSObject::new();
+    iter.set("form".into(), JSValue::from_object(form));
+    iter.set("kind".into(), JSValue::from_string(kind.into()));
+    iter.set("index".into(), JSValue::from_number(0.0));
+    iter.set(
+        "next".into(),
+        JSValue::from_native_function(form_data_iterator_next),
+    );
+    iter.set(
+        "@@iterator".into(),
+        JSValue::from_native_function(|_, args| {
+            Ok(args.first().cloned().unwrap_or(JSValue::undefined()))
+        }),
+    );
+    Ok(JSValue::from_object(Rc::new(RefCell::new(iter))))
+}
+
+fn form_data_iterator_next(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let iter = args
+        .first()
+        .and_then(JSValue::as_object)
+        .ok_or_else(|| JSError::TypeError("Invalid FormData iterator".to_string()))?;
+    let index = iter.borrow().get("index").to_number() as usize;
+    let form = iter.borrow().get("form").as_object();
+    let pair = form.and_then(|form| form_data_pairs(&form).into_iter().nth(index));
+    let mut result = JSObject::new();
+    result.set("done".into(), JSValue::from_bool(pair.is_none()));
+    let value = if let Some((name, value)) = pair {
+        iter.borrow_mut()
+            .set("index".into(), JSValue::from_number(index as f64 + 1.0));
+        match iter.borrow().get("kind").as_string() {
+            Some("keys") => JSValue::from_string(name),
+            Some("values") => JSValue::from_string(value),
+            _ => vm.array_from_values(vec![
                 JSValue::from_string(name),
                 JSValue::from_string(value),
-            ])
-        })
-        .collect();
-    Ok(vm.array_from_values(values))
+            ]),
+        }
+    } else {
+        iter.borrow_mut().set("form".into(), JSValue::undefined());
+        JSValue::undefined()
+    };
+    result.set("value".into(), value);
+    Ok(JSValue::from_object(Rc::new(RefCell::new(result))))
+}
+
+fn form_data_entries(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    form_data_iterator(&args, "entries")
 }
 
 fn form_data_keys(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let form = form_data_receiver(&args)?;
-    let _ = form;
-    Ok(JSValue::undefined())
+    form_data_iterator(&args, "keys")
 }
 
 fn form_data_values(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let _ = args;
-    Ok(JSValue::undefined())
+    form_data_iterator(&args, "values")
 }
 
 fn form_data_to_string(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {

@@ -790,3 +790,167 @@ fn inline_atomic_element_advances_past_preceding_text() {
         "inline atomic element must start after preceding text, got x={x}"
     );
 }
+
+#[test]
+fn viewport_vmin_vmax_resolve_width_and_height_in_calc() {
+    let (mut layout, _) = layout_and_info_for(
+        r#"<div class="a"></div><div class="b"></div><div class="c"></div><div class="d"></div>"#,
+        "body { margin: 0 } .a { width: 10vmin; height: 10vmax } .b { width: 10vmax } .c { width: calc(10vmin + 5px) } .d { width: calc(10vmax - 5px) }",
+    );
+    ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+    let children = body_layout_children(&layout);
+    let widths: Vec<f32> = children
+        .iter()
+        .filter_map(|child| child.node())
+        .map(|child| child.layout_box.width_box())
+        .collect();
+    let heights: Vec<f32> = children
+        .iter()
+        .filter_map(|child| child.node())
+        .map(|child| child.layout_box.height_box())
+        .collect();
+    assert_eq!(widths, vec![60.0, 80.0, 65.0, 75.0]);
+    assert_eq!(heights[0], 80.0);
+}
+
+#[test]
+fn outline_shorthand_and_longhands_parse() {
+    let cs = apply_container_declarations(&[
+        (
+            "outline",
+            declaration_value("outline: 2px dashed rgb(255, 0, 0)"),
+        ),
+        ("outline-offset", declaration_value("outline-offset: 4px")),
+    ])
+    .expect("outline declarations must apply");
+    assert_eq!(
+        cs.outline_style,
+        crate::engine::layouter::types::BorderStyle::Dashed
+    );
+    assert_eq!(cs.outline_width, ui_layout::Length::Px(2.0));
+    assert_eq!(cs.outline_color, Color(255, 0, 0, 255));
+    assert_eq!(cs.outline_offset, ui_layout::Length::Px(4.0));
+
+    let cs = apply_container_declarations(&[
+        ("outline", declaration_value("outline: none")),
+        ("outline-style", declaration_value("outline-style: auto")),
+        ("outline-width", declaration_value("outline-width: thick")),
+    ])
+    .expect("outline longhands must apply");
+    assert_eq!(
+        cs.outline_style,
+        crate::engine::layouter::types::BorderStyle::Solid
+    );
+    assert_eq!(cs.outline_width, ui_layout::Length::Px(5.0));
+}
+
+#[test]
+fn outline_draws_outside_border_box_with_offset() {
+    let (mut layout, info) = layout_and_info_for(
+        r#"<div class="box"></div>"#,
+        "body { margin: 0 } .box { width: 100px; height: 50px; outline: 2px solid rgb(255, 0, 0); outline-offset: 4px } ",
+    );
+    ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+    let mut commands = Vec::new();
+    generate_draw_commands(&mut commands, &layout, &info, (800.0, 600.0));
+    let outline = commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            crate::engine::renderer_model::DrawCommand::Fill { path, paint, .. }
+                if matches!(
+                    paint.brush,
+                    crate::engine::renderer_model::Brush::Solid(c) if c == Color(255, 0, 0, 255)
+                ) =>
+            {
+                Some(path)
+            }
+            _ => None,
+        })
+        .expect("outline fill must be emitted");
+    let bb = outline.bounding_box().expect("outline path has bounds");
+    // Outline band spans from 4px to 6px outside the 100x50 border box.
+    assert!((bb.x + 6.0).abs() < 0.1, "bb.x = {}", bb.x);
+    assert!((bb.y + 6.0).abs() < 0.1, "bb.y = {}", bb.y);
+    assert!((bb.width - 112.0).abs() < 0.1, "bb.width = {}", bb.width);
+    assert!((bb.height - 62.0).abs() < 0.1, "bb.height = {}", bb.height);
+}
+
+#[test]
+fn box_shadow_parses_layers_and_none() {
+    let cs = apply_container_declarations(&[(
+        "box-shadow",
+        declaration_value(
+            "box-shadow: 0 2px 4px 1px rgb(0, 0, 0), inset 1px 2px rgba(255, 0, 0, 0.5)",
+        ),
+    )])
+    .expect("box-shadow must apply");
+    assert_eq!(cs.box_shadows.len(), 2);
+    let outer = &cs.box_shadows[0];
+    assert!(!outer.inset);
+    assert_eq!(outer.offset_x, ui_layout::Length::Px(0.0));
+    assert_eq!(outer.offset_y, ui_layout::Length::Px(2.0));
+    assert_eq!(outer.blur, ui_layout::Length::Px(4.0));
+    assert_eq!(outer.spread, ui_layout::Length::Px(1.0));
+    assert_eq!(outer.color, Color(0, 0, 0, 255));
+    let inset = &cs.box_shadows[1];
+    assert!(inset.inset);
+    assert_eq!(inset.blur, ui_layout::Length::Px(0.0));
+    assert_eq!(inset.color, Color(255, 0, 0, 128));
+
+    let cs = apply_container_declarations(&[("box-shadow", declaration_value("box-shadow: none"))])
+        .expect("box-shadow none must apply");
+    assert!(cs.box_shadows.is_empty());
+}
+
+#[test]
+fn box_shadow_draws_offset_spread_and_blur_layers() {
+    let (mut layout, info) = layout_and_info_for(
+        r#"<div class="box"></div>"#,
+        "body { margin: 0 } .box { width: 100px; height: 50px; box-shadow: 5px 6px 0 2px rgb(255, 0, 0) } ",
+    );
+    ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+    let mut commands = Vec::new();
+    generate_draw_commands(&mut commands, &layout, &info, (800.0, 600.0));
+    let shadow = commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            crate::engine::renderer_model::DrawCommand::Fill { path, paint, .. }
+                if matches!(
+                    paint.brush,
+                    crate::engine::renderer_model::Brush::Solid(Color(255, 0, 0, 255))
+                ) =>
+            {
+                Some(path)
+            }
+            _ => None,
+        })
+        .expect("box-shadow fill must be emitted");
+    let bb = shadow.bounding_box().expect("shadow path has bounds");
+    assert!((bb.x - 3.0).abs() < 0.1, "bb.x = {}", bb.x);
+    assert!((bb.y - 4.0).abs() < 0.1, "bb.y = {}", bb.y);
+    assert!((bb.width - 104.0).abs() < 0.1, "bb.width = {}", bb.width);
+    assert!((bb.height - 54.0).abs() < 0.1, "bb.height = {}", bb.height);
+
+    // A blur uses stacked translucent layers instead of one hard shadow.
+    let (mut layout, info) = layout_and_info_for(
+        r#"<div class="box"></div>"#,
+        "body { margin: 0 } .box { width: 100px; height: 50px; box-shadow: 0 0 8px rgb(0, 0, 0) } ",
+    );
+    ui_layout::LayoutEngine::layout(&mut layout, 800.0, 600.0);
+    let mut commands = Vec::new();
+    generate_draw_commands(&mut commands, &layout, &info, (800.0, 600.0));
+    let blur_fills = commands
+        .iter()
+        .filter(|cmd| {
+            matches!(
+                cmd,
+                crate::engine::renderer_model::DrawCommand::Fill { paint, .. }
+                    if matches!(
+                        paint.brush,
+                        crate::engine::renderer_model::Brush::Solid(Color(0, 0, 0, a)) if a == 43
+                    )
+            )
+        })
+        .count();
+    assert_eq!(blur_fills, 6);
+}

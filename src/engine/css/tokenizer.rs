@@ -256,16 +256,20 @@ impl Tokenizer {
         }
     }
 
-    /// Consume the body of an unquoted `url(...)` token after the name has
-    /// already been read.
+    /// Consume `url(...)` after the name has been read. Quoted `url(...)` is
+    /// returned as a regular `Function` token; only unquoted bodies become a
+    /// single `Url` token.
     fn consume_url_after_name(&mut self, ident: String) -> Token {
-        self.bump(); // consume '('
-
-        if let Some(c) = self.peek()
+        // A quoted `url(...)` is left as a regular Function token. Keep the
+        // opening '(' unconsumed so the parser handles its closing ')' like
+        // any other function call.
+        if let Some(c) = self.input.get(self.pos + 1).copied()
             && is_string_delimiter(c)
         {
             return Token::Function(ident);
         }
+
+        self.bump(); // consume '('
 
         let start = self.pos;
         let mut owned: Option<String> = None;

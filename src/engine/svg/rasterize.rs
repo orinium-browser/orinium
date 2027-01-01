@@ -22,11 +22,13 @@ use lru::LruCache;
 
 use crate::engine::html::xml::XmlElement;
 use crate::engine::layouter::types::{Color, ColorScheme, Gradient};
-use crate::engine::renderer_model::{AffineTransform, Brush, DrawCommand, FillRule, Paint, Path};
+use crate::engine::renderer_model::{
+    AffineTransform, Brush, DrawCommand, FillRule, Paint, Path, rect_path,
+};
 use crate::engine::svg::{
     ClipPath, PaintState, SvgStroke, ViewBox, element_shape, numeric_presentation_value, parse_len,
-    parse_transform, parse_use_ref, parse_view_box, resolve_fill_rule, viewbox_meet_transform,
-    with_alpha,
+    parse_preserve_aspect_ratio, parse_transform, parse_use_ref, parse_view_box, resolve_fill_rule,
+    viewbox_transform, with_alpha,
 };
 use crate::engine::tree::NodeRef;
 
@@ -117,14 +119,14 @@ fn raster_limits() -> RasterLimits {
 }
 
 /// Reconfigure the rasterization limits, e.g. to scale them to device memory.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn configure_raster_limits(limits: RasterLimits) {
     *raster_limits_mutex().lock().unwrap() = limits;
 }
 
 /// Scale the rasterization limits to the host's device memory so large
 /// viewports cannot exhaust RAM on low-memory devices.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn configure_raster_limits_for_device_memory(device_memory_bytes: u64) {
     let limits = if device_memory_bytes >= 8 * 1024 * 1024 * 1024 {
         RasterLimits::default()
@@ -193,6 +195,10 @@ pub fn rasterize(markup: &str, target: Option<(u32, u32)>) -> Result<RasterResul
     }
 
     let view_box = root_el.attr("viewBox").map(parse_view_box);
+    let preserve = root_el
+        .attr("preserveAspectRatio")
+        .map(parse_preserve_aspect_ratio)
+        .unwrap_or_default();
     let natural_length = |name| {
         root_el
             .attr(name)
@@ -234,7 +240,7 @@ pub fn rasterize(markup: &str, target: Option<(u32, u32)>) -> Result<RasterResul
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| "SVG viewport buffer size overflowed".to_string())?;
 
-    let base = viewbox_meet_transform(view_box.unwrap_or((0.0, 0.0, 0.0, 0.0)), vw, vh);
+    let base = viewbox_transform(view_box.unwrap_or((0.0, 0.0, 0.0, 0.0)), vw, vh, preserve);
     let gradients = HashMap::new();
     let mut id_map: HashMap<String, NodeRef<XmlElement>> = HashMap::new();
     collect_tree_id_map(&tree.root, &mut id_map);
@@ -279,7 +285,6 @@ pub fn rasterize(markup: &str, target: Option<(u32, u32)>) -> Result<RasterResul
 /// scope (gradients fall back to their last stop's color, `<clipPath>` is not
 /// emitted as a clip command). Gradients and clip paths are intentionally
 /// out of scope for this conversion, mirroring `rasterize`.
-#[allow(dead_code)]
 pub fn svg_to_draw_commands(
     markup: &str,
     target: Option<(u32, u32)>,
@@ -295,6 +300,10 @@ pub fn svg_to_draw_commands(
     }
 
     let view_box = root_el.attr("viewBox").map(parse_view_box);
+    let preserve = root_el
+        .attr("preserveAspectRatio")
+        .map(parse_preserve_aspect_ratio)
+        .unwrap_or_default();
     let (vw, vh) = match target {
         Some((w, h)) => (w as f32, h as f32),
         None => (
@@ -314,13 +323,17 @@ pub fn svg_to_draw_commands(
         ));
     }
 
-    let base = viewbox_meet_transform(view_box.unwrap_or((0.0, 0.0, 0.0, 0.0)), vw, vh);
+    let base = viewbox_transform(view_box.unwrap_or((0.0, 0.0, 0.0, 0.0)), vw, vh, preserve);
     let gradients = HashMap::new();
     let mut id_map: HashMap<String, NodeRef<XmlElement>> = HashMap::new();
     collect_tree_id_map(&tree.root, &mut id_map);
     let mut clip_paths: HashMap<String, ClipPath> = HashMap::new();
     collect_tree_clip_paths(&tree.root, &mut clip_paths);
     let mut commands: Vec<DrawCommand> = Vec::new();
+    commands.push(DrawCommand::PushClip {
+        path: rect_path(0.0, 0.0, vw, vh),
+        rule: FillRule::NonZero,
+    });
     let mut use_stack: Vec<usize> = Vec::new();
     for child in tree.root.borrow().children() {
         process_element_to_commands(
@@ -336,13 +349,13 @@ pub fn svg_to_draw_commands(
             0,
         )?;
     }
+    commands.push(DrawCommand::PopClip);
     Ok(commands)
 }
 
 /// Walks one element and appends [`DrawCommand::Fill`] instructions for any
 /// shape it describes, mirroring [`process_element`] but emitting GPU draw
 /// commands instead of software-rasterizing into a pixel buffer.
-#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn process_element_to_commands(
     node: &NodeRef<XmlElement>,

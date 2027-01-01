@@ -426,7 +426,11 @@ fn run() -> Result<()> {
                         js_runtime.run_due_timers();
                         pump_fetches(&mut js_runtime, &loader);
                         js_runtime.settle();
+                        // React's MessageChannel scheduler and frame-based
+                        // work need the host clock to advance between pumps.
+                        std::thread::sleep(std::time::Duration::from_millis(16));
                     }
+                    js_runtime.dispatch_window_load();
                     let first = js_runtime.eval_value(&script);
                     for _ in 0..200 {
                         js_runtime.run_due_timers();
@@ -775,6 +779,23 @@ fn parse_absolute_draw_level(
                 });
                 *index += 1;
             }
+            DrawCommand::DrawTextPath { path, text, .. } => {
+                let command_index = *index;
+                *index += 1;
+                let label = path.bounding_box().map_or_else(
+                    || format!("[{command_index}] TextPath: {text:?}"),
+                    |bounds| {
+                        format!(
+                            "[{command_index}] TextPath @({:.2}, {:.2}) {:.2}x{:.2}: {text:?}",
+                            bounds.x, bounds.y, bounds.width, bounds.height
+                        )
+                    },
+                );
+                nodes.push(DrawTreeNode {
+                    label,
+                    children: Vec::new(),
+                });
+            }
             DrawCommand::SystemUi { kind, rect } => {
                 let absolute = transformed_rect_bounds(&parent_transform, *rect);
                 nodes.push(DrawTreeNode {
@@ -898,6 +919,22 @@ fn parse_draw_tree_level(
             DrawCommand::DrawText { x, y, text, .. } => {
                 nodes.push(DrawTreeNode {
                     label: format!("[{}] Text @({x:.2}, {y:.2}): {text:?}", *index),
+                    children: Vec::new(),
+                });
+                *index += 1;
+            }
+            DrawCommand::DrawTextPath { path, text, .. } => {
+                let label = path.bounding_box().map_or_else(
+                    || format!("[{index}] TextPath: {text:?}"),
+                    |bounds| {
+                        format!(
+                            "[{index}] TextPath @({:.2}, {:.2}) {:.2}x{:.2}: {text:?}",
+                            bounds.x, bounds.y, bounds.width, bounds.height
+                        )
+                    },
+                );
+                nodes.push(DrawTreeNode {
+                    label,
                     children: Vec::new(),
                 });
                 *index += 1;

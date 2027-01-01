@@ -32,6 +32,11 @@ pub enum NetworkCommand {
         request: NetworkRequest,
         msg_id: usize,
     },
+    /// A blocking fetch from a worker thread; the reply goes to its own channel.
+    FetchSync {
+        request: NetworkRequest,
+        reply: IpcSender<NetworkMessage>,
+    },
     SetConfig(NetworkConfig),
     ClearCache,
 }
@@ -68,8 +73,37 @@ pub struct NetworkMessage {
 }
 
 pub struct NetworkCore {
-    cmd_tx: IpcSender<NetworkCommand>,
+    cmd_tx: Arc<IpcSender<NetworkCommand>>,
     msg_rx: IpcReceiver<NetworkMessage>, // UI スレッド用
+}
+
+/// A thread-safe handle for blocking fetches from worker threads.
+///
+/// Each call creates its own reply channel, so concurrent callers never
+/// compete for the UI thread's response stream.
+#[derive(Clone)]
+pub struct NetworkFetcher {
+    cmd_tx: Arc<IpcSender<NetworkCommand>>,
+}
+
+impl NetworkFetcher {
+    pub fn fetch_blocking(&self, request: NetworkRequest) -> Result<Response, NetworkError> {
+        let (reply, rx) = match ipc_channel::ipc::channel::<NetworkMessage>() {
+            Ok(pair) => pair,
+            Err(_) => return Err(NetworkError::Disconnected),
+        };
+        if self
+            .cmd_tx
+            .send(NetworkCommand::FetchSync { request, reply })
+            .is_err()
+        {
+            return Err(NetworkError::Disconnected);
+        }
+        match rx.recv() {
+            Ok(NetworkMessage { response, .. }) => response,
+            Err(_) => Err(NetworkError::Disconnected),
+        }
+    }
 }
 
 impl Default for NetworkCore {
@@ -86,7 +120,14 @@ impl NetworkCore {
     {
         let (cmd_tx, cmd_rx) = ipc_channel::ipc::channel().unwrap();
         let (msg_tx, msg_rx) = ipc_channel::ipc::channel().unwrap();
-        (Self { cmd_tx, msg_rx }, cmd_rx, msg_tx)
+        (
+            Self {
+                cmd_tx: Arc::new(cmd_tx),
+                msg_rx,
+            },
+            cmd_rx,
+            msg_tx,
+        )
     }
 
     pub fn new() -> Result<Self, io::Error> {
@@ -102,9 +143,16 @@ impl NetworkCore {
         let (_, channels) = server.accept().unwrap();
 
         Ok(Self {
-            cmd_tx: channels.cmd_tx,
+            cmd_tx: Arc::new(channels.cmd_tx),
             msg_rx: channels.msg_rx,
         })
+    }
+
+    /// Creates a thread-safe handle for one-shot blocking fetches.
+    pub fn fetcher(&self) -> NetworkFetcher {
+        NetworkFetcher {
+            cmd_tx: Arc::clone(&self.cmd_tx),
+        }
     }
 
     pub fn set_network_config(&self, cfg: NetworkConfig) {
@@ -155,21 +203,37 @@ impl NetworkCore {
 const MAX_QUEUED_FETCHES: usize = 64;
 const MAX_ACTIVE_FETCHES: usize = 16;
 
+/// Both UI and worker requests share a dispatcher and connection pool.
+/// Workers receive the result on their own one-shot IPC channel.
+enum FetchJob {
+    Async {
+        request: NetworkRequest,
+        msg_id: usize,
+    },
+    Sync {
+        request: NetworkRequest,
+        reply: IpcSender<NetworkMessage>,
+    },
+}
+
 async fn dispatch_fetches(
     shared: Arc<SharedNetState>,
-    mut requests: mpsc::Receiver<(NetworkRequest, usize)>,
+    mut requests: mpsc::Receiver<FetchJob>,
     tx: IpcSender<NetworkMessage>,
 ) {
     let client = NetworkClient::new(Arc::clone(&shared));
     let mut active = JoinSet::new();
-    while let Some((request, msg_id)) = requests.recv().await {
+    while let Some(job) = requests.recv().await {
         while active.len() >= shared.max_connections().clamp(1, MAX_ACTIVE_FETCHES) {
             if let Some(Err(error)) = active.join_next().await {
                 log::error!(target: "network", "fetch task failed: {error}");
             }
         }
         let client = client.clone();
-        let tx = tx.clone();
+        let (request, msg_id, reply) = match job {
+            FetchJob::Async { request, msg_id } => (request, msg_id, tx.clone()),
+            FetchJob::Sync { request, reply } => (request, 0, reply),
+        };
         active.spawn(async move {
             let started = std::time::Instant::now();
             let response = client.fetch_request(&request).await;
@@ -187,7 +251,7 @@ async fn dispatch_fetches(
             // IPC can block. Keep the fetch slot until delivery finishes so
             // completed response bodies cannot pile up.
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = tx.send(NetworkMessage { msg_id, response });
+                let _ = reply.send(NetworkMessage { msg_id, response });
             })
             .await;
         });
@@ -210,7 +274,12 @@ pub fn network_main(rx: IpcReceiver<NetworkCommand>, tx: IpcSender<NetworkMessag
             Ok(NetworkCommand::ClearCache) => shared.clear_cache(),
             Ok(NetworkCommand::Fetch { request, msg_id }) => {
                 requests
-                    .blocking_send((request, msg_id))
+                    .blocking_send(FetchJob::Async { request, msg_id })
+                    .expect("network dispatcher stopped");
+            }
+            Ok(NetworkCommand::FetchSync { request, reply }) => {
+                requests
+                    .blocking_send(FetchJob::Sync { request, reply })
                     .expect("network dispatcher stopped");
             }
             Err(IpcError::Disconnected) => process::exit(0),

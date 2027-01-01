@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ui_layout::LayoutNode;
 
-use super::builder::{InheritedCss, build_layout_and_info_from_snapshot};
+use super::builder::{InheritedCss, build_layout_and_info_from_snapshot_with_viewport};
 use super::css_resolver::{MediaEnvironment, ResolvedStyles};
 use super::dom_snapshot::{DomSnapshot, NodeId};
 use super::match_cache::SelectorMatchCache;
@@ -71,7 +71,7 @@ pub struct LayoutTask {
     /// across relayouts to preserve component-local UI state.
     pub existing_custom_nodes: HashMap<u32, Arc<dyn CustomNode>>,
     /// Per-element animated style overrides applied on top of cascaded/base styles.
-    pub animated_overrides: HashMap<NodeId, HashMap<String, crate::engine::css::values::CssValue>>,
+    pub animated_overrides: crate::engine::animation::AnimatedOverrides,
 }
 
 /// Per-worker caches reused across layout tasks.
@@ -193,9 +193,11 @@ impl LayoutProcessor {
                     perf_scope!(worker_total);
 
                     let mut cache = cache.lock().expect("layout worker cache poisoned");
+                    let media_environment_changed =
+                        cache.media_environment != task.media_environment;
                     let cache_hit = cache.have_rule_set
                         && cache.styles_version == task.styles_version
-                        && cache.media_environment == task.media_environment;
+                        && !media_environment_changed;
 
                     #[cfg(any(feature = "profile", debug_assertions))]
                     let ruleset_build_time;
@@ -205,12 +207,19 @@ impl LayoutProcessor {
                             ruleset_build_time = std::time::Duration::ZERO;
                         }
                     } else {
-                        // TODO: Add incremental RuleSet updates
                         perf_scope!(ruleset_build);
-                        cache.rule_set = RuleSet::from_declarations(
-                            &task.resolved_styles,
-                            &task.media_environment,
-                        );
+                        let selectors_preserved = cache.have_rule_set
+                            && cache.rule_set.update_from_declarations(
+                                &task.resolved_styles,
+                                &task.media_environment,
+                                media_environment_changed,
+                            );
+                        if !cache.have_rule_set {
+                            cache.rule_set = RuleSet::from_declarations(
+                                &task.resolved_styles,
+                                &task.media_environment,
+                            );
+                        }
                         #[cfg(any(feature = "profile", debug_assertions))]
                         {
                             ruleset_build_time = ruleset_build.elapsed();
@@ -219,8 +228,10 @@ impl LayoutProcessor {
                         cache.media_environment = task.media_environment;
                         cache.have_rule_set = true;
                         // Cached matches are keyed by selector allocation and
-                        // node id; a rebuilt rule set allocates new selectors.
-                        cache.match_cache.clear();
+                        // node id; clear them only when selectors were rebuilt.
+                        if !selectors_preserved {
+                            cache.match_cache.clear();
+                        }
                     }
 
                     // Selector match results also embed the DOM (ancestors,
@@ -240,24 +251,26 @@ impl LayoutProcessor {
                         match_cache,
                         ..
                     } = &mut *cache;
-                    let (layout, info, animation_inputs) = build_layout_and_info_from_snapshot(
-                        &task.snapshot,
-                        task.root,
-                        rule_set,
-                        task.measurer,
-                        task.audio_sinks,
-                        task.parent,
-                        task.chain,
-                        task.system_color_scheme,
-                        task.scripting_mode,
-                        &task.images,
-                        &task.audio,
-                        task.write_back_sender,
-                        Some(match_cache),
-                        &task.interaction,
-                        &task.existing_custom_nodes,
-                        &task.animated_overrides,
-                    );
+                    let (layout, info, animation_inputs) =
+                        build_layout_and_info_from_snapshot_with_viewport(
+                            &task.snapshot,
+                            task.root,
+                            rule_set,
+                            task.measurer,
+                            task.audio_sinks,
+                            task.parent,
+                            task.chain,
+                            task.system_color_scheme,
+                            task.scripting_mode,
+                            &task.images,
+                            &task.audio,
+                            task.write_back_sender,
+                            Some(match_cache),
+                            &task.interaction,
+                            &task.existing_custom_nodes,
+                            &task.animated_overrides,
+                            task.media_environment.viewport(),
+                        );
                     let result = LayoutResult {
                         layout,
                         info,

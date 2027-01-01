@@ -19,7 +19,7 @@ const DEFAULT_BUTTON_SIZE: (f32, f32) = (120.0, 36.0);
 /// Background/hover/active visuals are resolved via UA/CSS and container paint
 /// (phase 1). The component draws label content using inherited text style.
 pub struct ButtonComponent {
-    pub label: String,
+    label: Mutex<String>,
     measurer: Arc<dyn text::TextMeasurer>,
     measured_cache: Mutex<Option<(f32, f32)>>,
     hovered: AtomicBool,
@@ -31,7 +31,7 @@ pub struct ButtonComponent {
 impl std::fmt::Debug for ButtonComponent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ButtonComponent")
-            .field("label", &self.label)
+            .field("label", &self.label.lock().map(|l| l.clone()))
             .field("hovered", &self.hovered)
             .field("pressed", &self.pressed)
             .finish_non_exhaustive()
@@ -41,7 +41,7 @@ impl std::fmt::Debug for ButtonComponent {
 impl ButtonComponent {
     pub fn new(label: impl Into<String>, measurer: Arc<dyn text::TextMeasurer>) -> Self {
         Self {
-            label: label.into(),
+            label: Mutex::new(label.into()),
             measurer,
             measured_cache: Mutex::new(None),
             hovered: AtomicBool::new(false),
@@ -62,10 +62,11 @@ impl CustomNode for ButtonComponent {
         size: ContentSize,
     ) {
         let y = ((size.height - text_flow_style.font_size) * 0.5).max(0.0);
+        let label = self.label.lock().map(|l| l.clone()).unwrap_or_default();
         cmd_buf.push(DrawCommand::DrawText {
             x: 0.0,
             y,
-            text: self.label.as_str().into(),
+            text: label.into(),
             style: text_style.clone(),
             flow_style: *text_flow_style,
         });
@@ -80,8 +81,9 @@ impl CustomNode for ButtonComponent {
         {
             (label_width, label_height)
         } else {
+            let label = self.label.lock().map(|l| l.clone()).unwrap_or_default();
             let measured = self.measurer.measure(&TextMeasureRequest {
-                text: self.label.clone(),
+                text: label,
                 attribute: text::TextAttribute {
                     style: text_style,
                     flow_style: TextFlowStyle::default(),
@@ -96,6 +98,7 @@ impl CustomNode for ButtonComponent {
             if let Ok(mut cache) = self.measured_cache.lock() {
                 *cache = Some((label_width, label_height));
             }
+            self.label_dirty.store(false, Ordering::Relaxed);
 
             (label_width, label_height)
         };
@@ -160,7 +163,19 @@ impl CustomNode for ButtonComponent {
     }
 
     fn label(&self) -> Option<String> {
-        Some(self.label.clone())
+        Some(self.label.lock().map(|l| l.clone()).unwrap_or_default())
+    }
+
+    fn set_label(&self, label: String) {
+        let Ok(mut current) = self.label.lock() else {
+            return;
+        };
+        if *current == label {
+            return;
+        }
+        *current = label;
+        self.label_dirty.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     fn is_disabled(&self) -> bool {

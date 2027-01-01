@@ -221,6 +221,15 @@ pub(crate) fn make_event(
     );
     event.set("defaultPrevented".to_string(), JSValue::from_bool(false));
     event.set("cancelBubble".to_string(), JSValue::from_bool(false));
+    if event_type == "click" {
+        event.set("composed".to_string(), JSValue::from_bool(true));
+        event.set("eventPhase".to_string(), JSValue::from_number(0.0));
+        event.set("timeStamp".to_string(), JSValue::from_number(0.0));
+        event.set("detail".to_string(), JSValue::from_number(1.0));
+        event.set("button".to_string(), JSValue::from_number(0.0));
+        event.set("buttons".to_string(), JSValue::from_number(0.0));
+        event.set("which".to_string(), JSValue::from_number(1.0));
+    }
     event.set(
         "preventDefault".to_string(),
         JSValue::from_native_function(event_prevent_default),

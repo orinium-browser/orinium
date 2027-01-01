@@ -142,6 +142,8 @@ pub struct BrowserUi {
     /// Reads the system clipboard text when Ctrl+V is pressed.
     /// Set by the OS shell after the window is created.
     clipboard_reader: Option<Box<dyn Fn() -> Option<String>>>,
+    /// Synchronous loader shared with tabs for worker `importScripts`.
+    worker_script_fetcher: Option<crate::engine::js::worker::ScriptFetcher>,
 }
 
 impl Default for BrowserUi {
@@ -217,6 +219,7 @@ impl BrowserUi {
             }),
             pending_cursor: None,
             clipboard_reader: None,
+            worker_script_fetcher: None,
         }
     }
     pub fn with_tab_and_menu(
@@ -245,6 +248,7 @@ impl BrowserUi {
             system_color_scheme,
             pending_cursor: None,
             clipboard_reader: None,
+            worker_script_fetcher: None,
         }
     }
 
@@ -280,6 +284,9 @@ impl BrowserUi {
     /// focus away from the page the user is reading.
     pub fn add_tab(&mut self, mut tab: Tab) -> TabId {
         tab.set_system_color_scheme(self.system_color_scheme);
+        if let Some(fetcher) = self.worker_script_fetcher.clone() {
+            tab.set_worker_script_fetcher(fetcher);
+        }
         let id = self.next_tab_id;
         self.next_tab_id.0 += 1;
         self.tabs.insert(id, tab);
@@ -295,6 +302,14 @@ impl BrowserUi {
     /// Sets the clipboard reader callback. Invoked when Ctrl+V is pressed.
     pub fn set_clipboard_reader(&mut self, reader: Box<dyn Fn() -> Option<String>>) {
         self.clipboard_reader = Some(reader);
+    }
+
+    /// Shares the synchronous worker `importScripts` loader with every tab.
+    pub fn set_worker_script_fetcher(&mut self, fetcher: crate::engine::js::worker::ScriptFetcher) {
+        for tab in self.tabs.values_mut() {
+            tab.set_worker_script_fetcher(fetcher.clone());
+        }
+        self.worker_script_fetcher = Some(fetcher);
     }
 
     /// Returns the window size in physical pixels.
@@ -510,26 +525,25 @@ impl BrowserUi {
         };
 
         // Ctrl+V: paste from the system clipboard into the focused text field.
-        if ctrl {
-            if let winit::keyboard::Key::Character(ch) = &event.logical_key {
-                if ch == "v" || ch == "V" {
-                    if let Some(text) = self.clipboard_reader.as_ref().and_then(|r| r()) {
-                        if self.renderer.chrome.accepts_text_input() {
-                            return match self.renderer.chrome.paste(&text) {
-                                ChromeAction::Repaint => BrowserCommand::RequestRedraw,
-                                _ => BrowserCommand::None,
-                            };
-                        }
-                        let Some(tab) = self.tab(tab_id) else {
-                            return BrowserCommand::None;
-                        };
-                        if tab.dispatch_text_input(InputTextEvent::Paste(text)) {
-                            return BrowserCommand::RequestRedraw;
-                        }
-                    }
+        if ctrl
+            && let winit::keyboard::Key::Character(ch) = &event.logical_key
+            && (ch == "v" || ch == "V")
+        {
+            if let Some(text) = self.clipboard_reader.as_ref().and_then(|r| r()) {
+                if self.renderer.chrome.accepts_text_input() {
+                    return match self.renderer.chrome.paste(&text) {
+                        ChromeAction::Repaint => BrowserCommand::RequestRedraw,
+                        _ => BrowserCommand::None,
+                    };
+                }
+                let Some(tab) = self.tab(tab_id) else {
                     return BrowserCommand::None;
+                };
+                if tab.dispatch_text_input(InputTextEvent::Paste(text)) {
+                    return BrowserCommand::RequestRedraw;
                 }
             }
+            return BrowserCommand::None;
         }
 
         // While the chrome owns text input (e.g. the address bar is focused),
@@ -716,6 +730,15 @@ impl BrowserUi {
             ChromeAction::DevToolsRequest { id, method, params } => {
                 self.handle_devtools_request(id, method, params)
             }
+            ChromeAction::InspectElement { dom_id } => {
+                if let Some(tab) = self.active_tab_mut() {
+                    let params = serde_json::json!({ "domId": dom_id }).to_string();
+                    if let Err(e) = tab.inspect("selectElement", &params) {
+                        log::warn!("selectElement (domId {dom_id}) failed: {e}");
+                    }
+                }
+                self.renderer.chrome.open_devtools();
+            }
             ChromeAction::EnableIme | ChromeAction::Repaint | ChromeAction::None => {}
         }
 
@@ -744,8 +767,9 @@ impl BrowserUi {
     /// Opens the context menu for a right-press at window logical `(px, py)`.
     ///
     /// Builds a [`ClickContext`] (positions, link under the cursor, document
-    /// URL) and hands it to the menu. The menu only opens over the inspected
-    /// page pane, never over the chrome or the DevTools pane.
+    /// URL, element under the cursor) and hands it to the menu. The menu only
+    /// opens over the inspected page pane, never over the chrome or the
+    /// DevTools pane.
     fn open_context_menu(&mut self, px: f32, py: f32) -> BrowserCommand {
         let width = self.renderer.render_state.viewport().0;
         let height = self.renderer.render_state.viewport().1;
@@ -762,17 +786,22 @@ impl BrowserUi {
 
         let page_pos = (px - dx, py - dy);
 
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.active_tab_mut() else {
             return BrowserCommand::None;
         };
         let document_url = tab.document_url().map(|url| url.to_string());
         let link_url = tab.link_at(page_pos.0, page_pos.1);
+
+        // Hit-test the page to find the DOM element under the cursor, so the
+        // menu can offer "Inspect" for it.
+        let dom_id = tab.inspect_element_at(page_pos.0, page_pos.1);
 
         let ctx = ClickContext {
             window_pos: (px, py),
             page_pos,
             link_url,
             document_url,
+            dom_id,
         };
 
         if self.renderer.menu.open(&ctx) {

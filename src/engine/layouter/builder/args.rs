@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::engine::css::values::{SeparatedCssValue, SeparatedCssValues, ValueSeparator};
 use crate::engine::layouter::types::TextFlowStyle;
 
 /// Resolve one comma group into a slot value for a `parse_args!` slot.
@@ -13,7 +14,7 @@ pub trait ArgResolver {
     fn resolve(
         name: &str,
         text_flow_style: &TextFlowStyle,
-        group: &[crate::engine::css::values::CssValue],
+        group: &[SeparatedCssValue],
     ) -> Option<Self>
     where
         Self: Sized;
@@ -39,33 +40,44 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 pub struct CssGroupCursor<'a> {
-    items: &'a [Vec<crate::engine::css::values::CssValue>],
-    pos: usize,
+    remaining: &'a [SeparatedCssValue],
 }
 
 impl<'a> CssGroupCursor<'a> {
-    pub fn new(items: &'a [Vec<crate::engine::css::values::CssValue>]) -> Self {
-        Self { items, pos: 0 }
+    pub fn new(args: &'a SeparatedCssValues) -> Self {
+        Self {
+            remaining: args.as_separated_slice(),
+        }
     }
 
-    pub fn peek(&self) -> Option<&'a [crate::engine::css::values::CssValue]> {
-        self.items.get(self.pos).map(|v| v.as_slice())
+    pub fn peek(&self) -> Option<&'a [SeparatedCssValue]> {
+        let remaining: &'a [SeparatedCssValue] = self.remaining;
+        if remaining.is_empty() {
+            return None;
+        }
+        let end = remaining
+            .iter()
+            .position(|item| item.separator == ValueSeparator::Comma)
+            .map_or(remaining.len(), |index| index + 1);
+        Some(&remaining[..end])
     }
 
-    pub fn next(&mut self) -> Option<&'a [crate::engine::css::values::CssValue]> {
-        let v = self.items.get(self.pos)?;
-        self.pos += 1;
-        Some(v.as_slice())
+    pub fn next(&mut self) -> Option<&'a [SeparatedCssValue]> {
+        let group = self.peek()?;
+        let remaining: &'a [SeparatedCssValue] = self.remaining;
+        self.remaining = &remaining[group.len()..];
+        Some(group)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pos >= self.items.len()
+        self.remaining.is_empty()
     }
 
     /// Consume the current group without inspecting it.
     pub fn advance(&mut self) {
-        if !self.is_empty() {
-            self.pos += 1;
+        if let Some(group) = self.peek() {
+            let remaining: &'a [SeparatedCssValue] = self.remaining;
+            self.remaining = &remaining[group.len()..];
         }
     }
 }

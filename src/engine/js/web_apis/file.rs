@@ -88,7 +88,20 @@ fn blob_constructor(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::from_object(make_blob(vm, data, mime)))
 }
 
-pub(super) fn make_blob(vm: &VM, data: String, mime: String) -> Rc<RefCell<JSObject>> {
+/// Returns `(data, mime)` when `value` is a Blob.
+pub(crate) fn blob_snapshot(value: &JSValue) -> Option<(String, String)> {
+    let object = value.as_object()?;
+    let borrowed = object.borrow();
+    if borrowed.get(BLOB_MARKER).as_boolean() != Some(true) {
+        return None;
+    }
+    Some((
+        borrowed.get(BLOB_DATA).to_string(),
+        borrowed.get(BLOB_TYPE).to_string(),
+    ))
+}
+
+pub(crate) fn make_blob(vm: &VM, data: String, mime: String) -> Rc<RefCell<JSObject>> {
     let mut blob = interface_object(vm, "Blob");
     blob.set(BLOB_MARKER.to_string(), JSValue::from_bool(true));
     blob.set(BLOB_DATA.to_string(), JSValue::from_string(data));

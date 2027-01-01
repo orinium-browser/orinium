@@ -37,8 +37,12 @@
 
 mod app;
 mod command;
+#[cfg(test)]
+mod pipeline_tests;
 pub mod resource_loader;
 pub mod tab;
+#[cfg(test)]
+pub(crate) mod test_harness;
 pub mod ui;
 pub mod webview;
 
@@ -49,3 +53,32 @@ pub use ui::{
     BasicChrome, BasicContextMenu, BrowserRenderer, BrowserUi, Chrome, ChromeAction,
     ChromeEventResult, ClickContext, ContextMenu, MenuEventResult, MenuItem, RenderState,
 };
+
+/// Converts `%XX` sequences into their byte values. Invalid `%` sequences are
+/// kept as-is.
+pub(crate) fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    fn hex_value(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}

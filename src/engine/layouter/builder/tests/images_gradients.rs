@@ -1,20 +1,22 @@
 use super::*;
 use crate::engine::renderer_model::{Brush, DrawCommand, Image, rect_path};
 
+use crate::engine::css::values::ValueSeparator;
 use crate::engine::layouter::types::{
-    Background, BackgroundDimension, BackgroundImage, BackgroundLayer, BackgroundPosition,
-    BackgroundPositionAxis, BackgroundRepeat, BackgroundSize, Color, CursorKeyword, CursorStyle,
-    CustomCursor, Gradient, GradientKind,
+    Background, BackgroundAttachment, BackgroundClip, BackgroundDimension, BackgroundImage,
+    BackgroundLayer, BackgroundOffset, BackgroundOrigin, BackgroundPosition,
+    BackgroundPositionAxis, BackgroundRepeat, BackgroundRepeatAxis, BackgroundSize, Color,
+    CursorKeyword, CursorStyle, CustomCursor, Gradient, GradientKind,
 };
 
 fn gradient_layer(color1: &str, color2: &str, angle_deg: f32) -> CssValue {
     CssValue::Function(
         "linear-gradient".into(),
-        vec![vec![
+        SeparatedCssValues::space(vec![
             CssValue::Length(angle_deg, Unit::Deg),
             CssValue::Color(color1.into()),
             CssValue::Color(color2.into()),
-        ]],
+        ]),
     )
 }
 
@@ -99,6 +101,351 @@ fn background_position_applies_per_layer() {
         BackgroundPositionAxis::Start(BackgroundOffset::Length(v)) => assert_eq!(v, 8.0),
         _ => panic!("expected y=8px"),
     }
+}
+
+#[test]
+fn background_position_edge_with_percentage_uses_start_axis() {
+    let image_css = declaration_value("background-image: url(\"a.png\");");
+    let pos_css = declaration_value("background-position: left 10%;");
+    let cs = apply_container_declarations(&[
+        ("background-image", image_css),
+        ("background-position", pos_css),
+    ])
+    .expect("declarations apply");
+    assert_eq!(cs.background.layers.len(), 1);
+    assert_eq!(
+        cs.background.layers[0].position.x,
+        BackgroundPositionAxis::Start(BackgroundOffset::Zero)
+    );
+    match cs.background.layers[0].position.y {
+        BackgroundPositionAxis::Start(BackgroundOffset::Percent(p)) => {
+            assert!((p - 0.1).abs() < 1e-6)
+        }
+        _ => panic!("expected y=Start(Percent(0.1))"),
+    }
+}
+
+#[test]
+fn invalid_background_declarations_keep_existing_layers() {
+    let mut container_style = ContainerStyle::default();
+    for (name, declaration) in [
+        (
+            "background-image",
+            "background-image: linear-gradient(45deg, red, blue), linear-gradient(135deg, green, black);",
+        ),
+        ("background-repeat", "background-repeat: no-repeat, repeat;"),
+        ("background-size", "background-size: 10px 20px, 30px 40px;"),
+        (
+            "background-position",
+            "background-position: 25px 35px, 10px 15px;",
+        ),
+    ] {
+        let css = declaration_value(declaration);
+        assert!(
+            apply_container_declaration_in_place(&mut container_style, name, &css).is_some(),
+            "valid declaration should apply: {declaration}"
+        );
+    }
+    let before = container_style.background.clone();
+    assert_eq!(before.layers.len(), 2);
+
+    for (name, declaration) in [
+        (
+            "background-position",
+            "background-position: 25px 35px, invalid;",
+        ),
+        (
+            "background-position",
+            "background-position: invalid, 25px 35px;",
+        ),
+        ("background-position", "background-position: 1px 2px 3px;"),
+        (
+            "background-repeat",
+            "background-repeat: no-repeat, invalid;",
+        ),
+        ("background-size", "background-size: 10px 10px, invalid;"),
+        ("background-size", "background-size: 10px 20px 30px;"),
+        ("background", "background: url(\"a.png\") unknown;"),
+        ("background", "background: url(\"a.png\") 1px 2px 3px;"),
+        ("background", "background: url(\"a.png\") / 10px 20px 30px;"),
+        (
+            "background",
+            "background: url(\"a.png\") repeat / cover / 10px;",
+        ),
+        ("background", "background: url(\"a.png\") / no-repeat;"),
+        ("background", "background: url(\"a.png\") / cover left;"),
+        (
+            "background",
+            "background: url(\"a.png\") 10px no-repeat 20px;",
+        ),
+        (
+            "background-image",
+            "background-image: url(\"a.png\") repeat;",
+        ),
+        (
+            "background-image",
+            "background-image: url(\"a.png\") / cover;",
+        ),
+        ("background-image", "background-image: red;"),
+        ("background-image", "background-image: none, 10px;"),
+        ("background", "background: url(\"a.png\") url(\"b.png\");"),
+        (
+            "background",
+            "background: linear-gradient(red, blue) url(\"a.png\");",
+        ),
+        ("background", "background: red blue;"),
+        ("background", "background: red url(\"a.png\") blue;"),
+        ("background", "background: red, linear-gradient(red, blue);"),
+        (
+            "background",
+            "background: #fff url(\"a.png\"), url(\"b.png\");",
+        ),
+    ] {
+        let css = declaration_value(declaration);
+        assert!(
+            apply_container_declaration_in_place(&mut container_style, name, &css).is_none(),
+            "invalid declaration should be ignored: {declaration}"
+        );
+        assert_eq!(
+            container_style.background, before,
+            "existing layers should stay unchanged after: {declaration}"
+        );
+    }
+}
+
+#[test]
+fn background_lists_repeat_across_layers() {
+    let image_css = declaration_value(
+        "background-image: linear-gradient(0deg, red, blue), linear-gradient(90deg, red, blue), linear-gradient(180deg, red, blue);",
+    );
+    let cs = apply_container_declarations(&[
+        ("background-image", image_css),
+        (
+            "background-repeat",
+            declaration_value("background-repeat: no-repeat, repeat;"),
+        ),
+        (
+            "background-size",
+            declaration_value("background-size: 10px, 20px;"),
+        ),
+        (
+            "background-position",
+            declaration_value("background-position: 10px, 20px;"),
+        ),
+    ])
+    .expect("declarations apply");
+    assert_eq!(cs.background.layers.len(), 3);
+    assert_eq!(cs.background.layers[0].repeat, BackgroundRepeat::NoRepeat);
+    assert_eq!(cs.background.layers[1].repeat, BackgroundRepeat::Repeat);
+    assert_eq!(cs.background.layers[2].repeat, BackgroundRepeat::NoRepeat);
+    for (layer, expected_x) in cs.background.layers.iter().zip([10.0, 20.0, 10.0]) {
+        assert_eq!(
+            layer.position.x,
+            BackgroundPositionAxis::Start(BackgroundOffset::Length(expected_x))
+        );
+        match layer.size {
+            BackgroundSize::Explicit {
+                width: BackgroundDimension::Length(w),
+                height: BackgroundDimension::Auto,
+            } => assert_eq!(w, expected_x),
+            _ => panic!("expected explicit size for layer"),
+        }
+    }
+}
+
+#[test]
+fn background_repeat_supports_space_and_round_axes() {
+    let css = declaration_value(
+        r#"background: url("a.png") 5px 7px space round, url("b.png") no-repeat space;"#,
+    );
+    let cs = apply_container_property("background", css);
+    assert_eq!(cs.background.layers.len(), 2);
+    assert_eq!(
+        cs.background.layers[0].repeat.x,
+        BackgroundRepeatAxis::Space
+    );
+    assert_eq!(
+        cs.background.layers[0].repeat.y,
+        BackgroundRepeatAxis::Round
+    );
+    assert_eq!(
+        cs.background.layers[0].position.x,
+        BackgroundPositionAxis::Start(BackgroundOffset::Length(5.0))
+    );
+    assert_eq!(
+        cs.background.layers[0].position.y,
+        BackgroundPositionAxis::Start(BackgroundOffset::Length(7.0))
+    );
+    assert_eq!(
+        cs.background.layers[1].repeat.x,
+        BackgroundRepeatAxis::NoRepeat
+    );
+    assert_eq!(
+        cs.background.layers[1].repeat.y,
+        BackgroundRepeatAxis::Space
+    );
+}
+
+#[test]
+fn background_clip_origin_and_attachment_parse() {
+    let css = declaration_value(r#"background: url("a.png") padding-box content-box fixed;"#);
+    let cs = apply_container_property("background", css);
+    let layer = &cs.background.layers[0];
+    assert_eq!(layer.origin, BackgroundOrigin::PaddingBox);
+    assert_eq!(layer.clip, BackgroundClip::ContentBox);
+    assert_eq!(layer.attachment, BackgroundAttachment::Fixed);
+
+    let cs = apply_container_declarations(&[
+        (
+            "background-image",
+            declaration_value(r#"background-image: url("a.png"), url("b.png");"#),
+        ),
+        (
+            "background-origin",
+            declaration_value("background-origin: content-box;"),
+        ),
+        (
+            "background-clip",
+            declaration_value("background-clip: padding-box, content-box;"),
+        ),
+        (
+            "background-attachment",
+            declaration_value("background-attachment: local, fixed;"),
+        ),
+    ])
+    .expect("declarations apply");
+    assert_eq!(cs.background.layers.len(), 2);
+    assert_eq!(cs.background.layers[0].origin, BackgroundOrigin::ContentBox);
+    assert_eq!(cs.background.layers[1].origin, BackgroundOrigin::ContentBox);
+    assert_eq!(cs.background.layers[0].clip, BackgroundClip::PaddingBox);
+    assert_eq!(cs.background.layers[1].clip, BackgroundClip::ContentBox);
+    assert_eq!(
+        cs.background.layers[0].attachment,
+        BackgroundAttachment::Local
+    );
+    assert_eq!(
+        cs.background.layers[1].attachment,
+        BackgroundAttachment::Fixed
+    );
+}
+
+#[test]
+fn background_shorthand_applies_validated_geometry() {
+    let css = declaration_value(
+        r#"background: url("a.png") no-repeat left top / 10px 20px, url("b.png") repeat center / cover;"#,
+    );
+    let cs = apply_container_property("background", css);
+    assert_eq!(cs.background.layers.len(), 2);
+    assert_eq!(cs.background.layers[0].repeat, BackgroundRepeat::NoRepeat);
+    assert_eq!(cs.background.layers[1].repeat, BackgroundRepeat::Repeat);
+    match cs.background.layers[0].size {
+        BackgroundSize::Explicit {
+            width: BackgroundDimension::Length(w),
+            height: BackgroundDimension::Length(h),
+        } => {
+            assert_eq!(w, 10.0);
+            assert_eq!(h, 20.0);
+        }
+        _ => panic!("expected 10px 20px for first layer size"),
+    }
+    assert_eq!(cs.background.layers[1].size, BackgroundSize::Cover);
+    assert_eq!(
+        cs.background.layers[0].position.x,
+        BackgroundPositionAxis::Start(BackgroundOffset::Zero)
+    );
+    assert_eq!(
+        cs.background.layers[0].position.y,
+        BackgroundPositionAxis::Start(BackgroundOffset::Zero)
+    );
+    assert_eq!(cs.background.layers[1].position, BackgroundPosition::CENTER);
+}
+
+#[test]
+fn background_shorthand_zero_position_is_geometry() {
+    for (declaration, expected_y) in [
+        (
+            r#"background: url("a.png") 0 0;"#,
+            BackgroundOffset::Length(0.0),
+        ),
+        (
+            r#"background: url("a.png") 0 10px;"#,
+            BackgroundOffset::Length(10.0),
+        ),
+    ] {
+        let css = declaration_value(declaration);
+        let cs = apply_container_property("background", css);
+        assert_eq!(cs.background.color, None, "{declaration}");
+        assert_eq!(cs.background.layers.len(), 1, "{declaration}");
+        assert_eq!(
+            cs.background.layers[0].position,
+            BackgroundPosition {
+                x: BackgroundPositionAxis::Start(BackgroundOffset::Length(0.0)),
+                y: BackgroundPositionAxis::Start(expected_y),
+            },
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
+fn background_shorthand_none_layer_preserves_geometry_alignment() {
+    let css = declaration_value(r#"background: none, url("b.png") 10px 20px;"#);
+    let cs = apply_container_property("background", css);
+    assert_eq!(cs.background.layers.len(), 2);
+    assert!(cs.background.layers[0].image.is_none());
+    assert_eq!(
+        cs.background.layers[1].position.x,
+        BackgroundPositionAxis::Start(BackgroundOffset::Length(10.0))
+    );
+    assert_eq!(
+        cs.background.layers[1].position.y,
+        BackgroundPositionAxis::Start(BackgroundOffset::Length(20.0))
+    );
+}
+
+#[test]
+fn background_image_accepts_only_image_layers() {
+    let mut container_style = ContainerStyle::default();
+    let color = declaration_value("background-color: #00ff00;");
+    assert!(
+        apply_container_declaration_in_place(&mut container_style, "background-color", &color)
+            .is_some()
+    );
+    let images = declaration_value(r#"background-image: url("a.png"), none;"#);
+    assert!(
+        apply_container_declaration_in_place(&mut container_style, "background-image", &images)
+            .is_some()
+    );
+    assert_eq!(container_style.background.layers.len(), 2);
+    assert!(matches!(
+        &container_style.background.layers[0].image,
+        Some(BackgroundImage::Image { source, .. }) if source == "a.png"
+    ));
+    assert!(container_style.background.layers[1].image.is_none());
+    assert_eq!(
+        container_style.background.color,
+        Some(Color(0, 255, 0, 255))
+    );
+
+    let none = declaration_value("background-image: none;");
+    assert!(
+        apply_container_declaration_in_place(&mut container_style, "background-image", &none)
+            .is_some()
+    );
+    assert!(container_style.background.layers.is_empty());
+    assert_eq!(
+        container_style.background.color,
+        Some(Color(0, 255, 0, 255))
+    );
+}
+
+#[test]
+fn background_shorthand_rejects_unknown_tokens() {
+    let css = declaration_value("background: url(\"a.png\") unknown;");
+    assert!(
+        apply_container_declarations(&[("background", css)]).is_none(),
+        "unknown shorthand token should reject the declaration"
+    );
 }
 
 #[test]
@@ -314,8 +661,8 @@ fn css_parser_preserves_comma_in_shorthand_value() {
     use crate::engine::css::parser::{CssNodeType, Parser as CssParser};
     use crate::engine::css::values::CssValue;
 
-    // `url("a.png") no-repeat, url("b.png") repeat` → Comma groups are preserved
-    // as separate argument sublists within the url() Function.
+    // `url("a.png") no-repeat, url("b.png") repeat` → the quoted url() ends at
+    // its own `)` and the top-level comma splits the two layers.
     let sheet =
         CssParser::new(".t { background: url(\"a.png\") no-repeat, url(\"b.png\") repeat; }")
             .parse()
@@ -324,23 +671,26 @@ fn css_parser_preserves_comma_in_shorthand_value() {
     let CssNodeType::Declaration { value, .. } = node else {
         panic!("expected a declaration");
     };
-    // The value starts with url(), so it's a Function with comma-separated arg groups.
-    let CssValue::Function(_, args) = value else {
-        panic!("expected a Function, got {value:?}");
-    };
-    // Two comma-separated groups: [String("a.png"), Keyword("no-repeat")] and
-    // [Function("url", ...), Keyword("repeat")]
-    assert_eq!(args.len(), 2);
-    assert!(
-        args[0]
-            .iter()
-            .any(|v| matches!(v, CssValue::Keyword(k) if k == "no-repeat"))
-    );
-    assert!(
-        args[1]
-            .iter()
-            .any(|v| matches!(v, CssValue::Keyword(k) if k == "repeat"))
-    );
+    let groups: Vec<_> = value.comma_groups().collect();
+    assert_eq!(groups.len(), 2);
+    fn url_source(value: &CssValue) -> Option<&str> {
+        match value {
+            CssValue::Function(name, args) if name.eq_ignore_ascii_case("url") => {
+                match args.as_separated_slice() {
+                    [item] => match &item.value {
+                        CssValue::String(s) => Some(s),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    assert_eq!(url_source(&groups[0][0].value), Some("a.png"));
+    assert!(matches!(&groups[0][1].value, CssValue::Keyword(k) if k == "no-repeat"));
+    assert_eq!(url_source(&groups[1][0].value), Some("b.png"));
+    assert!(matches!(&groups[1][1].value, CssValue::Keyword(k) if k == "repeat"));
 }
 
 #[test]
@@ -356,13 +706,15 @@ fn css_parser_preserves_comma_separated_groups() {
     let CssNodeType::Declaration { value, .. } = node else {
         panic!("expected a declaration");
     };
-    let CssValue::List(items) = value else {
-        panic!("expected a List, got {value:?}");
-    };
-    // Expect: [Length(10px), Separator, Length(20px), Separator, Length(30px)]
-    assert_eq!(items.len(), 5);
-    assert!(matches!(items[1], CssValue::Separator));
-    assert!(matches!(items[3], CssValue::Separator));
+    // Expect: Length(10px), Length(20px), Length(30px) with comma separators.
+    let items = value.as_separated_slice();
+    assert_eq!(items.len(), 3);
+    assert!(matches!(items[0].value, CssValue::Length(10.0, Unit::Px)));
+    assert_eq!(items[0].separator, ValueSeparator::Comma);
+    assert!(matches!(items[1].value, CssValue::Length(20.0, Unit::Px)));
+    assert_eq!(items[1].separator, ValueSeparator::Comma);
+    assert!(matches!(items[2].value, CssValue::Length(30.0, Unit::Px)));
+    assert_eq!(items[2].separator, ValueSeparator::None);
 }
 
 #[test]
@@ -568,11 +920,7 @@ fn cursor_custom_url_with_hotspot() {
 
 #[test]
 fn cursor_custom_url_with_fallback() {
-    // Note: CSS parser treats commas inside url() as function args, so
-    // `url("cursor.png"), pointer` is parsed as a single url() call with
-    // args ["cursor.png", "pointer"]. The keyword fallback requires CSS
-    // parser changes to split top-level commas.
-    let css = declaration_value(r#"cursor: url("cursor.png");"#);
+    let css = declaration_value(r#"cursor: url("cursor.png"), pointer;"#);
     let cs = apply_container_property("cursor", css);
     assert_eq!(
         cs.cursor,
@@ -581,17 +929,14 @@ fn cursor_custom_url_with_fallback() {
                 source: "cursor.png".to_string(),
                 hotspot: None,
             }],
-            fallback: CursorKeyword::Auto,
+            fallback: CursorKeyword::Pointer,
         }
     );
 }
 
 #[test]
 fn cursor_custom_url_with_hotspot_and_fallback() {
-    // CSS parser treats commas inside url() as function args, so only a
-    // single url() is reliably parsed. Multi-url fallback chains require
-    // CSS parser top-level comma handling (tracked in issue).
-    let css = declaration_value(r#"cursor: url("cursor.png") 8 8;"#);
+    let css = declaration_value(r#"cursor: url("cursor.png") 8 8, pointer;"#);
     let cs = apply_container_property("cursor", css);
     assert_eq!(
         cs.cursor,
@@ -600,7 +945,7 @@ fn cursor_custom_url_with_hotspot_and_fallback() {
                 source: "cursor.png".to_string(),
                 hotspot: Some((8, 8)),
             }],
-            fallback: CursorKeyword::Auto,
+            fallback: CursorKeyword::Pointer,
         }
     );
 }

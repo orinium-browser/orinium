@@ -6,7 +6,7 @@
 
 use crate::engine::html::{HtmlNodeType, ShadowRootMode};
 use crate::engine::js::common::{node_dom_id, with_host, with_host_mut};
-use crate::engine::tree::{NodeRef, TreeNode};
+use crate::engine::tree::TreeNode;
 use pixi_byte::vm::VM;
 use pixi_byte::{JSError, JSResult, JSValue};
 use std::rc::Rc;
@@ -15,44 +15,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Process-wide identity for shadow trees. CSS scoping compares it, so every
 /// attached shadow root needs its own value.
 static NEXT_SHADOW_ROOT_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Returns `true` if the given node is a shadow root.
-#[allow(dead_code)]
-pub(crate) fn is_shadow_root(node: &NodeRef<HtmlNodeType>) -> bool {
-    matches!(node.borrow().value, HtmlNodeType::ShadowRoot { .. })
-}
-
-/// Given a host element's DOM id, return the shadow root's DOM id, if any.
-#[allow(dead_code)]
-pub(crate) fn shadow_root_of_host(vm: &mut VM, host_dom_id: u64) -> Option<u64> {
-    with_host(vm, |host| host.shadow_roots.get(&host_dom_id).copied()).flatten()
-}
-
-/// Checks whether a node is inside a shadow tree.
-#[allow(dead_code)]
-pub(crate) fn is_in_shadow_tree(node: &NodeRef<HtmlNodeType>) -> bool {
-    let mut current = Some(Rc::clone(node));
-    while let Some(n) = current {
-        if is_shadow_root(&n) {
-            return true;
-        }
-        current = n.borrow().parent();
-    }
-    false
-}
-
-/// Given a node inside a shadow tree, find the enclosing shadow root.
-#[allow(dead_code)]
-pub(crate) fn enclosing_shadow_root(node: &NodeRef<HtmlNodeType>) -> Option<NodeRef<HtmlNodeType>> {
-    let mut current = Some(Rc::clone(node));
-    while let Some(n) = current {
-        if is_shadow_root(&n) {
-            return Some(n);
-        }
-        current = n.borrow().parent();
-    }
-    None
-}
 
 // ---------------------------------------------------------------------------
 // `element.attachShadow(options)`

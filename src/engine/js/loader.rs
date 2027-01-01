@@ -194,7 +194,7 @@ fn script_label(script: &ScriptDescriptor, base_url: &str, index: usize) -> Stri
 fn resolve_url(base_url: &str, src: &str) -> Result<String, String> {
     let base = url::Url::parse(base_url)
         .map_err(|error| format!("invalid document URL {base_url:?}: {error}"))?;
-    base.join(src)
+    crate::engine::url::resolve_url(&base, src)
         .map(|url| url.to_string())
         .map_err(|error| format!("cannot resolve script URL {src:?}: {error}"))
 }

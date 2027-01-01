@@ -458,7 +458,10 @@ impl<'a> Tokenizer<'a> {
         } else if self.buffer.len() > MAX_ENTITY_NAME_LEN || self.input[self.pos..].starts_with('<')
         {
             let entity = self.buffered_entity();
-            let decoded = format!("&{}", entity);
+            // `c` has already been consumed, but is not part of `buffer`.
+            // Preserve it when the next input character starts a tag (e.g.
+            // the final `t` in `Runtime Test</title>`).
+            let decoded = format!("&{}{}", entity, c);
 
             match &mut self.current_token {
                 Some(Token::Text(text)) => text.to_mut().push_str(&decoded),
@@ -1230,6 +1233,25 @@ mod tests {
                 "failed with {n} leading chars"
             );
         }
+    }
+
+    #[test]
+    fn malformed_ampersand_preserves_final_character_before_tag() {
+        let input = "<title>React & Tailwind CSS Runtime Test</title>";
+        assert_eq!(
+            collect_tokens(input),
+            vec![
+                Token::StartTag {
+                    name: Cow::Borrowed("title"),
+                    attributes: vec![],
+                    self_closing: false,
+                },
+                Token::Text(Cow::Owned("React & Tailwind CSS Runtime Test".to_string())),
+                Token::EndTag {
+                    name: Cow::Borrowed("title")
+                },
+            ]
+        );
     }
 
     #[test]

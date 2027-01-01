@@ -1,7 +1,8 @@
 //! Layout builder, which transforms a DOM tree into a UI layout.
 
 use crate::engine::animation::{AnimationInputs, ElementAnimationState, parse as anim_parse};
-use crate::engine::css::values::CssValue;
+use crate::engine::css::values::{CssValue, SeparatedCssValues};
+use crate::separated_css_values_pat;
 
 mod args;
 #[macro_use]
@@ -28,16 +29,17 @@ pub use layout_fix::{
     refresh_missing_text_layout_results,
 };
 
-#[allow(unused_imports)]
 pub use background::{
-    apply_background_shorthand_geometry, parse_background_position, parse_background_repeat,
-    parse_background_shorthand, parse_background_size, parse_gradient,
+    parse_background_attachment, parse_background_clip, parse_background_image,
+    parse_background_origin, parse_background_position, parse_background_repeat,
+    parse_background_shorthand, parse_background_size,
 };
 pub use color::resolve_css_color;
 pub use css_resolve::{
     CalcValue, extract_font_families, one_or_two_values, parse_grid_line, parse_grid_line_end,
-    parse_grid_placement, parse_grid_template_areas, parse_grid_tracks, resolve_calc_value,
-    resolve_css_len, resolve_css_len_auto, resolve_font_size_px,
+    parse_grid_placement, parse_grid_template_areas, parse_grid_tracks,
+    parse_grid_tracks_with_sizing, resolve_css_calc_value, resolve_css_len, resolve_css_len_auto,
+    resolve_css_len_auto_value, resolve_font_size_px,
 };
 
 use crate::{perf_scope, profile_log};
@@ -66,12 +68,10 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[allow(unused_imports)]
 use ui_layout::{
-    AlignContent, AlignItems, AutoSizeBehavior, BoxSizing, Clear as LayoutClear, Display,
-    FlexDirection, FlexWrap, Float as LayoutFloat, GridPlacement, GridPlacementEnd, GridRepeat,
-    GridTrack, InnerDisplay, ItemFragment, JustifyContent, JustifyItems, LayoutChild, LayoutNode,
-    Length, LengthOrAuto, OuterDisplay, Position, Style,
+    AlignItems, AutoSizeBehavior, BoxSizing, Clear as LayoutClear, Display, FlexDirection,
+    Float as LayoutFloat, GridPlacement, GridPlacementEnd, GridRepeat, GridTrack, InnerDisplay,
+    ItemFragment, JustifyItems, LayoutChild, LayoutNode, Length, LengthOrAuto, OuterDisplay, Style,
 };
 
 use super::css_resolver::{
@@ -79,14 +79,9 @@ use super::css_resolver::{
 };
 use super::match_cache::SelectorMatchCache;
 use super::text_layouter::TextFlowLayouter;
-#[allow(unused_imports)]
 use super::types::{
-    Background, BackgroundDimension, BackgroundOffset, BackgroundPosition, BackgroundPositionAxis,
-    BackgroundRepeat, BackgroundSize, BorderRadius, BorderStyle, Color, ColorScheme, ColorStop,
-    ContainerRole, ContainerStyle, CornerRadius, CssClear, CssFloat, FontStyle, FontWeight,
-    Gradient, GradientKind, InfoNode, InteractionState, LineHeight, NodeKind, Overflow,
-    RadialShape, RadialSizeKind, TextAlign, TextDecoration, TextFlowStyle, TextStyle,
-    TextTransform,
+    ColorScheme, ContainerRole, ContainerStyle, CssClear, CssFloat, InfoNode, InteractionState,
+    LineHeight, NodeKind, Overflow, TextFlowStyle, TextStyle, TextTransform,
 };
 
 pub(crate) const DEFAULT_LINE_FACTOR: f32 = 1.2;
@@ -396,7 +391,7 @@ pub fn build_layout_and_info_with_images(
     let (snapshot, _dom_refs) = DomSnapshot::from_tree(dom);
     let media_environment = MediaEnvironment::new(viewport, system_color_scheme);
     let rule_set = RuleSet::from_declarations(resolved_styles, &media_environment);
-    let (layout, info, _) = build_layout_and_info_from_snapshot(
+    let (layout, info, _) = build_layout_and_info_from_snapshot_with_viewport(
         &snapshot,
         snapshot.roots()[0],
         &rule_set,
@@ -413,6 +408,7 @@ pub fn build_layout_and_info_with_images(
         &InteractionState::default(),
         &HashMap::new(),
         &HashMap::new(),
+        viewport,
     );
     (layout, info)
 }
@@ -437,6 +433,50 @@ pub fn build_layout_and_info_from_snapshot(
     measurer: Arc<dyn text::TextMeasurer>,
     audio_sinks: Arc<dyn AudioSinkFactory>,
     parent: InheritedCss,
+    chain: ElementChain,
+    system_color_scheme: ColorScheme,
+    scripting_mode: ScriptingMode,
+    images: &HashMap<String, Image>,
+    audio: &HashMap<String, Arc<[u8]>>,
+    write_back_sender: Option<DomWriteBack>,
+    match_cache: Option<&mut SelectorMatchCache>,
+    interaction: &InteractionState,
+    existing_custom_nodes: &HashMap<u32, Arc<dyn CustomNode>>,
+    animated_overrides: &HashMap<NodeId, HashMap<String, SeparatedCssValues>>,
+) -> (
+    LayoutNode,
+    InfoNode,
+    crate::engine::animation::AnimationInputs,
+) {
+    build_layout_and_info_from_snapshot_with_viewport(
+        snapshot,
+        root,
+        rule_set,
+        measurer,
+        audio_sinks,
+        parent,
+        chain,
+        system_color_scheme,
+        scripting_mode,
+        images,
+        audio,
+        write_back_sender,
+        match_cache,
+        interaction,
+        existing_custom_nodes,
+        animated_overrides,
+        (0.0, 0.0),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_layout_and_info_from_snapshot_with_viewport(
+    snapshot: &DomSnapshot,
+    root: NodeId,
+    rule_set: &RuleSet,
+    measurer: Arc<dyn text::TextMeasurer>,
+    audio_sinks: Arc<dyn AudioSinkFactory>,
+    parent: InheritedCss,
     mut chain: ElementChain,
     system_color_scheme: ColorScheme,
     scripting_mode: ScriptingMode,
@@ -446,7 +486,8 @@ pub fn build_layout_and_info_from_snapshot(
     mut match_cache: Option<&mut SelectorMatchCache>,
     interaction: &InteractionState,
     existing_custom_nodes: &HashMap<u32, Arc<dyn CustomNode>>,
-    animated_overrides: &HashMap<NodeId, HashMap<String, CssValue>>,
+    animated_overrides: &HashMap<NodeId, HashMap<String, SeparatedCssValues>>,
+    viewport: (f32, f32),
 ) -> (
     LayoutNode,
     InfoNode,
@@ -670,8 +711,8 @@ pub fn build_layout_and_info_from_snapshot(
                 if let Some(value) = html_node.get_attr(attr)
                     && let Some(mut value) = resolve_inline_value(value)
                 {
-                    if let CssValue::Number(v) = value {
-                        value = CssValue::Length(v, Unit::Px);
+                    if let Some(CssValue::Number(v)) = value.try_as_single() {
+                        value = SeparatedCssValues::single(CssValue::Length(*v, Unit::Px));
                     }
                     apply_declaration(
                         attr,
@@ -692,7 +733,7 @@ pub fn build_layout_and_info_from_snapshot(
 
             // Apply CSS declarations.
             perf_scope!(apply_decl);
-            let mut anim_effective: std::collections::HashMap<String, CssValue> =
+            let mut anim_effective: std::collections::HashMap<String, SeparatedCssValues> =
                 std::collections::HashMap::new();
             let mut anim_transition = anim_parse::TransitionInputs::default();
             let mut anim_animation = anim_parse::AnimationInputs::default();
@@ -869,27 +910,29 @@ pub fn build_layout_and_info_from_snapshot(
                     // Fallback/computed base values to improve transition detection.
                     base_values
                         .entry("opacity".to_string())
-                        .or_insert(CssValue::Number(container_style.opacity));
+                        .or_insert(SeparatedCssValues::single(CssValue::Number(
+                            container_style.opacity,
+                        )));
                     base_values.entry("color".to_string()).or_insert_with(|| {
-                        CssValue::Color(format!(
+                        SeparatedCssValues::single(CssValue::Color(format!(
                             "{:02x}{:02x}{:02x}{:02x}",
                             text_style.color.0,
                             text_style.color.1,
                             text_style.color.2,
                             text_style.color.3
-                        ))
+                        )))
                     });
                     base_values
                         .entry("transform".to_string())
-                        .or_insert(CssValue::Keyword("none".into()));
+                        .or_insert(SeparatedCssValues::single(CssValue::Keyword("none".into())));
                     if let Some(color) = container_style.background.color {
                         base_values
                             .entry("background-color".to_string())
                             .or_insert_with(|| {
-                                CssValue::Color(format!(
+                                SeparatedCssValues::single(CssValue::Color(format!(
                                     "{:02x}{:02x}{:02x}{:02x}",
                                     color.0, color.1, color.2, color.3
-                                ))
+                                )))
                             });
                     }
 
@@ -1010,10 +1053,10 @@ pub fn build_layout_and_info_from_snapshot(
             }
 
             // ── Inline SVG ──
-            // An `<svg>` is atomic: its vector content rides on the layout
-            // node instead of being laid out as child boxes. Collect the
-            // viewBox and its single-color `<path>` subtree up front.
-            let svg_content = if html_node.tag_name() == Some("svg") {
+            // An `<svg>` is atomic even when it has no viewBox or paintable
+            // child shapes. Its children must not participate in HTML flow.
+            let is_svg_element = html_node.tag_name() == Some("svg");
+            let svg_content = if is_svg_element {
                 collect_svg(
                     snapshot,
                     stack[top_idx].dom,
@@ -1024,10 +1067,10 @@ pub fn build_layout_and_info_from_snapshot(
                 None
             };
 
-            // Per CSS-SIZING the auto height of an atomic SVG with a definite
-            // width and an intrinsic aspect ratio (its viewBox) is the width
-            // divided by that ratio (used when only a width is specified,
-            // e.g. `svg { width: 100px }` with no height).
+            // SVG viewBox dimensions provide an intrinsic ratio even when the
+            // CSS width is percentage-based. With both dimensions auto, use
+            // the SVG replaced-element default object size (300×150), fitting
+            // the viewBox ratio into it.
             if let Some(SvgContent {
                 view_box: (_, _, vbw, vbh),
                 ..
@@ -1035,20 +1078,39 @@ pub fn build_layout_and_info_from_snapshot(
                 && *vbw > 0.0
                 && *vbh > 0.0
             {
-                if container_style.aspect_ratio.is_some_and(|r| r.auto) {
-                    style.aspect_ratio = Some(ui_layout::AspectRatio::new(*vbw / *vbh));
-                } else if style.aspect_ratio.is_none()
-                    && matches!(style.size.height, LengthOrAuto::Auto)
-                    && let LengthOrAuto::Length(Length::Px(width_px)) = style.size.width
-                    && width_px > 0.0
+                let svg_ratio = *vbw / *vbh;
+                if container_style.aspect_ratio.is_none()
+                    || container_style.aspect_ratio.is_some_and(|ratio| ratio.auto)
                 {
-                    style.size.height = LengthOrAuto::Length(Length::Px(width_px * *vbh / *vbw));
+                    style.aspect_ratio = Some(ui_layout::AspectRatio::new(svg_ratio));
+                }
+                if matches!(style.size.width, LengthOrAuto::Auto)
+                    && matches!(style.size.height, LengthOrAuto::Auto)
+                {
+                    let ratio = container_style
+                        .aspect_ratio
+                        .map(|ratio| ratio.numerator / ratio.denominator)
+                        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+                        .unwrap_or(svg_ratio);
+                    let (width, height) = if ratio > 2.0 {
+                        (300.0, 300.0 / ratio)
+                    } else {
+                        (150.0 * ratio, 150.0)
+                    };
+                    style.size.width = LengthOrAuto::Length(Length::Px(width));
+                    style.size.height = LengthOrAuto::Length(Length::Px(height));
+                }
+            } else if is_svg_element {
+                if matches!(style.size.width, LengthOrAuto::Auto) {
+                    style.size.width = LengthOrAuto::Length(Length::Px(300.0));
+                }
+                if matches!(style.size.height, LengthOrAuto::Auto) {
+                    style.size.height = LengthOrAuto::Length(Length::Px(150.0));
                 }
             }
 
             // An `<svg>` has no layout children; capture this early so it can
             // survive the move of `svg_content` into the kind construction.
-            let is_svg_element = svg_content.is_some();
 
             let child = Arc::new(InheritedCss {
                 custom_props: custom_properties,
@@ -1089,6 +1151,24 @@ pub fn build_layout_and_info_from_snapshot(
                     .filter(|_| tag != "img")
                     .cloned();
                 if let Some(node) = &reused {
+                    if tag == "button" {
+                        let label = normalize_whitespace(
+                            &snapshot.inner_text(stack[top_idx].dom),
+                            WhiteSpace::Normal,
+                        )
+                        .into_owned();
+                        node.set_label(label);
+                    } else if tag == "input" {
+                        let input_type = html_node
+                            .get_attr("type")
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if matches!(input_type.as_str(), "button" | "submit" | "reset") {
+                            node.set_label(
+                                html_node.get_attr("value").unwrap_or_default().to_string(),
+                            );
+                        }
+                    }
                     let checked = snapshot.node(stack[top_idx].dom).checked;
                     node.set_checked(checked);
                 }
@@ -1274,21 +1354,21 @@ pub fn build_layout_and_info_from_snapshot(
                                 base_values.insert(key.to_string(), v.clone());
                             }
                         }
-                        base_values
-                            .entry("opacity".to_string())
-                            .or_insert(CssValue::Number(container_opacity));
+                        base_values.entry("opacity".to_string()).or_insert(
+                            SeparatedCssValues::single(CssValue::Number(container_opacity)),
+                        );
                         base_values.entry("color".to_string()).or_insert_with(|| {
-                            CssValue::Color(format!(
+                            SeparatedCssValues::single(CssValue::Color(format!(
                                 "{:02x}{:02x}{:02x}{:02x}",
                                 text_style.color.0,
                                 text_style.color.1,
                                 text_style.color.2,
                                 text_style.color.3
-                            ))
+                            )))
                         });
-                        base_values
-                            .entry("transform".to_string())
-                            .or_insert(CssValue::Keyword("none".into()));
+                        base_values.entry("transform".to_string()).or_insert(
+                            SeparatedCssValues::single(CssValue::Keyword("none".into())),
+                        );
                         e.insert(ElementAnimationState {
                             transitions,
                             animations,
@@ -1324,12 +1404,17 @@ pub fn build_layout_and_info_from_snapshot(
             };
 
             let kind = if let Some(SvgContent {
-                view_box, shapes, ..
+                view_box,
+                preserve_aspect_ratio,
+                shapes,
+                text_paths,
             }) = svg_content
             {
                 NodeKind::Svg {
                     view_box,
+                    preserve_aspect_ratio,
                     shapes,
+                    text_paths,
                     scroll_x: overflow.x,
                     scroll_y: overflow.y,
                     scroll_offset_x: 0.0,
@@ -1758,25 +1843,7 @@ pub fn build_layout_and_info_from_snapshot(
 
             // Handle html→body background inheritance.
             let mut final_kind = kind;
-            if snapshot.node(frame.dom).kind.tag_name() == Some("html") {
-                let should_inherit = final_kind.is_container_with_transparent_bg();
-                if should_inherit {
-                    for (_, child_info) in &element_results {
-                        if child_info
-                            .dom_id
-                            .and_then(|id| snapshot.node(id).kind.tag_name())
-                            == Some("body")
-                        {
-                            let child_bg = child_info.kind.container_bg();
-                            if let Some(bg) = child_bg
-                                && let NodeKind::Container { ref mut style, .. } = final_kind
-                            {
-                                style.background = bg.clone();
-                            }
-                        }
-                    }
-                }
-            }
+            inherit_body_background(snapshot, frame.dom, &mut final_kind, &element_results);
 
             #[cfg(any(feature = "profile", debug_assertions))]
             {
@@ -1815,98 +1882,13 @@ pub fn build_layout_and_info_from_snapshot(
             }
 
             // Collapsible whitespace at a block boundary does not create an
-            // anonymous line box. Keeping indentation-only DOM text here made
-            // a block such as Scratch's `.page` start one default line-height
-            // below the viewport.
-            let keep: Vec<bool> = (0..all_layout.len())
-                .map(|index| {
-                    let white_space = match &all_info[index].kind {
-                        NodeKind::Text { flow_style, .. } => flow_style.white_space,
-                        _ => WhiteSpace::Normal,
-                    };
-                    let collapsible = is_collapsible_whitespace_info(&all_info[index], white_space);
-                    let next_to_block = index == 0
-                        || index + 1 == all_layout.len()
-                        || index
-                            .checked_sub(1)
-                            .is_some_and(|previous| is_block_layout_child(&all_layout[previous]))
-                        || all_layout.get(index + 1).is_some_and(is_block_layout_child);
-                    !(collapsible && next_to_block)
-                })
-                .collect();
-            all_layout = all_layout
-                .into_iter()
-                .zip(&keep)
-                .filter_map(|(layout, keep)| keep.then_some(layout))
-                .collect();
-            all_info = all_info
-                .into_iter()
-                .zip(keep)
-                .filter_map(|(info, keep)| keep.then_some(info))
-                .collect();
+            // anonymous line box.
+            let (filtered_layout, filtered_info) =
+                drop_block_boundary_whitespace(all_layout, all_info);
+            all_layout = filtered_layout;
+            all_info = filtered_info;
 
-            // In the block-in-inline case with only in-flow block children
-            // there are no inline runs before or after the blocks. Represent
-            // the group as a block so ui_layout doesn't add a line for it.
-            if matches!(
-                style.display,
-                Display::OutsideInner {
-                    outer: OuterDisplay::Inline,
-                    inner: InnerDisplay::Flow,
-                }
-            ) && !all_layout.is_empty()
-                && all_layout.iter().all(|child| {
-                    child.node().is_some_and(|node| {
-                        node.style().display.outer() == Some(OuterDisplay::Block)
-                            && !node.style().position.kind.is_out_of_flow()
-                    })
-                })
-            {
-                style.display = Display::OutsideInner {
-                    outer: OuterDisplay::Block,
-                    inner: InnerDisplay::Flow,
-                };
-            }
-
-            // Grid and flex items are blockified by CSS Display. Keeping an
-            // inline direct child makes its text-flow coordinates remain in
-            // the parent's inline space, so item placement cannot move the
-            // text with its box.
-            if matches!(
-                style.display.inner(),
-                Some(InnerDisplay::Grid | InnerDisplay::Flex)
-            ) {
-                if style.display.inner() == Some(InnerDisplay::Grid) {
-                    let columns = explicit_grid_track_count(&style.grid_template_columns);
-                    let rows = explicit_grid_track_count(&style.grid_template_rows);
-                    let named_lines = match &final_kind {
-                        NodeKind::Container { style, .. } => style.grid_column_lines.as_slice(),
-                        _ => &[],
-                    };
-                    for (index, child) in all_layout.iter_mut().enumerate() {
-                        if let LayoutChild::Node(child) = child {
-                            if let Some(info) = all_info.get(index) {
-                                resolve_named_grid_placement(child, info, named_lines);
-                            }
-                            resolve_named_grid_area(child, &style.grid_template_areas);
-                            resolve_grid_end_line(&mut child.style_mut().grid_column, columns);
-                            resolve_grid_end_line(&mut child.style_mut().grid_row, rows);
-                        }
-                    }
-                }
-                for child in &mut all_layout {
-                    if let LayoutChild::Node(child) = child
-                        && child.style().display.outer() == Some(OuterDisplay::Inline)
-                        && !child.style().position.kind.is_out_of_flow()
-                        && let Display::OutsideInner { inner, .. } = child.style().display
-                    {
-                        child.style_mut().display = Display::OutsideInner {
-                            outer: OuterDisplay::Block,
-                            inner,
-                        };
-                    }
-                }
-            }
+            blockify_container_children(&mut style, &final_kind, &mut all_layout, &all_info);
 
             let layout = LayoutNode::with_children(style, all_layout);
             let info = InfoNode {
@@ -2003,14 +1985,160 @@ pub fn build_layout_and_info_from_snapshot(
         ),
     );
 
+    let (layout, info_node) = finalize_layout_tree(results, root, snapshot, viewport);
+    (layout, info_node, animation_inputs)
+}
+
+/// Inherits a transparent `<html>` background from its `<body>` child.
+fn inherit_body_background(
+    snapshot: &DomSnapshot,
+    dom: NodeId,
+    final_kind: &mut NodeKind,
+    element_results: &[(LayoutChild, InfoNode)],
+) {
+    if snapshot.node(dom).kind.tag_name() != Some("html") {
+        return;
+    }
+    if !final_kind.is_container_with_transparent_bg() {
+        return;
+    }
+    for (_, child_info) in element_results {
+        if child_info
+            .dom_id
+            .and_then(|id| snapshot.node(id).kind.tag_name())
+            == Some("body")
+        {
+            let child_bg = child_info.kind.container_bg();
+            if let Some(bg) = child_bg
+                && let NodeKind::Container { style, .. } = final_kind
+            {
+                style.background = bg.clone();
+            }
+        }
+    }
+}
+
+/// Drops collapsible whitespace text children that sit at a block boundary.
+fn drop_block_boundary_whitespace(
+    all_layout: Vec<LayoutChild>,
+    all_info: Vec<InfoNode>,
+) -> (Vec<LayoutChild>, Vec<InfoNode>) {
+    let keep: Vec<bool> = (0..all_layout.len())
+        .map(|index| {
+            let white_space = match &all_info[index].kind {
+                NodeKind::Text { flow_style, .. } => flow_style.white_space,
+                _ => WhiteSpace::Normal,
+            };
+            let collapsible = is_collapsible_whitespace_info(&all_info[index], white_space);
+            let next_to_block = index == 0
+                || index + 1 == all_layout.len()
+                || index
+                    .checked_sub(1)
+                    .is_some_and(|previous| is_block_layout_child(&all_layout[previous]))
+                || all_layout.get(index + 1).is_some_and(is_block_layout_child);
+            !(collapsible && next_to_block)
+        })
+        .collect();
+    let layout = all_layout
+        .into_iter()
+        .zip(&keep)
+        .filter_map(|(layout, keep)| keep.then_some(layout))
+        .collect();
+    let info = all_info
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(info, keep)| keep.then_some(info))
+        .collect();
+    (layout, info)
+}
+
+/// Blockifies children of block-in-inline, grid, and flex containers.
+fn blockify_container_children(
+    container_style: &mut Style,
+    final_kind: &NodeKind,
+    all_layout: &mut [LayoutChild],
+    all_info: &[InfoNode],
+) {
+    // In the block-in-inline case with only in-flow block children
+    // there are no inline runs before or after the blocks. Represent
+    // the group as a block so ui_layout doesn't add a line for it.
+    if matches!(
+        container_style.display,
+        Display::OutsideInner {
+            outer: OuterDisplay::Inline,
+            inner: InnerDisplay::Flow,
+        }
+    ) && !all_layout.is_empty()
+        && all_layout.iter().all(|child| {
+            child.node().is_some_and(|node| {
+                node.style().display.outer() == Some(OuterDisplay::Block)
+                    && !node.style().position.kind.is_out_of_flow()
+            })
+        })
+    {
+        container_style.display = Display::OutsideInner {
+            outer: OuterDisplay::Block,
+            inner: InnerDisplay::Flow,
+        };
+    }
+
+    // Grid and flex items are blockified by CSS Display. Keeping an
+    // inline direct child makes its text-flow coordinates remain in
+    // the parent's inline space, so item placement cannot move the
+    // text with its box.
+    if matches!(
+        container_style.display.inner(),
+        Some(InnerDisplay::Grid | InnerDisplay::Flex)
+    ) {
+        if container_style.display.inner() == Some(InnerDisplay::Grid) {
+            let columns = explicit_grid_track_count(&container_style.grid_template_columns);
+            let rows = explicit_grid_track_count(&container_style.grid_template_rows);
+            let named_lines = match final_kind {
+                NodeKind::Container { style, .. } => style.grid_column_lines.as_slice(),
+                _ => &[],
+            };
+            for (index, child) in all_layout.iter_mut().enumerate() {
+                if let LayoutChild::Node(child) = child {
+                    if let Some(info) = all_info.get(index) {
+                        resolve_named_grid_placement(child, info, named_lines);
+                    }
+                    resolve_named_grid_area(child, &container_style.grid_template_areas);
+                    resolve_grid_end_line(&mut child.style_mut().grid_column, columns);
+                    resolve_grid_end_line(&mut child.style_mut().grid_row, rows);
+                }
+            }
+        }
+        for child in all_layout.iter_mut() {
+            if let LayoutChild::Node(child) = child
+                && child.style().display.outer() == Some(OuterDisplay::Inline)
+                && !child.style().position.kind.is_out_of_flow()
+                && let Display::OutsideInner { inner, .. } = child.style().display
+            {
+                child.style_mut().display = Display::OutsideInner {
+                    outer: OuterDisplay::Block,
+                    inner,
+                };
+            }
+        }
+    }
+}
+
+/// Moves the root's built tree out of `results` and applies final tree fixes.
+fn finalize_layout_tree(
+    mut results: HashMap<NodeId, (LayoutNode, InfoNode)>,
+    root: NodeId,
+    snapshot: &DomSnapshot,
+    viewport: (f32, f32),
+) -> (LayoutNode, InfoNode) {
     let (mut layout, mut info_node) = results
         .remove(&root)
         .expect("root must have been processed");
     snapshot.with_layout_stack(|| {
         layout_fix::stretch_single_implicit_grid_column(&mut layout);
         flatten_display_contents(&mut layout, &mut info_node);
+        layout_fix::resolve_grid_content_tracks(&mut layout, &mut info_node, viewport);
     });
-    (layout, info_node, animation_inputs)
+    (layout, info_node)
 }
 
 /// Flatten `display: contents` elements out of the built layout/info trees.
@@ -2061,8 +2189,8 @@ fn flatten_display_contents(layout: &mut LayoutNode, info: &mut InfoNode) {
 
 fn collect_animation_decl(
     name: &str,
-    value: &CssValue,
-    effective: &mut std::collections::HashMap<String, CssValue>,
+    value: &SeparatedCssValues,
+    effective: &mut std::collections::HashMap<String, SeparatedCssValues>,
     transition: &mut anim_parse::TransitionInputs,
     animation: &mut anim_parse::AnimationInputs,
 ) {
@@ -2074,7 +2202,7 @@ fn collect_animation_decl(
         "transition-timing-function" => transition.timing_function = Some(value.clone()),
         "transition" => {
             // MVP shorthand: per-comma group parse property, times, easing.
-            let groups = split_css_comma_groups(value);
+            let groups = value.comma_groups();
             let mut props: Vec<CssValue> = Vec::new();
             let mut durs: Vec<CssValue> = Vec::new();
             let mut delays: Vec<CssValue> = Vec::new();
@@ -2083,21 +2211,20 @@ fn collect_animation_decl(
                 let mut prop: Option<CssValue> = None;
                 let mut times: Vec<CssValue> = Vec::new();
                 let mut easing: Option<CssValue> = None;
-                for item in flatten_css_value_items(&group) {
-                    if anim_parse::parse_time_ms(&item).is_some() {
+                for item in group.iter().map(|item| &item.value) {
+                    if anim_parse::parse_time_ms(item).is_some() {
                         if times.len() < 2 {
-                            times.push(item);
+                            times.push(item.clone());
                         }
                         continue;
                     }
-                    if easing.is_none() && anim_parse::parse_easing(&item).is_some() {
-                        easing = Some(item);
+                    if easing.is_none() && anim_parse::parse_easing(item).is_some() {
+                        easing = Some(item.clone());
                         continue;
                     }
-                    if prop.is_none()
-                        && let CssValue::Keyword(_) | CssValue::String(_) = item
+                    if prop.is_none() && matches!(item, CssValue::Keyword(_) | CssValue::String(_))
                     {
-                        prop = Some(item);
+                        prop = Some(item.clone());
                     }
                 }
                 props.push(prop.unwrap_or_else(|| CssValue::Keyword("all".into())));
@@ -2116,10 +2243,10 @@ fn collect_animation_decl(
                 easings.push(easing.unwrap_or_else(|| CssValue::Keyword("ease".into())));
             }
             if !props.is_empty() {
-                transition.property = Some(join_css_comma_groups(props));
-                transition.duration = Some(join_css_comma_groups(durs));
-                transition.delay = Some(join_css_comma_groups(delays));
-                transition.timing_function = Some(join_css_comma_groups(easings));
+                transition.property = Some(SeparatedCssValues::comma(props));
+                transition.duration = Some(SeparatedCssValues::comma(durs));
+                transition.delay = Some(SeparatedCssValues::comma(delays));
+                transition.timing_function = Some(SeparatedCssValues::comma(easings));
             }
         }
         "animation-name" => animation.name = Some(value.clone()),
@@ -2132,7 +2259,7 @@ fn collect_animation_decl(
         "animation-play-state" => animation.play_state = Some(value.clone()),
         "animation" => {
             // MVP shorthand: parse common tokens per comma group.
-            let groups = split_css_comma_groups(value);
+            let groups = value.comma_groups();
             let mut names: Vec<CssValue> = Vec::new();
             let mut durs: Vec<CssValue> = Vec::new();
             let mut delays: Vec<CssValue> = Vec::new();
@@ -2149,35 +2276,34 @@ fn collect_animation_decl(
                 let mut dir: Option<CssValue> = None;
                 let mut fill: Option<CssValue> = None;
                 let mut state: Option<CssValue> = None;
-                for item in flatten_css_value_items(&group) {
-                    if anim_parse::parse_time_ms(&item).is_some() && times.len() < 2 {
-                        times.push(item);
+                for item in group.iter().map(|item| &item.value) {
+                    if anim_parse::parse_time_ms(item).is_some() && times.len() < 2 {
+                        times.push(item.clone());
                         continue;
                     }
-                    if easing.is_none() && anim_parse::parse_easing(&item).is_some() {
-                        easing = Some(item);
+                    if easing.is_none() && anim_parse::parse_easing(item).is_some() {
+                        easing = Some(item.clone());
                         continue;
                     }
-                    if iter.is_none() && anim_parse::parse_iteration_count(&item).is_some() {
-                        iter = Some(item);
+                    if iter.is_none() && anim_parse::parse_iteration_count(item).is_some() {
+                        iter = Some(item.clone());
                         continue;
                     }
-                    if dir.is_none() && anim_parse::parse_direction(&item).is_some() {
-                        dir = Some(item);
+                    if dir.is_none() && anim_parse::parse_direction(item).is_some() {
+                        dir = Some(item.clone());
                         continue;
                     }
-                    if fill.is_none() && anim_parse::parse_fill_mode(&item).is_some() {
-                        fill = Some(item);
+                    if fill.is_none() && anim_parse::parse_fill_mode(item).is_some() {
+                        fill = Some(item.clone());
                         continue;
                     }
-                    if state.is_none() && anim_parse::parse_play_state(&item).is_some() {
-                        state = Some(item);
+                    if state.is_none() && anim_parse::parse_play_state(item).is_some() {
+                        state = Some(item.clone());
                         continue;
                     }
-                    if name.is_none()
-                        && let CssValue::Keyword(_) | CssValue::String(_) = item
+                    if name.is_none() && matches!(item, CssValue::Keyword(_) | CssValue::String(_))
                     {
-                        name = Some(item);
+                        name = Some(item.clone());
                     }
                 }
                 names.push(name.unwrap_or_else(|| CssValue::Keyword("none".into())));
@@ -2200,14 +2326,14 @@ fn collect_animation_decl(
                 states.push(state.unwrap_or_else(|| CssValue::Keyword("running".into())));
             }
             if !names.is_empty() {
-                animation.name = Some(join_css_comma_groups(names));
-                animation.duration = Some(join_css_comma_groups(durs));
-                animation.delay = Some(join_css_comma_groups(delays));
-                animation.timing_function = Some(join_css_comma_groups(easings));
-                animation.iteration_count = Some(join_css_comma_groups(iters));
-                animation.direction = Some(join_css_comma_groups(dirs));
-                animation.fill_mode = Some(join_css_comma_groups(fills));
-                animation.play_state = Some(join_css_comma_groups(states));
+                animation.name = Some(SeparatedCssValues::comma(names));
+                animation.duration = Some(SeparatedCssValues::comma(durs));
+                animation.delay = Some(SeparatedCssValues::comma(delays));
+                animation.timing_function = Some(SeparatedCssValues::comma(easings));
+                animation.iteration_count = Some(SeparatedCssValues::comma(iters));
+                animation.direction = Some(SeparatedCssValues::comma(dirs));
+                animation.fill_mode = Some(SeparatedCssValues::comma(fills));
+                animation.play_state = Some(SeparatedCssValues::comma(states));
             }
         }
         _ => {}
@@ -2242,55 +2368,6 @@ fn collect_animation_decl(
     ) {
         effective.insert(lname, value.clone());
     }
-}
-
-fn split_css_comma_groups(value: &CssValue) -> Vec<Vec<CssValue>> {
-    match value {
-        CssValue::List(items) => {
-            let mut groups: Vec<Vec<CssValue>> = vec![Vec::new()];
-            for item in items {
-                if matches!(item, CssValue::Keyword(k) if k == ",") {
-                    groups.push(Vec::new());
-                } else {
-                    groups.last_mut().unwrap().push(item.clone());
-                }
-            }
-            if groups.is_empty() {
-                vec![vec![]]
-            } else {
-                groups
-            }
-        }
-        other => vec![vec![other.clone()]],
-    }
-}
-
-fn flatten_css_value_items(items: &[CssValue]) -> Vec<CssValue> {
-    let mut out = Vec::new();
-    for item in items {
-        match item {
-            CssValue::List(inner) => out.extend(inner.clone()),
-            _ => out.push(item.clone()),
-        }
-    }
-    out
-}
-
-fn join_css_comma_groups(groups: Vec<CssValue>) -> CssValue {
-    if groups.len() <= 1 {
-        return groups
-            .into_iter()
-            .next()
-            .unwrap_or(CssValue::Keyword("none".into()));
-    }
-    let mut out: Vec<CssValue> = Vec::new();
-    for (i, g) in groups.into_iter().enumerate() {
-        if i > 0 {
-            out.push(CssValue::Keyword(",".into()));
-        }
-        out.push(g);
-    }
-    CssValue::List(out)
 }
 
 // ── Whitespace helpers ──────────────────────────────────────────────────────
@@ -2827,7 +2904,7 @@ fn build_pseudo_slot(
         declaration_apply_key(&declaration.name, declaration.order, hoisted.as_deref())
     });
 
-    let mut content: Option<CssValue> = None;
+    let mut content: Option<SeparatedCssValues> = None;
     for declaration in cascade {
         if declaration.name.starts_with("--") {
             continue;
@@ -2860,29 +2937,29 @@ fn build_pseudo_slot(
     }
 
     // Generated content: resolve `content` value to text, or `none`/`normal`/omitted.
-    let content_text = match &content {
+    let content_text = match content.as_ref().map(SeparatedCssValues::as_separated_slice) {
         None => String::new(),
-        Some(CssValue::Keyword(k))
+        Some(separated_css_values_pat![Keyword(k)])
             if k.eq_ignore_ascii_case("none") || k.eq_ignore_ascii_case("normal") =>
         {
             String::new()
         }
-        Some(CssValue::Keyword(k)) => match k.to_ascii_lowercase().as_str() {
+        Some(separated_css_values_pat![Keyword(k)]) => match k.to_ascii_lowercase().as_str() {
             "open-quote" => "\"".to_string(),
             "close-quote" => "\"".to_string(),
             "no-open-quote" | "no-close-quote" => String::new(),
             _ => String::new(),
         },
-        Some(CssValue::String(s)) => s.clone(),
-        Some(CssValue::Function(fn_name, args)) => {
+        Some(separated_css_values_pat![String(s)]) => s.clone(),
+        Some(separated_css_values_pat![Function(fn_name, args)]) => {
             resolve_content_function(fn_name, args, get_attr, counter_state)
         }
-        Some(CssValue::List(items)) => {
+        Some(items) => {
             // `content: "a" attr(data-label) "b"` concatenates strings and
             // resolved function values.
             let mut joined = String::new();
             for item in items {
-                match item {
+                match &item.value {
                     CssValue::String(s) => joined.push_str(s.as_str()),
                     CssValue::Keyword(k) => match k.to_ascii_lowercase().as_str() {
                         "open-quote" => joined.push('"'),
@@ -2902,16 +2979,16 @@ fn build_pseudo_slot(
             }
             joined
         }
-        Some(_) => String::new(),
     };
 
     // `content: url(...)` renders the image as a background layer on the
     // pseudo-element, so it paints even when there is no text content.
-    if let Some(CssValue::Function(fn_name, args)) = &content
+    if let Some(content) = content.as_ref()
+        && let separated_css_values_pat![Function(fn_name, args)] = content.as_separated_slice()
         && fn_name.eq_ignore_ascii_case("url")
     {
-        for arg_group in args.iter().flatten() {
-            if let CssValue::String(source) = arg_group {
+        for arg in args.as_separated_slice() {
+            if let CssValue::String(source) = &arg.value {
                 container_style.background.layers.push(
                     crate::engine::layouter::types::BackgroundLayer {
                         image: Some(crate::engine::layouter::types::BackgroundImage::Image {
@@ -2921,6 +2998,7 @@ fn build_pseudo_slot(
                         position: Default::default(),
                         size: Default::default(),
                         repeat: Default::default(),
+                        ..Default::default()
                     },
                 );
                 break;
@@ -3029,42 +3107,23 @@ fn build_pseudo_slot(
 /// - `url(...)` — image source; handled separately as a replaced element.
 fn resolve_content_function(
     fn_name: &str,
-    args: &[Vec<CssValue>],
+    args: &SeparatedCssValues,
     get_attr: &dyn Fn(&str) -> Option<String>,
     counter_state: &HashMap<String, i32>,
 ) -> String {
-    let flat: Vec<&CssValue> = args.iter().flatten().collect();
-
     match fn_name {
-        "attr" => {
-            if let Some(CssValue::String(attr_name)) = flat.first() {
-                get_attr(attr_name).unwrap_or_default()
-            } else if let Some(CssValue::Keyword(attr_name)) = flat.first() {
-                get_attr(attr_name).unwrap_or_default()
-            } else {
-                String::new()
-            }
-        }
-        "counter" => {
-            if let Some(CssValue::Keyword(name)) = flat.first() {
-                counter_state
-                    .get(name.as_str())
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "0".to_string())
-            } else {
-                "0".to_string()
-            }
-        }
-        "counters" => {
-            if let Some(CssValue::Keyword(name)) = flat.first() {
-                counter_state
-                    .get(name.as_str())
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "0".to_string())
-            } else {
-                "0".to_string()
-            }
-        }
+        "attr" => match args.first() {
+            Some(CssValue::String(attr_name)) => get_attr(attr_name).unwrap_or_default(),
+            Some(CssValue::Keyword(attr_name)) => get_attr(attr_name).unwrap_or_default(),
+            _ => String::new(),
+        },
+        "counter" | "counters" => match args.first() {
+            Some(CssValue::Keyword(name)) => counter_state
+                .get(name.as_str())
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "0".to_string()),
+            _ => "0".to_string(),
+        },
         "url" => String::new(),
         _ => String::new(),
     }
@@ -3077,34 +3136,25 @@ fn resolve_content_function(
 /// - `counter-reset: section 5` → [("section", 5)]
 /// - `counter-reset: section 5 subsection 0` → [("section", 5), ("subsection", 0)]
 /// - `counter-reset: none` → []
-fn parse_counter_reset(value: &CssValue) -> Vec<(String, i32)> {
-    match value {
-        CssValue::Keyword(k) if k.eq_ignore_ascii_case("none") => Vec::new(),
-        CssValue::List(items) => {
-            let mut result = Vec::new();
-            let mut iter = items.iter();
-            while let Some(name_val) = iter.next() {
-                let name = match name_val {
-                    CssValue::Keyword(k) => k.to_string(),
-                    _ => continue,
-                };
-                let val = match iter.next() {
-                    Some(CssValue::Number(n)) => *n as i32,
-                    _ => 0,
-                };
-                result.push((name, val));
-            }
-            result
-        }
-        CssValue::Keyword(k) => {
-            if k.eq_ignore_ascii_case("none") {
-                Vec::new()
-            } else {
-                vec![(k.to_string(), 0)]
-            }
-        }
-        _ => Vec::new(),
+fn parse_counter_reset(value: &SeparatedCssValues) -> Vec<(String, i32)> {
+    if value.len() == 1
+        && matches!(value.first(), Some(CssValue::Keyword(k)) if k.eq_ignore_ascii_case("none"))
+    {
+        return Vec::new();
     }
+    let mut result = Vec::new();
+    let mut iter = value.as_separated_slice().iter();
+    while let Some(name_val) = iter.next() {
+        let CssValue::Keyword(k) = &name_val.value else {
+            continue;
+        };
+        let val = match iter.next().map(|item| &item.value) {
+            Some(CssValue::Number(n)) => *n as i32,
+            _ => 0,
+        };
+        result.push((k.to_string(), val));
+    }
+    result
 }
 
 /// Parse `counter-increment` value into a list of (name, amount) pairs.
@@ -3113,34 +3163,25 @@ fn parse_counter_reset(value: &CssValue) -> Vec<(String, i32)> {
 /// - `counter-increment: section` → [("section", 1)]
 /// - `counter-increment: section 2` → [("section", 2)]
 /// - `counter-increment: section 2 subsection -1` → [("section", 2), ("subsection", -1)]
-fn parse_counter_increment(value: &CssValue) -> Vec<(String, i32)> {
-    match value {
-        CssValue::Keyword(k) if k.eq_ignore_ascii_case("none") => Vec::new(),
-        CssValue::List(items) => {
-            let mut result = Vec::new();
-            let mut iter = items.iter();
-            while let Some(name_val) = iter.next() {
-                let name = match name_val {
-                    CssValue::Keyword(k) => k.to_string(),
-                    _ => continue,
-                };
-                let val = match iter.next() {
-                    Some(CssValue::Number(n)) => *n as i32,
-                    _ => 1,
-                };
-                result.push((name, val));
-            }
-            result
-        }
-        CssValue::Keyword(k) => {
-            if k.eq_ignore_ascii_case("none") {
-                Vec::new()
-            } else {
-                vec![(k.to_string(), 1)]
-            }
-        }
-        _ => Vec::new(),
+fn parse_counter_increment(value: &SeparatedCssValues) -> Vec<(String, i32)> {
+    if value.len() == 1
+        && matches!(value.first(), Some(CssValue::Keyword(k)) if k.eq_ignore_ascii_case("none"))
+    {
+        return Vec::new();
     }
+    let mut result = Vec::new();
+    let mut iter = value.as_separated_slice().iter();
+    while let Some(name_val) = iter.next() {
+        let CssValue::Keyword(k) = &name_val.value else {
+            continue;
+        };
+        let val = match iter.next().map(|item| &item.value) {
+            Some(CssValue::Number(n)) => *n as i32,
+            _ => 1,
+        };
+        result.push((k.to_string(), val));
+    }
+    result
 }
 
 // ── Color scheme resolution ─────────────────────────────────────────────────
@@ -3156,7 +3197,7 @@ enum ColorSchemePref {
 }
 
 /// Parses the winning `color-scheme` declaration into a preference.
-fn color_scheme_pref(value: Option<&CssValue>) -> ColorSchemePref {
+fn color_scheme_pref(value: Option<&SeparatedCssValues>) -> ColorSchemePref {
     let Some(value) = value else {
         return ColorSchemePref::Normal;
     };
@@ -3172,16 +3213,10 @@ fn color_scheme_pref(value: Option<&CssValue>) -> ColorSchemePref {
             _ => {}
         }
     };
-    match value {
-        CssValue::Keyword(k) => push(k),
-        CssValue::List(items) => {
-            for item in items {
-                if let CssValue::Keyword(k) = item {
-                    push(k);
-                }
-            }
+    for item in value.iter() {
+        if let CssValue::Keyword(k) = item {
+            push(k);
         }
-        _ => {}
     }
     if !has {
         ColorSchemePref::Normal
@@ -3199,7 +3234,7 @@ fn color_scheme_pref(value: Option<&CssValue>) -> ColorSchemePref {
 /// Computes the used color scheme of an element from its `color-scheme`
 /// declaration, the inherited scheme, and the system preference.
 fn resolve_used_color_scheme(
-    declaration: Option<&CssValue>,
+    declaration: Option<&SeparatedCssValues>,
     inherited: ColorScheme,
     system: ColorScheme,
 ) -> ColorScheme {

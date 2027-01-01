@@ -19,6 +19,7 @@ use super::{
     ChannelModuleFetcher, IframeContentSnapshot, JsDevToolsRequest, JsDynamicImageRequest,
     JsDynamicScriptRequest, JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse,
     JsIframeFetchRequest, JsLayoutMetrics, JsModuleFetchRequest, JsRuntime, JsTraceBatch,
+    JsWorkerRequest,
 };
 use crate::engine::layouter::dom_snapshot::DomSnapshot;
 use crate::engine::permissions::Permissions;
@@ -52,6 +53,10 @@ pub enum JsTask {
     SetLayoutMetrics {
         metrics: Option<HashMap<u64, JsLayoutMetrics>>,
         computed_styles: Option<HashMap<u64, Vec<(String, String)>>>,
+        /// Whether to run the post-layout observer stage after applying the
+        /// snapshot. False for the final geometry publish after the automatic
+        /// re-pass budget is spent.
+        evaluate_observers: bool,
     },
     /// Execute a classic (blocking or deferred) script.
     RunScript {
@@ -146,6 +151,13 @@ pub enum JsTask {
         id: u64,
         source: String,
     },
+    /// Deliver queued messages to started ports and Worker objects.
+    DeliverMessagePorts,
+    /// Report a Worker startup failure to the page Worker object.
+    WorkerError {
+        worker_id: u64,
+        message: String,
+    },
     /// Replace the JS thread's mirror DOM with the UI's tree (write-backs).
     UpdateDom {
         snapshot: DomSnapshot,
@@ -185,6 +197,8 @@ pub struct JsTaskResult {
     pub(crate) dynamic_script_requests: Vec<JsDynamicScriptRequest>,
     /// Dynamically inserted stylesheet links discovered while running this task.
     pub(crate) dynamic_style_requests: Vec<JsDynamicStyleRequest>,
+    /// Page `Worker` create/terminate requests discovered while running this task.
+    pub(crate) worker_requests: Vec<JsWorkerRequest>,
     /// Images created or populated while running this task.
     pub(crate) dynamic_image_requests: Vec<JsDynamicImageRequest>,
     /// Top-level navigation URLs requested by scripts while running this task.
@@ -296,6 +310,7 @@ impl JsProcessor {
                 let dynamic_script_requests = runtime.take_dynamic_script_requests();
                 let dynamic_style_requests = runtime.take_dynamic_style_requests();
                 let dynamic_image_requests = runtime.take_dynamic_image_requests();
+                let worker_requests = runtime.take_worker_requests();
                 let navigation_requests = runtime.take_navigations();
                 // A host callback run while collecting (or a reaction queued by
                 // one) can also queue follow-up work; settle once more so the
@@ -329,6 +344,7 @@ impl JsProcessor {
                     dynamic_script_requests,
                     dynamic_style_requests,
                     dynamic_image_requests,
+                    worker_requests,
                     navigation_requests,
                     next_timer_due_in_ms: runtime.next_timer_due_in_ms(),
                     version,
@@ -411,12 +427,21 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
         JsTask::SetLayoutMetrics {
             metrics,
             computed_styles,
+            evaluate_observers,
         } => {
             if let Some(metrics) = metrics {
                 runtime.set_layout_metrics_by_dom_id(metrics);
             }
             if let Some(computed_styles) = computed_styles {
                 runtime.set_computed_styles_by_dom_id(computed_styles);
+            }
+            // Post-layout observer stage: judge observers against the geometry
+            // that was just applied. Their callbacks run when the runtime
+            // settles jobs after this task, before any queued `Scroll` task
+            // is processed. The final publish after the re-pass budget is
+            // spent skips this stage.
+            if evaluate_observers {
+                runtime.evaluate_post_layout_observers();
             }
             false
         }
@@ -498,6 +523,14 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
         }
         JsTask::EvaluateConsole { id, source } => {
             runtime.evaluate_console(id, &source);
+            true
+        }
+        JsTask::DeliverMessagePorts => {
+            runtime.deliver_pending_ports();
+            true
+        }
+        JsTask::WorkerError { worker_id, message } => {
+            runtime.dispatch_worker_error(worker_id, message);
             true
         }
         JsTask::UpdateDom { snapshot } => {

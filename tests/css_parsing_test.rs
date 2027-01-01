@@ -1,5 +1,6 @@
 use orinium_browser::engine::css::parser::{CssNodeType, Parser};
 use orinium_browser::engine::css::values::{CssValue, Unit};
+use orinium_browser::separated_css_values_pat;
 
 #[test]
 fn test_parse_all_css_syntax() {
@@ -240,34 +241,39 @@ fn test_parse_css_round_function() {
         panic!("expected declaration");
     };
     assert_eq!(name, "width");
-    let CssValue::Function(fn_name, args) = value else {
+    let separated_css_values_pat![Function(fn_name, args)] = value.as_separated_slice() else {
         panic!("expected round() function, got {:?}", value);
     };
     assert_eq!(fn_name, "round");
-    assert_eq!(args.len(), 3, "round() should keep its three arguments");
-    assert_eq!(args[0], vec![CssValue::Keyword("up".into())]);
+    let groups: Vec<_> = args.comma_groups().collect();
+    assert_eq!(groups.len(), 3, "round() should keep its three arguments");
     assert!(
-        matches!(args[1].as_slice(), [CssValue::Function(nested, _)] if nested == "calc"),
-        "the value operand should keep its calc() wrapper: {:?}",
-        args[1]
+        matches!(groups[0], [item] if matches!(&item.value, CssValue::Keyword(k) if k == "up"))
     );
-    assert_eq!(args[2], vec![CssValue::Length(25.0, Unit::Px)]);
+    assert!(
+        matches!(groups[1], [item] if matches!(&item.value, CssValue::Function(nested, _) if nested == "calc")),
+        "the value operand should keep its calc() wrapper: {:?}",
+        groups[1]
+    );
+    assert!(matches!(
+        groups[2],
+        [item] if matches!(&item.value, CssValue::Length(v, Unit::Px) if *v == 25.0)
+    ));
 
     // font-size: round(nearest, 1.2, 0.1)
     let CssNodeType::Declaration { name, value } = children[1].node() else {
         panic!("expected declaration");
     };
     assert_eq!(name, "font-size");
-    let CssValue::Function(fn_name, args) = value else {
+    let separated_css_values_pat![Function(fn_name, args)] = value.as_separated_slice() else {
         panic!("expected round() function, got {:?}", value);
     };
     assert_eq!(fn_name, "round");
-    assert_eq!(
-        *args,
-        vec![
-            vec![CssValue::Keyword("nearest".into())],
-            vec![CssValue::Number(1.2)],
-            vec![CssValue::Number(0.1)],
-        ]
+    let groups: Vec<_> = args.comma_groups().collect();
+    assert_eq!(groups.len(), 3);
+    assert!(
+        matches!(groups[0], [item] if matches!(&item.value, CssValue::Keyword(k) if k == "nearest"))
     );
+    assert!(matches!(groups[1], [item] if matches!(&item.value, CssValue::Number(n) if *n == 1.2)));
+    assert!(matches!(groups[2], [item] if matches!(&item.value, CssValue::Number(n) if *n == 0.1)));
 }

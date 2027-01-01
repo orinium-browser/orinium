@@ -1,6 +1,6 @@
 //! Exercise actual ALPN and wire protocols with a private loopback trust store.
 use super::*;
-use crate::platform::network::{NetworkMessage, dispatch_fetches};
+use crate::platform::network::{FetchJob, NetworkMessage, dispatch_fetches};
 use rustls::{
     ServerConfig,
     pki_types::{PrivateKeyDer, pem::PemObject},
@@ -32,7 +32,7 @@ fn run(test: impl AsyncFnOnce(&AsyncNetworkCore)) {
 }
 
 struct Dispatcher {
-    requests: tokio::sync::mpsc::Sender<(NetworkRequest, usize)>,
+    requests: tokio::sync::mpsc::Sender<FetchJob>,
     messages: ipc_channel::ipc::IpcReceiver<NetworkMessage>,
 }
 
@@ -46,14 +46,23 @@ impl Dispatcher {
 
     async fn get(&self, url: String, id: usize) {
         self.requests
-            .send((NetworkRequest::get(url), id))
+            .send(FetchJob::Async {
+                request: NetworkRequest::get(url),
+                msg_id: id,
+            })
             .await
             .unwrap();
     }
 
     async fn receive(&self) -> NetworkMessage {
+        Self::receive_from(&self.messages).await
+    }
+
+    async fn receive_from(
+        messages: &ipc_channel::ipc::IpcReceiver<NetworkMessage>,
+    ) -> NetworkMessage {
         loop {
-            if let Ok(message) = self.messages.try_recv() {
+            if let Ok(message) = messages.try_recv() {
                 return message;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -87,7 +96,7 @@ fn dispatcher_delivers_fast_http1_response_while_first_request_is_pending() {
 }
 
 #[test]
-fn shares_an_open_h2_connection_before_the_first_response() {
+fn worker_shares_pending_ui_connection_and_receives_a_private_reply() {
     run(async |_| {
         let dispatcher = Dispatcher::new(test_state());
         let server = Server::new(&[b"h2"]).await;
@@ -97,13 +106,21 @@ fn shares_an_open_h2_connection_before_the_first_response() {
         let (request, slow) = connection.accept().await.unwrap().unwrap();
         assert_eq!(request.uri().path(), "/slow");
 
-        dispatcher.get(server.url("/fast"), 2).await;
+        let (worker_reply, worker_messages) = ipc_channel::ipc::channel().unwrap();
+        dispatcher
+            .requests
+            .send(FetchJob::Sync {
+                request: NetworkRequest::get(server.url("/fast")),
+                reply: worker_reply,
+            })
+            .await
+            .unwrap();
         let (request, fast) = connection.accept().await.unwrap().unwrap();
         assert_eq!(request.uri().path(), "/fast");
         tokio::spawn(async move { while connection.accept().await.is_some() {} });
         reply(fast, b"fast");
-        let first = dispatcher.receive().await;
-        assert_eq!(first.msg_id, 2);
+        let first = Dispatcher::receive_from(&worker_messages).await;
+        assert_eq!(first.msg_id, 0);
         assert_eq!(first.response.unwrap().body, b"fast");
 
         reply(slow, b"slow");
