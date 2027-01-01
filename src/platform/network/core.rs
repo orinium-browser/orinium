@@ -46,6 +46,15 @@ pub struct AsyncNetworkCore {
 pub(super) struct NetworkClient {
     inner: Arc<SharedNetState>,
     sender_pool: Arc<RwLock<SenderPool>>,
+    insecure_pool: Arc<RwLock<SenderPool>>,
+}
+
+/// A request uses one configuration snapshot, including during DNS and TLS.
+/// Connections negotiated with verification disabled never enter the normal pool.
+struct Transport<'a> {
+    config: &'a NetworkConfig,
+    tls_config: &'a Arc<ClientConfig>,
+    sender_pool: &'a Arc<RwLock<SenderPool>>,
 }
 
 pub(super) fn network_runtime() -> Runtime {
@@ -159,15 +168,6 @@ impl SharedNetState {
         self.cache.clear();
     }
 
-    /// Returns the TLS configuration for the current `verify_tls` setting.
-    fn tls_config(&self) -> Arc<ClientConfig> {
-        if self.network_config.read().unwrap().verify_tls {
-            Arc::clone(&self.tls_config)
-        } else {
-            Arc::clone(&self.insecure_tls_config)
-        }
-    }
-
     fn build_tls_config(roots: Option<RootCertStore>) -> ClientConfig {
         let provider = CryptoProvider::get_default()
             .map(Arc::clone)
@@ -205,6 +205,20 @@ impl NetworkClient {
         Self {
             inner,
             sender_pool: Arc::new(RwLock::new(SenderPool::new())),
+            insecure_pool: Arc::new(RwLock::new(SenderPool::new())),
+        }
+    }
+
+    fn transport<'a>(&'a self, config: &'a NetworkConfig) -> Transport<'a> {
+        let (tls_config, sender_pool) = if config.verify_tls {
+            (&self.inner.tls_config, &self.sender_pool)
+        } else {
+            (&self.inner.insecure_tls_config, &self.insecure_pool)
+        };
+        Transport {
+            config,
+            tls_config,
+            sender_pool,
         }
     }
 
@@ -235,6 +249,7 @@ impl NetworkClient {
             }
             // Keep session identifiers and personalized bodies out of the shared cache.
             let cacheable = method == Method::GET
+                && (config.verify_tls || current.scheme() != Some(&Scheme::HTTPS))
                 && !outgoing.iter().any(|(name, _)| {
                     name.eq_ignore_ascii_case("cookie")
                         || name.eq_ignore_ascii_case("authorization")
@@ -252,7 +267,8 @@ impl NetworkClient {
 
             let resp = tokio::time::timeout(
                 config.read_timeout,
-                self.send_request(&current, &method, &outgoing, &body),
+                self.transport(&config)
+                    .send_request(&current, &method, &outgoing, &body),
             )
             .await
             .map_err(|_| NetworkError::Timeout)??;
@@ -323,7 +339,9 @@ impl NetworkClient {
             return Ok(resp);
         }
     }
+}
 
+impl Transport<'_> {
     async fn send_request(
         &self,
         uri: &Uri,
@@ -370,10 +388,7 @@ impl NetworkClient {
         let mut request = Request::builder()
             .method(method.clone())
             .uri(&request_uri)
-            .header(
-                "User-Agent",
-                self.inner.network_config.read().unwrap().user_agent.clone(),
-            );
+            .header("User-Agent", self.config.user_agent.as_str());
         if !is_h2 {
             request = request.header("Host", authority);
         }
@@ -541,7 +556,7 @@ impl NetworkClient {
 
     async fn get_or_create_sender(&self, key: &HostKey) -> Result<HttpSender, NetworkError> {
         loop {
-            let mut sender = match SenderPool::checkout(&self.sender_pool, key) {
+            let mut sender = match SenderPool::checkout(self.sender_pool, key) {
                 Checkout::Reuse(sender) => sender,
                 Checkout::Connect => return self.create_connection(key).await,
                 Checkout::Negotiate(pending) => {
@@ -566,14 +581,14 @@ impl NetworkClient {
 
     async fn create_connection(&self, key: &HostKey) -> Result<HttpSender, NetworkError> {
         let addr = format!("{}:{}", key.host, key.port);
-        let connect_timeout = self.inner.network_config.read().unwrap().connect_timeout;
+        let connect_timeout = self.config.connect_timeout;
         let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
             .await
             .map_err(|_| NetworkError::Timeout)?
             .map_err(|_| NetworkError::ConnectionFailed)?;
 
         if key.scheme == Scheme::HTTPS {
-            let tls = TlsConnector::from(self.inner.tls_config());
+            let tls = TlsConnector::from(Arc::clone(self.tls_config));
             let key = key.clone();
             let domain =
                 ServerName::try_from(key.host.clone()).map_err(|_| NetworkError::InvalidDnsName)?;
@@ -618,7 +633,7 @@ impl NetworkClient {
     where
         F: std::future::Future<Output = Result<(), hyper::Error>> + Send + 'static,
     {
-        let pool = Arc::clone(&self.sender_pool);
+        let pool = Arc::clone(self.sender_pool);
         tokio::spawn(async move {
             let _ = conn.await;
             // Another connection to the same host may have completed first.
@@ -1024,8 +1039,7 @@ mod tests {
         encoder.write_all(b"hello world").unwrap();
         let compressed = encoder.finish().unwrap();
 
-        let decoded =
-            NetworkClient::decode_content(Some("gzip"), compressed).expect("decodes gzip");
+        let decoded = Transport::decode_content(Some("gzip"), compressed).expect("decodes gzip");
         assert_eq!(decoded, b"hello world");
     }
 
@@ -1046,7 +1060,7 @@ mod tests {
         );
 
         assert!(matches!(
-            NetworkClient::decode_content(Some("gzip"), compressed),
+            Transport::decode_content(Some("gzip"), compressed),
             Err(NetworkError::ResponseTooLarge)
         ));
     }

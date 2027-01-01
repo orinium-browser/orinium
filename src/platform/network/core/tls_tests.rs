@@ -170,6 +170,38 @@ fn cancelled_tls_handshake_allows_a_waiter_to_open_a_connection() {
     });
 }
 
+#[test]
+fn enabling_verification_uses_a_fresh_tls_connection_and_response() {
+    run(async |core| {
+        let server = Server::new(&[b"h2"]).await;
+        let request = NetworkRequest::get(server.url("/same"));
+        let task = tokio::spawn(async move {
+            for body in [b"unverified".as_slice(), b"verified"] {
+                let socket = server.accept(Some(b"h2")).await;
+                let mut connection = h2::server::handshake(socket).await.unwrap();
+                let (_, respond) = connection.accept().await.unwrap().unwrap();
+                reply(respond, body);
+                tokio::spawn(async move { while connection.accept().await.is_some() {} });
+            }
+        });
+        let state = &core.client.inner;
+        state.set_network_config(NetworkConfig {
+            verify_tls: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            core.fetch_request(&request).await.unwrap().body,
+            b"unverified"
+        );
+        state.set_network_config(NetworkConfig::default());
+        assert_eq!(
+            core.fetch_request(&request).await.unwrap().body,
+            b"verified"
+        );
+        task.await.unwrap();
+    });
+}
+
 struct Server {
     listener: TcpListener,
     acceptor: TlsAcceptor,
