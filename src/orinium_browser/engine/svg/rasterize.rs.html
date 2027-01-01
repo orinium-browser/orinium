@@ -1319,55 +1319,49 @@
 <a href=#1319 id=1319 data-nosnippet>1319</a>        <span class="kw">let </span>svg = <span class="string">br##"&lt;svg width="4" height="3" viewBox="0 0 4 3"&gt;&lt;rect width="4" height="3" fill="#ff0000"/&gt;&lt;/svg&gt;"##</span>;
 <a href=#1320 id=1320 data-nosnippet>1320</a>        <span class="kw">let </span>markup = std::str::from_utf8(svg).unwrap();
 <a href=#1321 id=1321 data-nosnippet>1321</a>        <span class="kw">let </span>commands = <span class="kw">super</span>::svg_to_draw_commands(markup, <span class="prelude-val">None</span>).expect(<span class="string">"converts"</span>);
-<a href=#1322 id=1322 data-nosnippet>1322</a>        <span class="macro">assert!</span>(!commands.is_empty());
-<a href=#1323 id=1323 data-nosnippet>1323</a>        <span class="comment">// Every command produced for a solid rect is a GPU Fill.
-<a href=#1324 id=1324 data-nosnippet>1324</a>        </span><span class="macro">assert!</span>(
-<a href=#1325 id=1325 data-nosnippet>1325</a>            commands
-<a href=#1326 id=1326 data-nosnippet>1326</a>                .iter()
-<a href=#1327 id=1327 data-nosnippet>1327</a>                .all(|cmd| <span class="macro">matches!</span>(cmd, DrawCommand::Fill { .. }))
-<a href=#1328 id=1328 data-nosnippet>1328</a>        );
-<a href=#1329 id=1329 data-nosnippet>1329</a>        <span class="comment">// The first fill path must be non-empty viewport-space geometry.
-<a href=#1330 id=1330 data-nosnippet>1330</a>        </span><span class="kw">let </span>first_fill = <span class="kw">match </span><span class="kw-2">&amp;</span>commands[<span class="number">0</span>] {
-<a href=#1331 id=1331 data-nosnippet>1331</a>            DrawCommand::Fill { path, .. } =&gt; path.clone(),
-<a href=#1332 id=1332 data-nosnippet>1332</a>            <span class="kw">_ </span>=&gt; <span class="macro">panic!</span>(<span class="string">"expected Fill"</span>),
-<a href=#1333 id=1333 data-nosnippet>1333</a>        };
-<a href=#1334 id=1334 data-nosnippet>1334</a>        <span class="macro">assert!</span>(!first_fill.commands().is_empty());
-<a href=#1335 id=1335 data-nosnippet>1335</a>    }
-<a href=#1336 id=1336 data-nosnippet>1336</a>
-<a href=#1337 id=1337 data-nosnippet>1337</a>    <span class="attr">#[test]
-<a href=#1338 id=1338 data-nosnippet>1338</a>    </span><span class="kw">fn </span>svg_to_draw_commands_handles_stroke() {
-<a href=#1339 id=1339 data-nosnippet>1339</a>        <span class="kw">let </span>svg =
-<a href=#1340 id=1340 data-nosnippet>1340</a>            <span class="string">br##"&lt;svg width="4" height="4" viewBox="0 0 4 4"&gt;&lt;rect width="4" height="4" fill="#000000" stroke="#ff0000" stroke-width="1"/&gt;&lt;/svg&gt;"##</span>;
-<a href=#1341 id=1341 data-nosnippet>1341</a>        <span class="kw">let </span>markup = std::str::from_utf8(svg).unwrap();
-<a href=#1342 id=1342 data-nosnippet>1342</a>        <span class="kw">let </span>commands = <span class="kw">super</span>::svg_to_draw_commands(markup, <span class="prelude-val">None</span>).expect(<span class="string">"converts"</span>);
-<a href=#1343 id=1343 data-nosnippet>1343</a>        <span class="comment">// A rect with fill + stroke emits two GPU Fills: one for the fill, one for the outline.
-<a href=#1344 id=1344 data-nosnippet>1344</a>        </span><span class="macro">assert_eq!</span>(commands.len(), <span class="number">2</span>);
-<a href=#1345 id=1345 data-nosnippet>1345</a>        <span class="macro">assert!</span>(
-<a href=#1346 id=1346 data-nosnippet>1346</a>            commands
-<a href=#1347 id=1347 data-nosnippet>1347</a>                .iter()
-<a href=#1348 id=1348 data-nosnippet>1348</a>                .all(|cmd| <span class="macro">matches!</span>(cmd, DrawCommand::Fill { .. }))
-<a href=#1349 id=1349 data-nosnippet>1349</a>        );
-<a href=#1350 id=1350 data-nosnippet>1350</a>    }
-<a href=#1351 id=1351 data-nosnippet>1351</a>
-<a href=#1352 id=1352 data-nosnippet>1352</a>    <span class="attr">#[test]
-<a href=#1353 id=1353 data-nosnippet>1353</a>    </span><span class="kw">fn </span>rasterize_many_matches_sequential() {
-<a href=#1354 id=1354 data-nosnippet>1354</a>        <span class="kw">let </span>svg1 =
-<a href=#1355 id=1355 data-nosnippet>1355</a>            <span class="string">br##"&lt;svg width="2" height="2"&gt;&lt;rect width="2" height="2" fill="#ff0000"/&gt;&lt;/svg&gt;"##</span>;
-<a href=#1356 id=1356 data-nosnippet>1356</a>        <span class="kw">let </span>svg2 =
-<a href=#1357 id=1357 data-nosnippet>1357</a>            <span class="string">br##"&lt;svg width="3" height="3"&gt;&lt;rect width="3" height="3" fill="#00ff00"/&gt;&lt;/svg&gt;"##</span>;
-<a href=#1358 id=1358 data-nosnippet>1358</a>        <span class="kw">let </span>inputs = <span class="macro">vec!</span>[(svg1.to_vec(), <span class="prelude-val">None</span>), (svg2.to_vec(), <span class="prelude-val">None</span>)];
-<a href=#1359 id=1359 data-nosnippet>1359</a>        <span class="kw">let </span>parallel = <span class="kw">super</span>::rasterize_many(inputs);
-<a href=#1360 id=1360 data-nosnippet>1360</a>        <span class="kw">let </span>sequential: Vec&lt;<span class="kw">_</span>&gt; = [(svg1.to_vec(), <span class="prelude-val">None</span>), (svg2.to_vec(), <span class="prelude-val">None</span>)]
-<a href=#1361 id=1361 data-nosnippet>1361</a>            .into_iter()
-<a href=#1362 id=1362 data-nosnippet>1362</a>            .map(|(svg, target)| <span class="kw">super</span>::rasterize_from_bytes(<span class="kw-2">&amp;</span>svg, target))
-<a href=#1363 id=1363 data-nosnippet>1363</a>            .collect();
-<a href=#1364 id=1364 data-nosnippet>1364</a>        <span class="macro">assert_eq!</span>(parallel.len(), <span class="number">2</span>);
-<a href=#1365 id=1365 data-nosnippet>1365</a>        <span class="kw">for </span>(p, s) <span class="kw">in </span>parallel.iter().zip(sequential.iter()) {
-<a href=#1366 id=1366 data-nosnippet>1366</a>            <span class="macro">assert_eq!</span>(p.is_ok(), s.is_ok());
-<a href=#1367 id=1367 data-nosnippet>1367</a>            <span class="kw">if let </span>(<span class="prelude-val">Ok</span>(a), <span class="prelude-val">Ok</span>(b)) = (p, s) {
-<a href=#1368 id=1368 data-nosnippet>1368</a>                <span class="macro">assert_eq!</span>(a, b);
-<a href=#1369 id=1369 data-nosnippet>1369</a>            }
-<a href=#1370 id=1370 data-nosnippet>1370</a>        }
-<a href=#1371 id=1371 data-nosnippet>1371</a>    }
-<a href=#1372 id=1372 data-nosnippet>1372</a>}
+<a href=#1322 id=1322 data-nosnippet>1322</a>        <span class="comment">// The stream is clipped to the viewport; the shape itself is a single Fill.
+<a href=#1323 id=1323 data-nosnippet>1323</a>        </span><span class="macro">assert_eq!</span>(commands.len(), <span class="number">3</span>);
+<a href=#1324 id=1324 data-nosnippet>1324</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(<span class="kw-2">&amp;</span>commands[<span class="number">0</span>], DrawCommand::PushClip { .. }));
+<a href=#1325 id=1325 data-nosnippet>1325</a>        <span class="kw">let </span>DrawCommand::Fill { path, .. } = <span class="kw-2">&amp;</span>commands[<span class="number">1</span>] <span class="kw">else </span>{
+<a href=#1326 id=1326 data-nosnippet>1326</a>            <span class="macro">panic!</span>(<span class="string">"expected Fill"</span>);
+<a href=#1327 id=1327 data-nosnippet>1327</a>        };
+<a href=#1328 id=1328 data-nosnippet>1328</a>        <span class="macro">assert!</span>(!path.commands().is_empty());
+<a href=#1329 id=1329 data-nosnippet>1329</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(<span class="kw-2">&amp;</span>commands[<span class="number">2</span>], DrawCommand::PopClip));
+<a href=#1330 id=1330 data-nosnippet>1330</a>    }
+<a href=#1331 id=1331 data-nosnippet>1331</a>
+<a href=#1332 id=1332 data-nosnippet>1332</a>    <span class="attr">#[test]
+<a href=#1333 id=1333 data-nosnippet>1333</a>    </span><span class="kw">fn </span>svg_to_draw_commands_handles_stroke() {
+<a href=#1334 id=1334 data-nosnippet>1334</a>        <span class="kw">let </span>svg =
+<a href=#1335 id=1335 data-nosnippet>1335</a>            <span class="string">br##"&lt;svg width="4" height="4" viewBox="0 0 4 4"&gt;&lt;rect width="4" height="4" fill="#000000" stroke="#ff0000" stroke-width="1"/&gt;&lt;/svg&gt;"##</span>;
+<a href=#1336 id=1336 data-nosnippet>1336</a>        <span class="kw">let </span>markup = std::str::from_utf8(svg).unwrap();
+<a href=#1337 id=1337 data-nosnippet>1337</a>        <span class="kw">let </span>commands = <span class="kw">super</span>::svg_to_draw_commands(markup, <span class="prelude-val">None</span>).expect(<span class="string">"converts"</span>);
+<a href=#1338 id=1338 data-nosnippet>1338</a>        <span class="comment">// The viewport clip wraps the fill and the stroke outline Fill.
+<a href=#1339 id=1339 data-nosnippet>1339</a>        </span><span class="macro">assert_eq!</span>(commands.len(), <span class="number">4</span>);
+<a href=#1340 id=1340 data-nosnippet>1340</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(<span class="kw-2">&amp;</span>commands[<span class="number">0</span>], DrawCommand::PushClip { .. }));
+<a href=#1341 id=1341 data-nosnippet>1341</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(<span class="kw-2">&amp;</span>commands[<span class="number">1</span>], DrawCommand::Fill { .. }));
+<a href=#1342 id=1342 data-nosnippet>1342</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(<span class="kw-2">&amp;</span>commands[<span class="number">2</span>], DrawCommand::Fill { .. }));
+<a href=#1343 id=1343 data-nosnippet>1343</a>        <span class="macro">assert!</span>(<span class="macro">matches!</span>(<span class="kw-2">&amp;</span>commands[<span class="number">3</span>], DrawCommand::PopClip));
+<a href=#1344 id=1344 data-nosnippet>1344</a>    }
+<a href=#1345 id=1345 data-nosnippet>1345</a>
+<a href=#1346 id=1346 data-nosnippet>1346</a>    <span class="attr">#[test]
+<a href=#1347 id=1347 data-nosnippet>1347</a>    </span><span class="kw">fn </span>rasterize_many_matches_sequential() {
+<a href=#1348 id=1348 data-nosnippet>1348</a>        <span class="kw">let </span>svg1 =
+<a href=#1349 id=1349 data-nosnippet>1349</a>            <span class="string">br##"&lt;svg width="2" height="2"&gt;&lt;rect width="2" height="2" fill="#ff0000"/&gt;&lt;/svg&gt;"##</span>;
+<a href=#1350 id=1350 data-nosnippet>1350</a>        <span class="kw">let </span>svg2 =
+<a href=#1351 id=1351 data-nosnippet>1351</a>            <span class="string">br##"&lt;svg width="3" height="3"&gt;&lt;rect width="3" height="3" fill="#00ff00"/&gt;&lt;/svg&gt;"##</span>;
+<a href=#1352 id=1352 data-nosnippet>1352</a>        <span class="kw">let </span>inputs = <span class="macro">vec!</span>[(svg1.to_vec(), <span class="prelude-val">None</span>), (svg2.to_vec(), <span class="prelude-val">None</span>)];
+<a href=#1353 id=1353 data-nosnippet>1353</a>        <span class="kw">let </span>parallel = <span class="kw">super</span>::rasterize_many(inputs);
+<a href=#1354 id=1354 data-nosnippet>1354</a>        <span class="kw">let </span>sequential: Vec&lt;<span class="kw">_</span>&gt; = [(svg1.to_vec(), <span class="prelude-val">None</span>), (svg2.to_vec(), <span class="prelude-val">None</span>)]
+<a href=#1355 id=1355 data-nosnippet>1355</a>            .into_iter()
+<a href=#1356 id=1356 data-nosnippet>1356</a>            .map(|(svg, target)| <span class="kw">super</span>::rasterize_from_bytes(<span class="kw-2">&amp;</span>svg, target))
+<a href=#1357 id=1357 data-nosnippet>1357</a>            .collect();
+<a href=#1358 id=1358 data-nosnippet>1358</a>        <span class="macro">assert_eq!</span>(parallel.len(), <span class="number">2</span>);
+<a href=#1359 id=1359 data-nosnippet>1359</a>        <span class="kw">for </span>(p, s) <span class="kw">in </span>parallel.iter().zip(sequential.iter()) {
+<a href=#1360 id=1360 data-nosnippet>1360</a>            <span class="macro">assert_eq!</span>(p.is_ok(), s.is_ok());
+<a href=#1361 id=1361 data-nosnippet>1361</a>            <span class="kw">if let </span>(<span class="prelude-val">Ok</span>(a), <span class="prelude-val">Ok</span>(b)) = (p, s) {
+<a href=#1362 id=1362 data-nosnippet>1362</a>                <span class="macro">assert_eq!</span>(a, b);
+<a href=#1363 id=1363 data-nosnippet>1363</a>            }
+<a href=#1364 id=1364 data-nosnippet>1364</a>        }
+<a href=#1365 id=1365 data-nosnippet>1365</a>    }
+<a href=#1366 id=1366 data-nosnippet>1366</a>}
 </code></pre></div></section></main></body></html>
