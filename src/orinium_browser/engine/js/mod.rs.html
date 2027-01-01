@@ -627,7 +627,7 @@
 <a href=#627 id=627 data-nosnippet>627</a>                    <span class="string">"type"</span>.to_string(),
 <a href=#628 id=628 data-nosnippet>628</a>                    JSValue::from_string(<span class="string">"change"</span>.to_string()),
 <a href=#629 id=629 data-nosnippet>629</a>                );
-<a href=#630 id=630 data-nosnippet>630</a>                event_obj.set(<span class="string">"media"</span>.to_string(), JSValue::from_string(media.clone()));
+<a href=#630 id=630 data-nosnippet>630</a>                event_obj.set(<span class="string">"media"</span>.to_string(), JSValue::from_string(media));
 <a href=#631 id=631 data-nosnippet>631</a>                event_obj.set(<span class="string">"matches"</span>.to_string(), JSValue::from_bool(new_matches));
 <a href=#632 id=632 data-nosnippet>632</a>                <span class="kw">let </span>event_rc = Rc::new(RefCell::new(event_obj));
 <a href=#633 id=633 data-nosnippet>633</a>                <span class="kw">for </span>cb <span class="kw">in </span>listeners {
@@ -2225,7 +2225,7 @@
 <a href=#2225 id=2225 data-nosnippet>2225</a>        <span class="kw">let </span><span class="kw-2">mut </span>first_error = <span class="prelude-val">None</span>;
 <a href=#2226 id=2226 data-nosnippet>2226</a>        <span class="kw">let </span><span class="kw-2">mut </span>ran_handler = <span class="bool-val">false</span>;
 <a href=#2227 id=2227 data-nosnippet>2227</a>        <span class="kw">let </span><span class="kw-2">mut </span>canceled = <span class="bool-val">false</span>;
-<a href=#2228 id=2228 data-nosnippet>2228</a>        <span class="kw">for </span>current_target <span class="kw">in </span>path {
+<a href=#2228 id=2228 data-nosnippet>2228</a>        <span class="kw">for </span>(phase_index, current_target) <span class="kw">in </span>path.into_iter().enumerate() {
 <a href=#2229 id=2229 data-nosnippet>2229</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(<span class="kw-2">&amp;</span>JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)))
 <a href=#2230 id=2230 data-nosnippet>2230</a>            <span class="kw">else </span>{
 <a href=#2231 id=2231 data-nosnippet>2231</a>                <span class="kw">continue</span>;
@@ -2246,214 +2246,218 @@
 <a href=#2246 id=2246 data-nosnippet>2246</a>
 <a href=#2247 id=2247 data-nosnippet>2247</a>            ran_handler = <span class="bool-val">true</span>;
 <a href=#2248 id=2248 data-nosnippet>2248</a>            <span class="kw">let </span>event = make_event(<span class="string">"click"</span>, Rc::clone(<span class="kw-2">&amp;</span>target), Rc::clone(<span class="kw-2">&amp;</span>current_target));
-<a href=#2249 id=2249 data-nosnippet>2249</a>            <span class="kw">if </span>has_onclick
-<a href=#2250 id=2250 data-nosnippet>2250</a>                &amp;&amp; <span class="kw">let </span><span class="prelude-val">Err</span>(err) = <span class="self">self</span>.engine.call(
-<a href=#2251 id=2251 data-nosnippet>2251</a>                    onclick,
-<a href=#2252 id=2252 data-nosnippet>2252</a>                    JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)),
-<a href=#2253 id=2253 data-nosnippet>2253</a>                    <span class="macro">vec!</span>[JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>event))],
-<a href=#2254 id=2254 data-nosnippet>2254</a>                )
-<a href=#2255 id=2255 data-nosnippet>2255</a>            {
-<a href=#2256 id=2256 data-nosnippet>2256</a>                <span class="macro">log::info!</span>(<span class="string">"JS error in onclick: {}"</span>, err);
-<a href=#2257 id=2257 data-nosnippet>2257</a>                first_error.get_or_insert_with(|| err.to_string());
-<a href=#2258 id=2258 data-nosnippet>2258</a>            }
-<a href=#2259 id=2259 data-nosnippet>2259</a>            <span class="kw">if </span>!event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"__orinium_immediate_propagation_stopped"</span>) {
-<a href=#2260 id=2260 data-nosnippet>2260</a>                <span class="kw">for </span>listener <span class="kw">in </span>listeners {
-<a href=#2261 id=2261 data-nosnippet>2261</a>                    <span class="kw">if let </span><span class="prelude-val">Err</span>(err) = <span class="self">self</span>.engine.call(
-<a href=#2262 id=2262 data-nosnippet>2262</a>                        listener.<span class="number">0</span>,
-<a href=#2263 id=2263 data-nosnippet>2263</a>                        JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)),
-<a href=#2264 id=2264 data-nosnippet>2264</a>                        <span class="macro">vec!</span>[JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>event))],
-<a href=#2265 id=2265 data-nosnippet>2265</a>                    ) {
-<a href=#2266 id=2266 data-nosnippet>2266</a>                        <span class="macro">log::info!</span>(<span class="string">"JS error in click listener: {}"</span>, err);
-<a href=#2267 id=2267 data-nosnippet>2267</a>                        first_error.get_or_insert_with(|| err.to_string());
-<a href=#2268 id=2268 data-nosnippet>2268</a>                    }
-<a href=#2269 id=2269 data-nosnippet>2269</a>                    <span class="kw">if </span>event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"__orinium_immediate_propagation_stopped"</span>) {
-<a href=#2270 id=2270 data-nosnippet>2270</a>                        <span class="kw">break</span>;
-<a href=#2271 id=2271 data-nosnippet>2271</a>                    }
-<a href=#2272 id=2272 data-nosnippet>2272</a>                }
-<a href=#2273 id=2273 data-nosnippet>2273</a>            }
-<a href=#2274 id=2274 data-nosnippet>2274</a>            canceled |= event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"defaultPrevented"</span>);
-<a href=#2275 id=2275 data-nosnippet>2275</a>            <span class="kw">if </span>event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"cancelBubble"</span>) {
-<a href=#2276 id=2276 data-nosnippet>2276</a>                <span class="kw">break</span>;
+<a href=#2249 id=2249 data-nosnippet>2249</a>            event.borrow_mut().set(
+<a href=#2250 id=2250 data-nosnippet>2250</a>                <span class="string">"eventPhase"</span>.to_string(),
+<a href=#2251 id=2251 data-nosnippet>2251</a>                JSValue::from_number(<span class="kw">if </span>phase_index == <span class="number">0 </span>{ <span class="number">2.0 </span>} <span class="kw">else </span>{ <span class="number">3.0 </span>}),
+<a href=#2252 id=2252 data-nosnippet>2252</a>            );
+<a href=#2253 id=2253 data-nosnippet>2253</a>            <span class="kw">if </span>has_onclick
+<a href=#2254 id=2254 data-nosnippet>2254</a>                &amp;&amp; <span class="kw">let </span><span class="prelude-val">Err</span>(err) = <span class="self">self</span>.engine.call(
+<a href=#2255 id=2255 data-nosnippet>2255</a>                    onclick,
+<a href=#2256 id=2256 data-nosnippet>2256</a>                    JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)),
+<a href=#2257 id=2257 data-nosnippet>2257</a>                    <span class="macro">vec!</span>[JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>event))],
+<a href=#2258 id=2258 data-nosnippet>2258</a>                )
+<a href=#2259 id=2259 data-nosnippet>2259</a>            {
+<a href=#2260 id=2260 data-nosnippet>2260</a>                <span class="macro">log::info!</span>(<span class="string">"JS error in onclick: {}"</span>, err);
+<a href=#2261 id=2261 data-nosnippet>2261</a>                first_error.get_or_insert_with(|| err.to_string());
+<a href=#2262 id=2262 data-nosnippet>2262</a>            }
+<a href=#2263 id=2263 data-nosnippet>2263</a>            <span class="kw">if </span>!event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"__orinium_immediate_propagation_stopped"</span>) {
+<a href=#2264 id=2264 data-nosnippet>2264</a>                <span class="kw">for </span>listener <span class="kw">in </span>listeners {
+<a href=#2265 id=2265 data-nosnippet>2265</a>                    <span class="kw">if let </span><span class="prelude-val">Err</span>(err) = <span class="self">self</span>.engine.call(
+<a href=#2266 id=2266 data-nosnippet>2266</a>                        listener.<span class="number">0</span>,
+<a href=#2267 id=2267 data-nosnippet>2267</a>                        JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)),
+<a href=#2268 id=2268 data-nosnippet>2268</a>                        <span class="macro">vec!</span>[JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>event))],
+<a href=#2269 id=2269 data-nosnippet>2269</a>                    ) {
+<a href=#2270 id=2270 data-nosnippet>2270</a>                        <span class="macro">log::info!</span>(<span class="string">"JS error in click listener: {}"</span>, err);
+<a href=#2271 id=2271 data-nosnippet>2271</a>                        first_error.get_or_insert_with(|| err.to_string());
+<a href=#2272 id=2272 data-nosnippet>2272</a>                    }
+<a href=#2273 id=2273 data-nosnippet>2273</a>                    <span class="kw">if </span>event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"__orinium_immediate_propagation_stopped"</span>) {
+<a href=#2274 id=2274 data-nosnippet>2274</a>                        <span class="kw">break</span>;
+<a href=#2275 id=2275 data-nosnippet>2275</a>                    }
+<a href=#2276 id=2276 data-nosnippet>2276</a>                }
 <a href=#2277 id=2277 data-nosnippet>2277</a>            }
-<a href=#2278 id=2278 data-nosnippet>2278</a>        }
-<a href=#2279 id=2279 data-nosnippet>2279</a>        <span class="kw">if </span>!canceled {
-<a href=#2280 id=2280 data-nosnippet>2280</a>            <span class="kw">match </span>web_apis::dom::element::activate_submit_button(<span class="self">self</span>.engine.vm_mut(), node) {
-<a href=#2281 id=2281 data-nosnippet>2281</a>                <span class="prelude-val">Ok</span>(activated) =&gt; ran_handler |= activated,
-<a href=#2282 id=2282 data-nosnippet>2282</a>                <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#2283 id=2283 data-nosnippet>2283</a>                    first_error.get_or_insert_with(|| err.to_string());
-<a href=#2284 id=2284 data-nosnippet>2284</a>                }
-<a href=#2285 id=2285 data-nosnippet>2285</a>            }
-<a href=#2286 id=2286 data-nosnippet>2286</a>        }
-<a href=#2287 id=2287 data-nosnippet>2287</a>        <span class="kw">let </span>stack = <span class="self">self</span>.trace_error_stack(<span class="kw-2">&amp;</span>first_error);
-<a href=#2288 id=2288 data-nosnippet>2288</a>        <span class="self">self</span>.end_trace(span, first_error, stack);
-<a href=#2289 id=2289 data-nosnippet>2289</a>        <span class="kw">if </span>ran_handler {
-<a href=#2290 id=2290 data-nosnippet>2290</a>            <span class="self">self</span>.perform_microtask_checkpoint();
-<a href=#2291 id=2291 data-nosnippet>2291</a>        }
-<a href=#2292 id=2292 data-nosnippet>2292</a>        ran_handler
-<a href=#2293 id=2293 data-nosnippet>2293</a>    }
-<a href=#2294 id=2294 data-nosnippet>2294</a>
-<a href=#2295 id=2295 data-nosnippet>2295</a>    <span class="doccomment">/// Dispatches a `scroll` event to the handlers registered on the element
-<a href=#2296 id=2296 data-nosnippet>2296</a>    /// with the given JS-facing dom id. Returns whether at least one handler
-<a href=#2297 id=2297 data-nosnippet>2297</a>    /// ran.
-<a href=#2298 id=2298 data-nosnippet>2298</a>    </span><span class="kw">pub fn </span>scroll_dom_id(<span class="kw-2">&amp;mut </span><span class="self">self</span>, dom_id: u64) -&gt; bool {
-<a href=#2299 id=2299 data-nosnippet>2299</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(node) = with_host(<span class="self">self</span>.engine.vm(), |host| {
-<a href=#2300 id=2300 data-nosnippet>2300</a>            host.refs.get(<span class="kw-2">&amp;</span>dom_id).and_then(|w| w.upgrade())
-<a href=#2301 id=2301 data-nosnippet>2301</a>        })
-<a href=#2302 id=2302 data-nosnippet>2302</a>        .flatten() <span class="kw">else </span>{
-<a href=#2303 id=2303 data-nosnippet>2303</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#2304 id=2304 data-nosnippet>2304</a>        };
-<a href=#2305 id=2305 data-nosnippet>2305</a>        <span class="self">self</span>.scroll(<span class="kw-2">&amp;</span>node)
-<a href=#2306 id=2306 data-nosnippet>2306</a>    }
-<a href=#2307 id=2307 data-nosnippet>2307</a>
-<a href=#2308 id=2308 data-nosnippet>2308</a>    <span class="doccomment">/// Dispatches a `scroll` event that bubbles through `node`'s exposed
-<a href=#2309 id=2309 data-nosnippet>2309</a>    /// ancestors.
-<a href=#2310 id=2310 data-nosnippet>2310</a>    ///
-<a href=#2311 id=2311 data-nosnippet>2311</a>    /// Both the `onscroll` property and `addEventListener("scroll", ...)` are
-<a href=#2312 id=2312 data-nosnippet>2312</a>    /// supported. Returns whether at least one handler ran.
-<a href=#2313 id=2313 data-nosnippet>2313</a>    </span><span class="kw">pub fn </span>scroll(<span class="kw-2">&amp;mut </span><span class="self">self</span>, node: <span class="kw-2">&amp;</span>NodeRef&lt;HtmlNodeType&gt;) -&gt; bool {
-<a href=#2314 id=2314 data-nosnippet>2314</a>        <span class="kw">let </span><span class="kw-2">mut </span>path = Vec::new();
-<a href=#2315 id=2315 data-nosnippet>2315</a>        <span class="kw">let </span><span class="kw-2">mut </span>current = <span class="prelude-val">Some</span>(Rc::clone(node));
-<a href=#2316 id=2316 data-nosnippet>2316</a>        <span class="kw">while let </span><span class="prelude-val">Some</span>(node) = current {
-<a href=#2317 id=2317 data-nosnippet>2317</a>            current = node.borrow().parent();
-<a href=#2318 id=2318 data-nosnippet>2318</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(object) = expose_node(<span class="self">self</span>.engine.vm(), node).and_then(|v| v.as_object()) {
-<a href=#2319 id=2319 data-nosnippet>2319</a>                path.push(object);
-<a href=#2320 id=2320 data-nosnippet>2320</a>            }
-<a href=#2321 id=2321 data-nosnippet>2321</a>        }
-<a href=#2322 id=2322 data-nosnippet>2322</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(target) = path.first().cloned() <span class="kw">else </span>{
-<a href=#2323 id=2323 data-nosnippet>2323</a>            <span class="kw">return </span><span class="bool-val">false</span>;
-<a href=#2324 id=2324 data-nosnippet>2324</a>        };
-<a href=#2325 id=2325 data-nosnippet>2325</a>
-<a href=#2326 id=2326 data-nosnippet>2326</a>        <span class="kw">let </span>span = <span class="self">self</span>.begin_trace(
-<a href=#2327 id=2327 data-nosnippet>2327</a>            JsTraceKind::Event,
-<a href=#2328 id=2328 data-nosnippet>2328</a>            <span class="string">"scroll"</span>.to_string(),
-<a href=#2329 id=2329 data-nosnippet>2329</a>            <span class="macro">format!</span>(<span class="string">"{} target(s)"</span>, path.len()),
-<a href=#2330 id=2330 data-nosnippet>2330</a>            <span class="prelude-val">None</span>,
-<a href=#2331 id=2331 data-nosnippet>2331</a>        );
-<a href=#2332 id=2332 data-nosnippet>2332</a>        <span class="kw">let </span><span class="kw-2">mut </span>first_error = <span class="prelude-val">None</span>;
-<a href=#2333 id=2333 data-nosnippet>2333</a>        <span class="kw">let </span><span class="kw-2">mut </span>ran_handler = <span class="bool-val">false</span>;
-<a href=#2334 id=2334 data-nosnippet>2334</a>        <span class="kw">for </span>current_target <span class="kw">in </span>path {
-<a href=#2335 id=2335 data-nosnippet>2335</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(<span class="kw-2">&amp;</span>JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)))
-<a href=#2336 id=2336 data-nosnippet>2336</a>            <span class="kw">else </span>{
-<a href=#2337 id=2337 data-nosnippet>2337</a>                <span class="kw">continue</span>;
-<a href=#2338 id=2338 data-nosnippet>2338</a>            };
-<a href=#2339 id=2339 data-nosnippet>2339</a>            <span class="kw">let </span>onscroll = current_target.borrow().get(<span class="string">"onscroll"</span>);
-<a href=#2340 id=2340 data-nosnippet>2340</a>            <span class="kw">let </span>listeners = with_host(<span class="self">self</span>.engine.vm(), |host| {
-<a href=#2341 id=2341 data-nosnippet>2341</a>                host.element_event_listeners
-<a href=#2342 id=2342 data-nosnippet>2342</a>                    .get(<span class="kw-2">&amp;</span>dom_id)
-<a href=#2343 id=2343 data-nosnippet>2343</a>                    .and_then(|events| events.get(<span class="string">"scroll"</span>))
-<a href=#2344 id=2344 data-nosnippet>2344</a>                    .cloned()
-<a href=#2345 id=2345 data-nosnippet>2345</a>                    .unwrap_or_default()
-<a href=#2346 id=2346 data-nosnippet>2346</a>            })
-<a href=#2347 id=2347 data-nosnippet>2347</a>            .unwrap_or_default();
-<a href=#2348 id=2348 data-nosnippet>2348</a>            <span class="kw">let </span>has_onscroll = is_callable(<span class="kw-2">&amp;</span>onscroll);
-<a href=#2349 id=2349 data-nosnippet>2349</a>            <span class="kw">if </span>!has_onscroll &amp;&amp; listeners.is_empty() {
-<a href=#2350 id=2350 data-nosnippet>2350</a>                <span class="kw">continue</span>;
-<a href=#2351 id=2351 data-nosnippet>2351</a>            }
-<a href=#2352 id=2352 data-nosnippet>2352</a>
-<a href=#2353 id=2353 data-nosnippet>2353</a>            ran_handler = <span class="bool-val">true</span>;
-<a href=#2354 id=2354 data-nosnippet>2354</a>            <span class="kw">let </span>event = make_event(<span class="string">"scroll"</span>, Rc::clone(<span class="kw-2">&amp;</span>target), Rc::clone(<span class="kw-2">&amp;</span>current_target));
-<a href=#2355 id=2355 data-nosnippet>2355</a>            <span class="kw">if </span>has_onscroll
-<a href=#2356 id=2356 data-nosnippet>2356</a>                &amp;&amp; <span class="kw">let </span><span class="prelude-val">Err</span>(err) = <span class="self">self</span>.engine.call(
-<a href=#2357 id=2357 data-nosnippet>2357</a>                    onscroll,
-<a href=#2358 id=2358 data-nosnippet>2358</a>                    JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)),
-<a href=#2359 id=2359 data-nosnippet>2359</a>                    <span class="macro">vec!</span>[JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>event))],
-<a href=#2360 id=2360 data-nosnippet>2360</a>                )
-<a href=#2361 id=2361 data-nosnippet>2361</a>            {
-<a href=#2362 id=2362 data-nosnippet>2362</a>                <span class="macro">log::info!</span>(<span class="string">"JS error in onscroll: {}"</span>, err);
-<a href=#2363 id=2363 data-nosnippet>2363</a>                first_error.get_or_insert_with(|| err.to_string());
-<a href=#2364 id=2364 data-nosnippet>2364</a>            }
-<a href=#2365 id=2365 data-nosnippet>2365</a>            <span class="kw">if </span>!event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"__orinium_immediate_propagation_stopped"</span>) {
-<a href=#2366 id=2366 data-nosnippet>2366</a>                <span class="kw">for </span>listener <span class="kw">in </span>listeners {
-<a href=#2367 id=2367 data-nosnippet>2367</a>                    <span class="kw">if let </span><span class="prelude-val">Err</span>(err) = <span class="self">self</span>.engine.call(
-<a href=#2368 id=2368 data-nosnippet>2368</a>                        listener.<span class="number">0</span>,
-<a href=#2369 id=2369 data-nosnippet>2369</a>                        JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)),
-<a href=#2370 id=2370 data-nosnippet>2370</a>                        <span class="macro">vec!</span>[JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>event))],
-<a href=#2371 id=2371 data-nosnippet>2371</a>                    ) {
-<a href=#2372 id=2372 data-nosnippet>2372</a>                        <span class="macro">log::info!</span>(<span class="string">"JS error in scroll listener: {}"</span>, err);
-<a href=#2373 id=2373 data-nosnippet>2373</a>                        first_error.get_or_insert_with(|| err.to_string());
-<a href=#2374 id=2374 data-nosnippet>2374</a>                    }
-<a href=#2375 id=2375 data-nosnippet>2375</a>                    <span class="kw">if </span>event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"__orinium_immediate_propagation_stopped"</span>) {
-<a href=#2376 id=2376 data-nosnippet>2376</a>                        <span class="kw">break</span>;
-<a href=#2377 id=2377 data-nosnippet>2377</a>                    }
-<a href=#2378 id=2378 data-nosnippet>2378</a>                }
-<a href=#2379 id=2379 data-nosnippet>2379</a>            }
-<a href=#2380 id=2380 data-nosnippet>2380</a>            <span class="kw">if </span>event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"cancelBubble"</span>) {
-<a href=#2381 id=2381 data-nosnippet>2381</a>                <span class="kw">break</span>;
-<a href=#2382 id=2382 data-nosnippet>2382</a>            }
-<a href=#2383 id=2383 data-nosnippet>2383</a>        }
-<a href=#2384 id=2384 data-nosnippet>2384</a>        <span class="kw">let </span>stack = <span class="self">self</span>.trace_error_stack(<span class="kw-2">&amp;</span>first_error);
-<a href=#2385 id=2385 data-nosnippet>2385</a>        <span class="self">self</span>.end_trace(span, first_error, stack);
-<a href=#2386 id=2386 data-nosnippet>2386</a>        <span class="kw">if </span>ran_handler {
-<a href=#2387 id=2387 data-nosnippet>2387</a>            <span class="self">self</span>.perform_microtask_checkpoint();
-<a href=#2388 id=2388 data-nosnippet>2388</a>        }
-<a href=#2389 id=2389 data-nosnippet>2389</a>        ran_handler
-<a href=#2390 id=2390 data-nosnippet>2390</a>    }
-<a href=#2391 id=2391 data-nosnippet>2391</a>    <span class="doccomment">/// Drains queued microtasks; exposed for tests and harnesses that call
-<a href=#2392 id=2392 data-nosnippet>2392</a>    /// native APIs directly between script evaluations.
-<a href=#2393 id=2393 data-nosnippet>2393</a>    </span><span class="attr">#[cfg(test)]
-<a href=#2394 id=2394 data-nosnippet>2394</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>perform_microtask_checkpoint_public(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#2395 id=2395 data-nosnippet>2395</a>        <span class="self">self</span>.perform_microtask_checkpoint();
-<a href=#2396 id=2396 data-nosnippet>2396</a>    }
-<a href=#2397 id=2397 data-nosnippet>2397</a>
-<a href=#2398 id=2398 data-nosnippet>2398</a>    <span class="doccomment">/// Drains queued microtasks/jobs without requiring a timer to be due.
-<a href=#2399 id=2399 data-nosnippet>2399</a>    ///
-<a href=#2400 id=2400 data-nosnippet>2400</a>    /// Framework schedulers (React's `MessageChannel`-based pump) queue their
-<a href=#2401 id=2401 data-nosnippet>2401</a>    /// work as jobs rather than timers, so harnesses need this to settle them.
-<a href=#2402 id=2402 data-nosnippet>2402</a>    </span><span class="kw">pub fn </span>drain_microtasks(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#2403 id=2403 data-nosnippet>2403</a>        <span class="self">self</span>.perform_microtask_checkpoint();
-<a href=#2404 id=2404 data-nosnippet>2404</a>    }
-<a href=#2405 id=2405 data-nosnippet>2405</a>
-<a href=#2406 id=2406 data-nosnippet>2406</a>    <span class="doccomment">/// Drains queued microtasks in FIFO order, including jobs queued by jobs.
-<a href=#2407 id=2407 data-nosnippet>2407</a>    </span><span class="kw">fn </span>perform_microtask_checkpoint(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#2408 id=2408 data-nosnippet>2408</a>        <span class="kw">let </span>span = <span class="kw">if </span><span class="self">self</span>.engine.has_pending_jobs() {
-<a href=#2409 id=2409 data-nosnippet>2409</a>            <span class="self">self</span>.begin_trace(
-<a href=#2410 id=2410 data-nosnippet>2410</a>                JsTraceKind::Microtask,
-<a href=#2411 id=2411 data-nosnippet>2411</a>                <span class="string">"microtasks"</span>.to_string(),
-<a href=#2412 id=2412 data-nosnippet>2412</a>                <span class="string">"checkpoint"</span>.to_string(),
-<a href=#2413 id=2413 data-nosnippet>2413</a>                <span class="prelude-val">None</span>,
-<a href=#2414 id=2414 data-nosnippet>2414</a>            )
-<a href=#2415 id=2415 data-nosnippet>2415</a>        } <span class="kw">else </span>{
-<a href=#2416 id=2416 data-nosnippet>2416</a>            <span class="prelude-val">None
-<a href=#2417 id=2417 data-nosnippet>2417</a>        </span>};
-<a href=#2418 id=2418 data-nosnippet>2418</a>        <span class="kw">let </span><span class="kw-2">mut </span>first_error = <span class="prelude-val">None</span>;
-<a href=#2419 id=2419 data-nosnippet>2419</a>        <span class="kw">const </span>MAX_ROUNDS: usize = <span class="number">50</span>;
-<a href=#2420 id=2420 data-nosnippet>2420</a>        <span class="kw">let </span><span class="kw-2">mut </span>rounds = <span class="number">0</span>;
-<a href=#2421 id=2421 data-nosnippet>2421</a>        <span class="kw">loop </span>{
-<a href=#2422 id=2422 data-nosnippet>2422</a>            rounds += <span class="number">1</span>;
-<a href=#2423 id=2423 data-nosnippet>2423</a>            <span class="kw">if </span>rounds &gt; MAX_ROUNDS {
-<a href=#2424 id=2424 data-nosnippet>2424</a>                <span class="macro">log::warn!</span>(
-<a href=#2425 id=2425 data-nosnippet>2425</a>                    <span class="string">"microtask checkpoint stopped after {rounds} rounds (limit {MAX_ROUNDS}); jobs still pending: {}"</span>,
-<a href=#2426 id=2426 data-nosnippet>2426</a>                    <span class="self">self</span>.engine.has_pending_jobs()
-<a href=#2427 id=2427 data-nosnippet>2427</a>                );
-<a href=#2428 id=2428 data-nosnippet>2428</a>                <span class="kw">break</span>;
-<a href=#2429 id=2429 data-nosnippet>2429</a>            }
-<a href=#2430 id=2430 data-nosnippet>2430</a>            <span class="kw">match </span><span class="self">self</span>.engine.run_jobs() {
-<a href=#2431 id=2431 data-nosnippet>2431</a>                <span class="prelude-val">Ok</span>(()) =&gt; <span class="kw">break</span>,
-<a href=#2432 id=2432 data-nosnippet>2432</a>                <span class="prelude-val">Err</span>(err) =&gt; {
-<a href=#2433 id=2433 data-nosnippet>2433</a>                    <span class="kw">if let </span>JSError::Thrown(value) = <span class="kw-2">&amp;</span>err
-<a href=#2434 id=2434 data-nosnippet>2434</a>                        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(object) = value.as_object()
-<a href=#2435 id=2435 data-nosnippet>2435</a>                    {
-<a href=#2436 id=2436 data-nosnippet>2436</a>                        <span class="kw">let </span>object = object.borrow();
-<a href=#2437 id=2437 data-nosnippet>2437</a>                        <span class="kw">let </span>details = object
-<a href=#2438 id=2438 data-nosnippet>2438</a>                            .keys()
-<a href=#2439 id=2439 data-nosnippet>2439</a>                            .into_iter()
-<a href=#2440 id=2440 data-nosnippet>2440</a>                            .map(|key| <span class="macro">format!</span>(<span class="string">"{key}={}"</span>, object.get(<span class="kw-2">&amp;</span>key).to_console_string()))
-<a href=#2441 id=2441 data-nosnippet>2441</a>                            .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;()
-<a href=#2442 id=2442 data-nosnippet>2442</a>                            .join(<span class="string">", "</span>);
-<a href=#2443 id=2443 data-nosnippet>2443</a>                        <span class="macro">log::info!</span>(<span class="string">"JS error in microtask: {} ({details})"</span>, err);
-<a href=#2444 id=2444 data-nosnippet>2444</a>                    } <span class="kw">else </span>{
-<a href=#2445 id=2445 data-nosnippet>2445</a>                        <span class="macro">log::info!</span>(<span class="string">"JS error in microtask: {}"</span>, err);
-<a href=#2446 id=2446 data-nosnippet>2446</a>                    }
-<a href=#2447 id=2447 data-nosnippet>2447</a>                    <span class="self">self</span>.report_error(err.to_string());
-<a href=#2448 id=2448 data-nosnippet>2448</a>                    first_error.get_or_insert_with(|| err.to_string());
-<a href=#2449 id=2449 data-nosnippet>2449</a>                }
-<a href=#2450 id=2450 data-nosnippet>2450</a>            }
-<a href=#2451 id=2451 data-nosnippet>2451</a>        }
-<a href=#2452 id=2452 data-nosnippet>2452</a>        <span class="kw">let </span>stack = <span class="self">self</span>.trace_error_stack(<span class="kw-2">&amp;</span>first_error);
-<a href=#2453 id=2453 data-nosnippet>2453</a>        <span class="self">self</span>.end_trace(span, first_error, stack);
-<a href=#2454 id=2454 data-nosnippet>2454</a>    }
-<a href=#2455 id=2455 data-nosnippet>2455</a>}
-<a href=#2456 id=2456 data-nosnippet>2456</a>
-<a href=#2457 id=2457 data-nosnippet>2457</a><span class="attr">#[cfg(test)]
-<a href=#2458 id=2458 data-nosnippet>2458</a></span><span class="kw">mod </span>tests;
+<a href=#2278 id=2278 data-nosnippet>2278</a>            canceled |= event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"defaultPrevented"</span>);
+<a href=#2279 id=2279 data-nosnippet>2279</a>            <span class="kw">if </span>event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"cancelBubble"</span>) {
+<a href=#2280 id=2280 data-nosnippet>2280</a>                <span class="kw">break</span>;
+<a href=#2281 id=2281 data-nosnippet>2281</a>            }
+<a href=#2282 id=2282 data-nosnippet>2282</a>        }
+<a href=#2283 id=2283 data-nosnippet>2283</a>        <span class="kw">if </span>!canceled {
+<a href=#2284 id=2284 data-nosnippet>2284</a>            <span class="kw">match </span>web_apis::dom::element::activate_submit_button(<span class="self">self</span>.engine.vm_mut(), node) {
+<a href=#2285 id=2285 data-nosnippet>2285</a>                <span class="prelude-val">Ok</span>(activated) =&gt; ran_handler |= activated,
+<a href=#2286 id=2286 data-nosnippet>2286</a>                <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#2287 id=2287 data-nosnippet>2287</a>                    first_error.get_or_insert_with(|| err.to_string());
+<a href=#2288 id=2288 data-nosnippet>2288</a>                }
+<a href=#2289 id=2289 data-nosnippet>2289</a>            }
+<a href=#2290 id=2290 data-nosnippet>2290</a>        }
+<a href=#2291 id=2291 data-nosnippet>2291</a>        <span class="kw">let </span>stack = <span class="self">self</span>.trace_error_stack(<span class="kw-2">&amp;</span>first_error);
+<a href=#2292 id=2292 data-nosnippet>2292</a>        <span class="self">self</span>.end_trace(span, first_error, stack);
+<a href=#2293 id=2293 data-nosnippet>2293</a>        <span class="kw">if </span>ran_handler {
+<a href=#2294 id=2294 data-nosnippet>2294</a>            <span class="self">self</span>.perform_microtask_checkpoint();
+<a href=#2295 id=2295 data-nosnippet>2295</a>        }
+<a href=#2296 id=2296 data-nosnippet>2296</a>        ran_handler
+<a href=#2297 id=2297 data-nosnippet>2297</a>    }
+<a href=#2298 id=2298 data-nosnippet>2298</a>
+<a href=#2299 id=2299 data-nosnippet>2299</a>    <span class="doccomment">/// Dispatches a `scroll` event to the handlers registered on the element
+<a href=#2300 id=2300 data-nosnippet>2300</a>    /// with the given JS-facing dom id. Returns whether at least one handler
+<a href=#2301 id=2301 data-nosnippet>2301</a>    /// ran.
+<a href=#2302 id=2302 data-nosnippet>2302</a>    </span><span class="kw">pub fn </span>scroll_dom_id(<span class="kw-2">&amp;mut </span><span class="self">self</span>, dom_id: u64) -&gt; bool {
+<a href=#2303 id=2303 data-nosnippet>2303</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(node) = with_host(<span class="self">self</span>.engine.vm(), |host| {
+<a href=#2304 id=2304 data-nosnippet>2304</a>            host.refs.get(<span class="kw-2">&amp;</span>dom_id).and_then(|w| w.upgrade())
+<a href=#2305 id=2305 data-nosnippet>2305</a>        })
+<a href=#2306 id=2306 data-nosnippet>2306</a>        .flatten() <span class="kw">else </span>{
+<a href=#2307 id=2307 data-nosnippet>2307</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#2308 id=2308 data-nosnippet>2308</a>        };
+<a href=#2309 id=2309 data-nosnippet>2309</a>        <span class="self">self</span>.scroll(<span class="kw-2">&amp;</span>node)
+<a href=#2310 id=2310 data-nosnippet>2310</a>    }
+<a href=#2311 id=2311 data-nosnippet>2311</a>
+<a href=#2312 id=2312 data-nosnippet>2312</a>    <span class="doccomment">/// Dispatches a `scroll` event that bubbles through `node`'s exposed
+<a href=#2313 id=2313 data-nosnippet>2313</a>    /// ancestors.
+<a href=#2314 id=2314 data-nosnippet>2314</a>    ///
+<a href=#2315 id=2315 data-nosnippet>2315</a>    /// Both the `onscroll` property and `addEventListener("scroll", ...)` are
+<a href=#2316 id=2316 data-nosnippet>2316</a>    /// supported. Returns whether at least one handler ran.
+<a href=#2317 id=2317 data-nosnippet>2317</a>    </span><span class="kw">pub fn </span>scroll(<span class="kw-2">&amp;mut </span><span class="self">self</span>, node: <span class="kw-2">&amp;</span>NodeRef&lt;HtmlNodeType&gt;) -&gt; bool {
+<a href=#2318 id=2318 data-nosnippet>2318</a>        <span class="kw">let </span><span class="kw-2">mut </span>path = Vec::new();
+<a href=#2319 id=2319 data-nosnippet>2319</a>        <span class="kw">let </span><span class="kw-2">mut </span>current = <span class="prelude-val">Some</span>(Rc::clone(node));
+<a href=#2320 id=2320 data-nosnippet>2320</a>        <span class="kw">while let </span><span class="prelude-val">Some</span>(node) = current {
+<a href=#2321 id=2321 data-nosnippet>2321</a>            current = node.borrow().parent();
+<a href=#2322 id=2322 data-nosnippet>2322</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(object) = expose_node(<span class="self">self</span>.engine.vm(), node).and_then(|v| v.as_object()) {
+<a href=#2323 id=2323 data-nosnippet>2323</a>                path.push(object);
+<a href=#2324 id=2324 data-nosnippet>2324</a>            }
+<a href=#2325 id=2325 data-nosnippet>2325</a>        }
+<a href=#2326 id=2326 data-nosnippet>2326</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(target) = path.first().cloned() <span class="kw">else </span>{
+<a href=#2327 id=2327 data-nosnippet>2327</a>            <span class="kw">return </span><span class="bool-val">false</span>;
+<a href=#2328 id=2328 data-nosnippet>2328</a>        };
+<a href=#2329 id=2329 data-nosnippet>2329</a>
+<a href=#2330 id=2330 data-nosnippet>2330</a>        <span class="kw">let </span>span = <span class="self">self</span>.begin_trace(
+<a href=#2331 id=2331 data-nosnippet>2331</a>            JsTraceKind::Event,
+<a href=#2332 id=2332 data-nosnippet>2332</a>            <span class="string">"scroll"</span>.to_string(),
+<a href=#2333 id=2333 data-nosnippet>2333</a>            <span class="macro">format!</span>(<span class="string">"{} target(s)"</span>, path.len()),
+<a href=#2334 id=2334 data-nosnippet>2334</a>            <span class="prelude-val">None</span>,
+<a href=#2335 id=2335 data-nosnippet>2335</a>        );
+<a href=#2336 id=2336 data-nosnippet>2336</a>        <span class="kw">let </span><span class="kw-2">mut </span>first_error = <span class="prelude-val">None</span>;
+<a href=#2337 id=2337 data-nosnippet>2337</a>        <span class="kw">let </span><span class="kw-2">mut </span>ran_handler = <span class="bool-val">false</span>;
+<a href=#2338 id=2338 data-nosnippet>2338</a>        <span class="kw">for </span>current_target <span class="kw">in </span>path {
+<a href=#2339 id=2339 data-nosnippet>2339</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(<span class="kw-2">&amp;</span>JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)))
+<a href=#2340 id=2340 data-nosnippet>2340</a>            <span class="kw">else </span>{
+<a href=#2341 id=2341 data-nosnippet>2341</a>                <span class="kw">continue</span>;
+<a href=#2342 id=2342 data-nosnippet>2342</a>            };
+<a href=#2343 id=2343 data-nosnippet>2343</a>            <span class="kw">let </span>onscroll = current_target.borrow().get(<span class="string">"onscroll"</span>);
+<a href=#2344 id=2344 data-nosnippet>2344</a>            <span class="kw">let </span>listeners = with_host(<span class="self">self</span>.engine.vm(), |host| {
+<a href=#2345 id=2345 data-nosnippet>2345</a>                host.element_event_listeners
+<a href=#2346 id=2346 data-nosnippet>2346</a>                    .get(<span class="kw-2">&amp;</span>dom_id)
+<a href=#2347 id=2347 data-nosnippet>2347</a>                    .and_then(|events| events.get(<span class="string">"scroll"</span>))
+<a href=#2348 id=2348 data-nosnippet>2348</a>                    .cloned()
+<a href=#2349 id=2349 data-nosnippet>2349</a>                    .unwrap_or_default()
+<a href=#2350 id=2350 data-nosnippet>2350</a>            })
+<a href=#2351 id=2351 data-nosnippet>2351</a>            .unwrap_or_default();
+<a href=#2352 id=2352 data-nosnippet>2352</a>            <span class="kw">let </span>has_onscroll = is_callable(<span class="kw-2">&amp;</span>onscroll);
+<a href=#2353 id=2353 data-nosnippet>2353</a>            <span class="kw">if </span>!has_onscroll &amp;&amp; listeners.is_empty() {
+<a href=#2354 id=2354 data-nosnippet>2354</a>                <span class="kw">continue</span>;
+<a href=#2355 id=2355 data-nosnippet>2355</a>            }
+<a href=#2356 id=2356 data-nosnippet>2356</a>
+<a href=#2357 id=2357 data-nosnippet>2357</a>            ran_handler = <span class="bool-val">true</span>;
+<a href=#2358 id=2358 data-nosnippet>2358</a>            <span class="kw">let </span>event = make_event(<span class="string">"scroll"</span>, Rc::clone(<span class="kw-2">&amp;</span>target), Rc::clone(<span class="kw-2">&amp;</span>current_target));
+<a href=#2359 id=2359 data-nosnippet>2359</a>            <span class="kw">if </span>has_onscroll
+<a href=#2360 id=2360 data-nosnippet>2360</a>                &amp;&amp; <span class="kw">let </span><span class="prelude-val">Err</span>(err) = <span class="self">self</span>.engine.call(
+<a href=#2361 id=2361 data-nosnippet>2361</a>                    onscroll,
+<a href=#2362 id=2362 data-nosnippet>2362</a>                    JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)),
+<a href=#2363 id=2363 data-nosnippet>2363</a>                    <span class="macro">vec!</span>[JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>event))],
+<a href=#2364 id=2364 data-nosnippet>2364</a>                )
+<a href=#2365 id=2365 data-nosnippet>2365</a>            {
+<a href=#2366 id=2366 data-nosnippet>2366</a>                <span class="macro">log::info!</span>(<span class="string">"JS error in onscroll: {}"</span>, err);
+<a href=#2367 id=2367 data-nosnippet>2367</a>                first_error.get_or_insert_with(|| err.to_string());
+<a href=#2368 id=2368 data-nosnippet>2368</a>            }
+<a href=#2369 id=2369 data-nosnippet>2369</a>            <span class="kw">if </span>!event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"__orinium_immediate_propagation_stopped"</span>) {
+<a href=#2370 id=2370 data-nosnippet>2370</a>                <span class="kw">for </span>listener <span class="kw">in </span>listeners {
+<a href=#2371 id=2371 data-nosnippet>2371</a>                    <span class="kw">if let </span><span class="prelude-val">Err</span>(err) = <span class="self">self</span>.engine.call(
+<a href=#2372 id=2372 data-nosnippet>2372</a>                        listener.<span class="number">0</span>,
+<a href=#2373 id=2373 data-nosnippet>2373</a>                        JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>current_target)),
+<a href=#2374 id=2374 data-nosnippet>2374</a>                        <span class="macro">vec!</span>[JSValue::from_object(Rc::clone(<span class="kw-2">&amp;</span>event))],
+<a href=#2375 id=2375 data-nosnippet>2375</a>                    ) {
+<a href=#2376 id=2376 data-nosnippet>2376</a>                        <span class="macro">log::info!</span>(<span class="string">"JS error in scroll listener: {}"</span>, err);
+<a href=#2377 id=2377 data-nosnippet>2377</a>                        first_error.get_or_insert_with(|| err.to_string());
+<a href=#2378 id=2378 data-nosnippet>2378</a>                    }
+<a href=#2379 id=2379 data-nosnippet>2379</a>                    <span class="kw">if </span>event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"__orinium_immediate_propagation_stopped"</span>) {
+<a href=#2380 id=2380 data-nosnippet>2380</a>                        <span class="kw">break</span>;
+<a href=#2381 id=2381 data-nosnippet>2381</a>                    }
+<a href=#2382 id=2382 data-nosnippet>2382</a>                }
+<a href=#2383 id=2383 data-nosnippet>2383</a>            }
+<a href=#2384 id=2384 data-nosnippet>2384</a>            <span class="kw">if </span>event_flag(<span class="kw-2">&amp;</span>event, <span class="string">"cancelBubble"</span>) {
+<a href=#2385 id=2385 data-nosnippet>2385</a>                <span class="kw">break</span>;
+<a href=#2386 id=2386 data-nosnippet>2386</a>            }
+<a href=#2387 id=2387 data-nosnippet>2387</a>        }
+<a href=#2388 id=2388 data-nosnippet>2388</a>        <span class="kw">let </span>stack = <span class="self">self</span>.trace_error_stack(<span class="kw-2">&amp;</span>first_error);
+<a href=#2389 id=2389 data-nosnippet>2389</a>        <span class="self">self</span>.end_trace(span, first_error, stack);
+<a href=#2390 id=2390 data-nosnippet>2390</a>        <span class="kw">if </span>ran_handler {
+<a href=#2391 id=2391 data-nosnippet>2391</a>            <span class="self">self</span>.perform_microtask_checkpoint();
+<a href=#2392 id=2392 data-nosnippet>2392</a>        }
+<a href=#2393 id=2393 data-nosnippet>2393</a>        ran_handler
+<a href=#2394 id=2394 data-nosnippet>2394</a>    }
+<a href=#2395 id=2395 data-nosnippet>2395</a>    <span class="doccomment">/// Drains queued microtasks; exposed for tests and harnesses that call
+<a href=#2396 id=2396 data-nosnippet>2396</a>    /// native APIs directly between script evaluations.
+<a href=#2397 id=2397 data-nosnippet>2397</a>    </span><span class="attr">#[cfg(test)]
+<a href=#2398 id=2398 data-nosnippet>2398</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>perform_microtask_checkpoint_public(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#2399 id=2399 data-nosnippet>2399</a>        <span class="self">self</span>.perform_microtask_checkpoint();
+<a href=#2400 id=2400 data-nosnippet>2400</a>    }
+<a href=#2401 id=2401 data-nosnippet>2401</a>
+<a href=#2402 id=2402 data-nosnippet>2402</a>    <span class="doccomment">/// Drains queued microtasks/jobs without requiring a timer to be due.
+<a href=#2403 id=2403 data-nosnippet>2403</a>    ///
+<a href=#2404 id=2404 data-nosnippet>2404</a>    /// Framework schedulers (React's `MessageChannel`-based pump) queue their
+<a href=#2405 id=2405 data-nosnippet>2405</a>    /// work as jobs rather than timers, so harnesses need this to settle them.
+<a href=#2406 id=2406 data-nosnippet>2406</a>    </span><span class="kw">pub fn </span>drain_microtasks(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#2407 id=2407 data-nosnippet>2407</a>        <span class="self">self</span>.perform_microtask_checkpoint();
+<a href=#2408 id=2408 data-nosnippet>2408</a>    }
+<a href=#2409 id=2409 data-nosnippet>2409</a>
+<a href=#2410 id=2410 data-nosnippet>2410</a>    <span class="doccomment">/// Drains queued microtasks in FIFO order, including jobs queued by jobs.
+<a href=#2411 id=2411 data-nosnippet>2411</a>    </span><span class="kw">fn </span>perform_microtask_checkpoint(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#2412 id=2412 data-nosnippet>2412</a>        <span class="kw">let </span>span = <span class="kw">if </span><span class="self">self</span>.engine.has_pending_jobs() {
+<a href=#2413 id=2413 data-nosnippet>2413</a>            <span class="self">self</span>.begin_trace(
+<a href=#2414 id=2414 data-nosnippet>2414</a>                JsTraceKind::Microtask,
+<a href=#2415 id=2415 data-nosnippet>2415</a>                <span class="string">"microtasks"</span>.to_string(),
+<a href=#2416 id=2416 data-nosnippet>2416</a>                <span class="string">"checkpoint"</span>.to_string(),
+<a href=#2417 id=2417 data-nosnippet>2417</a>                <span class="prelude-val">None</span>,
+<a href=#2418 id=2418 data-nosnippet>2418</a>            )
+<a href=#2419 id=2419 data-nosnippet>2419</a>        } <span class="kw">else </span>{
+<a href=#2420 id=2420 data-nosnippet>2420</a>            <span class="prelude-val">None
+<a href=#2421 id=2421 data-nosnippet>2421</a>        </span>};
+<a href=#2422 id=2422 data-nosnippet>2422</a>        <span class="kw">let </span><span class="kw-2">mut </span>first_error = <span class="prelude-val">None</span>;
+<a href=#2423 id=2423 data-nosnippet>2423</a>        <span class="kw">const </span>MAX_ROUNDS: usize = <span class="number">50</span>;
+<a href=#2424 id=2424 data-nosnippet>2424</a>        <span class="kw">let </span><span class="kw-2">mut </span>rounds = <span class="number">0</span>;
+<a href=#2425 id=2425 data-nosnippet>2425</a>        <span class="kw">loop </span>{
+<a href=#2426 id=2426 data-nosnippet>2426</a>            rounds += <span class="number">1</span>;
+<a href=#2427 id=2427 data-nosnippet>2427</a>            <span class="kw">if </span>rounds &gt; MAX_ROUNDS {
+<a href=#2428 id=2428 data-nosnippet>2428</a>                <span class="macro">log::warn!</span>(
+<a href=#2429 id=2429 data-nosnippet>2429</a>                    <span class="string">"microtask checkpoint stopped after {rounds} rounds (limit {MAX_ROUNDS}); jobs still pending: {}"</span>,
+<a href=#2430 id=2430 data-nosnippet>2430</a>                    <span class="self">self</span>.engine.has_pending_jobs()
+<a href=#2431 id=2431 data-nosnippet>2431</a>                );
+<a href=#2432 id=2432 data-nosnippet>2432</a>                <span class="kw">break</span>;
+<a href=#2433 id=2433 data-nosnippet>2433</a>            }
+<a href=#2434 id=2434 data-nosnippet>2434</a>            <span class="kw">match </span><span class="self">self</span>.engine.run_jobs() {
+<a href=#2435 id=2435 data-nosnippet>2435</a>                <span class="prelude-val">Ok</span>(()) =&gt; <span class="kw">break</span>,
+<a href=#2436 id=2436 data-nosnippet>2436</a>                <span class="prelude-val">Err</span>(err) =&gt; {
+<a href=#2437 id=2437 data-nosnippet>2437</a>                    <span class="kw">if let </span>JSError::Thrown(value) = <span class="kw-2">&amp;</span>err
+<a href=#2438 id=2438 data-nosnippet>2438</a>                        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(object) = value.as_object()
+<a href=#2439 id=2439 data-nosnippet>2439</a>                    {
+<a href=#2440 id=2440 data-nosnippet>2440</a>                        <span class="kw">let </span>object = object.borrow();
+<a href=#2441 id=2441 data-nosnippet>2441</a>                        <span class="kw">let </span>details = object
+<a href=#2442 id=2442 data-nosnippet>2442</a>                            .keys()
+<a href=#2443 id=2443 data-nosnippet>2443</a>                            .into_iter()
+<a href=#2444 id=2444 data-nosnippet>2444</a>                            .map(|key| <span class="macro">format!</span>(<span class="string">"{key}={}"</span>, object.get(<span class="kw-2">&amp;</span>key).to_console_string()))
+<a href=#2445 id=2445 data-nosnippet>2445</a>                            .collect::&lt;Vec&lt;<span class="kw">_</span>&gt;&gt;()
+<a href=#2446 id=2446 data-nosnippet>2446</a>                            .join(<span class="string">", "</span>);
+<a href=#2447 id=2447 data-nosnippet>2447</a>                        <span class="macro">log::info!</span>(<span class="string">"JS error in microtask: {} ({details})"</span>, err);
+<a href=#2448 id=2448 data-nosnippet>2448</a>                    } <span class="kw">else </span>{
+<a href=#2449 id=2449 data-nosnippet>2449</a>                        <span class="macro">log::info!</span>(<span class="string">"JS error in microtask: {}"</span>, err);
+<a href=#2450 id=2450 data-nosnippet>2450</a>                    }
+<a href=#2451 id=2451 data-nosnippet>2451</a>                    <span class="self">self</span>.report_error(err.to_string());
+<a href=#2452 id=2452 data-nosnippet>2452</a>                    first_error.get_or_insert_with(|| err.to_string());
+<a href=#2453 id=2453 data-nosnippet>2453</a>                }
+<a href=#2454 id=2454 data-nosnippet>2454</a>            }
+<a href=#2455 id=2455 data-nosnippet>2455</a>        }
+<a href=#2456 id=2456 data-nosnippet>2456</a>        <span class="kw">let </span>stack = <span class="self">self</span>.trace_error_stack(<span class="kw-2">&amp;</span>first_error);
+<a href=#2457 id=2457 data-nosnippet>2457</a>        <span class="self">self</span>.end_trace(span, first_error, stack);
+<a href=#2458 id=2458 data-nosnippet>2458</a>    }
+<a href=#2459 id=2459 data-nosnippet>2459</a>}
+<a href=#2460 id=2460 data-nosnippet>2460</a>
+<a href=#2461 id=2461 data-nosnippet>2461</a><span class="attr">#[cfg(test)]
+<a href=#2462 id=2462 data-nosnippet>2462</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

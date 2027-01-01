@@ -922,21 +922,21 @@
 <a href=#922 id=922 data-nosnippet>922</a>    <span class="comment">// Shift sticky boxes so each specified inset stays within the visible area
 <a href=#923 id=923 data-nosnippet>923</a>    // of the nearest scrollport. Fixed boxes are positioned relative to the
 <a href=#924 id=924 data-nosnippet>924</a>    // viewport, so sticky offsets never apply to them.
-<a href=#925 id=925 data-nosnippet>925</a>    </span><span class="kw">let </span>sticky_pushed = <span class="kw">if </span>is_sticky &amp;&amp; !is_fixed {
-<a href=#926 id=926 data-nosnippet>926</a>        <span class="kw">match </span>layout.layout_box.iter().next() {
-<a href=#927 id=927 data-nosnippet>927</a>            <span class="prelude-val">Some</span>(bm) =&gt; {
-<a href=#928 id=928 data-nosnippet>928</a>                <span class="kw">let </span>(dx, dy) = bm
-<a href=#929 id=929 data-nosnippet>929</a>                    .sticky_edges
-<a href=#930 id=930 data-nosnippet>930</a>                    .map(|edges| sticky_offset(<span class="kw-2">&amp;</span>edges, <span class="kw-2">&amp;</span>bm.border_box, viewport, containing))
-<a href=#931 id=931 data-nosnippet>931</a>                    .unwrap_or((<span class="number">0.0</span>, <span class="number">0.0</span>));
-<a href=#932 id=932 data-nosnippet>932</a>                push_transform(cmd_buf, dx, dy)
-<a href=#933 id=933 data-nosnippet>933</a>            }
-<a href=#934 id=934 data-nosnippet>934</a>            <span class="prelude-val">None </span>=&gt; <span class="bool-val">false</span>,
-<a href=#935 id=935 data-nosnippet>935</a>        }
-<a href=#936 id=936 data-nosnippet>936</a>    } <span class="kw">else </span>{
-<a href=#937 id=937 data-nosnippet>937</a>        <span class="bool-val">false
-<a href=#938 id=938 data-nosnippet>938</a>    </span>};
-<a href=#939 id=939 data-nosnippet>939</a>    sticky_pushed
+<a href=#925 id=925 data-nosnippet>925</a>
+<a href=#926 id=926 data-nosnippet>926</a>    </span><span class="kw">if </span>is_sticky &amp;&amp; !is_fixed {
+<a href=#927 id=927 data-nosnippet>927</a>        <span class="kw">match </span>layout.layout_box.iter().next() {
+<a href=#928 id=928 data-nosnippet>928</a>            <span class="prelude-val">Some</span>(bm) =&gt; {
+<a href=#929 id=929 data-nosnippet>929</a>                <span class="kw">let </span>(dx, dy) = bm
+<a href=#930 id=930 data-nosnippet>930</a>                    .sticky_edges
+<a href=#931 id=931 data-nosnippet>931</a>                    .map(|edges| sticky_offset(<span class="kw-2">&amp;</span>edges, <span class="kw-2">&amp;</span>bm.border_box, viewport, containing))
+<a href=#932 id=932 data-nosnippet>932</a>                    .unwrap_or((<span class="number">0.0</span>, <span class="number">0.0</span>));
+<a href=#933 id=933 data-nosnippet>933</a>                push_transform(cmd_buf, dx, dy)
+<a href=#934 id=934 data-nosnippet>934</a>            }
+<a href=#935 id=935 data-nosnippet>935</a>            <span class="prelude-val">None </span>=&gt; <span class="bool-val">false</span>,
+<a href=#936 id=936 data-nosnippet>936</a>        }
+<a href=#937 id=937 data-nosnippet>937</a>    } <span class="kw">else </span>{
+<a href=#938 id=938 data-nosnippet>938</a>        <span class="bool-val">false
+<a href=#939 id=939 data-nosnippet>939</a>    </span>}
 <a href=#940 id=940 data-nosnippet>940</a>}
 <a href=#941 id=941 data-nosnippet>941</a>
 <a href=#942 id=942 data-nosnippet>942</a><span class="doccomment">/// Compute scroll offsets and the scrollport state passed down to children.

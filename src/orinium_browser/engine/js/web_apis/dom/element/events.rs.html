@@ -252,121 +252,127 @@
 <a href=#252 id=252 data-nosnippet>252</a>    );
 <a href=#253 id=253 data-nosnippet>253</a>    event.set(<span class="string">"bubbles"</span>.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
 <a href=#254 id=254 data-nosnippet>254</a>    event.set(<span class="string">"cancelable"</span>.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
-<a href=#255 id=255 data-nosnippet>255</a>    event.set(<span class="string">"detail"</span>.to_string(), JSValue::from_number(<span class="number">1.0</span>));
-<a href=#256 id=256 data-nosnippet>256</a>    event.set(<span class="string">"defaultPrevented"</span>.to_string(), JSValue::from_bool(<span class="bool-val">false</span>));
-<a href=#257 id=257 data-nosnippet>257</a>    event.set(<span class="string">"cancelBubble"</span>.to_string(), JSValue::from_bool(<span class="bool-val">false</span>));
-<a href=#258 id=258 data-nosnippet>258</a>    event.set(<span class="string">"eventPhase"</span>.to_string(), JSValue::from_number(<span class="number">0.0</span>));
-<a href=#259 id=259 data-nosnippet>259</a>    event.set(
-<a href=#260 id=260 data-nosnippet>260</a>        <span class="string">"preventDefault"</span>.to_string(),
-<a href=#261 id=261 data-nosnippet>261</a>        JSValue::from_native_function(<span class="kw">super</span>::<span class="kw">super</span>::events::event_prevent_default),
-<a href=#262 id=262 data-nosnippet>262</a>    );
-<a href=#263 id=263 data-nosnippet>263</a>    event.set(
-<a href=#264 id=264 data-nosnippet>264</a>        <span class="string">"stopPropagation"</span>.to_string(),
-<a href=#265 id=265 data-nosnippet>265</a>        JSValue::from_native_function(<span class="kw">super</span>::<span class="kw">super</span>::events::event_stop_propagation),
-<a href=#266 id=266 data-nosnippet>266</a>    );
-<a href=#267 id=267 data-nosnippet>267</a>    event.set(
-<a href=#268 id=268 data-nosnippet>268</a>        <span class="string">"stopImmediatePropagation"</span>.to_string(),
-<a href=#269 id=269 data-nosnippet>269</a>        JSValue::from_native_function(<span class="kw">super</span>::<span class="kw">super</span>::events::event_stop_immediate_propagation),
-<a href=#270 id=270 data-nosnippet>270</a>    );
-<a href=#271 id=271 data-nosnippet>271</a>    <span class="kw">let </span>event = Rc::new(RefCell::new(event));
-<a href=#272 id=272 data-nosnippet>272</a>
-<a href=#273 id=273 data-nosnippet>273</a>    <span class="comment">// Build the ancestor path (target first) like element_dispatch_event.
-<a href=#274 id=274 data-nosnippet>274</a>    </span><span class="kw">let </span>target_obj = Rc::clone(<span class="kw-2">&amp;</span>target);
-<a href=#275 id=275 data-nosnippet>275</a>    <span class="kw">let </span><span class="kw-2">mut </span>path: Vec&lt;Rc&lt;RefCell&lt;JSObject&gt;&gt;&gt; = <span class="macro">vec!</span>[Rc::clone(<span class="kw-2">&amp;</span>target_obj)];
-<a href=#276 id=276 data-nosnippet>276</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="kw-2">mut </span>node) = dom_node(vm, args.first().unwrap_or(<span class="kw-2">&amp;</span>UNDEFINED)) {
-<a href=#277 id=277 data-nosnippet>277</a>        <span class="kw">loop </span>{
-<a href=#278 id=278 data-nosnippet>278</a>            <span class="kw">let </span>parent = node.borrow().parent();
-<a href=#279 id=279 data-nosnippet>279</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(parent) = parent <span class="kw">else </span>{ <span class="kw">break </span>};
-<a href=#280 id=280 data-nosnippet>280</a>            node = parent;
-<a href=#281 id=281 data-nosnippet>281</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(object) =
-<a href=#282 id=282 data-nosnippet>282</a>                expose_node(vm, Rc::clone(<span class="kw-2">&amp;</span>node)).and_then(|value| value.as_object())
-<a href=#283 id=283 data-nosnippet>283</a>            {
-<a href=#284 id=284 data-nosnippet>284</a>                path.push(object);
-<a href=#285 id=285 data-nosnippet>285</a>            }
-<a href=#286 id=286 data-nosnippet>286</a>        }
-<a href=#287 id=287 data-nosnippet>287</a>    }
-<a href=#288 id=288 data-nosnippet>288</a>    <span class="kw">let </span>allowed = propagate_event(vm, <span class="kw-2">&amp;</span>target_obj, <span class="kw-2">&amp;</span>event, path, <span class="bool-val">false</span>)<span class="question-mark">?</span>;
-<a href=#289 id=289 data-nosnippet>289</a>    <span class="kw">if </span>allowed.to_boolean()
-<a href=#290 id=290 data-nosnippet>290</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(node) = clicked
-<a href=#291 id=291 data-nosnippet>291</a>    {
-<a href=#292 id=292 data-nosnippet>292</a>        activate_submit_button(vm, <span class="kw-2">&amp;</span>node)<span class="question-mark">?</span>;
+<a href=#255 id=255 data-nosnippet>255</a>    <span class="comment">// Populate the primary-button fields expected by delegated MouseEvent
+<a href=#256 id=256 data-nosnippet>256</a>    // consumers, including React's click plugin.
+<a href=#257 id=257 data-nosnippet>257</a>    </span>event.set(<span class="string">"composed"</span>.to_string(), JSValue::from_bool(<span class="bool-val">true</span>));
+<a href=#258 id=258 data-nosnippet>258</a>    event.set(<span class="string">"detail"</span>.to_string(), JSValue::from_number(<span class="number">1.0</span>));
+<a href=#259 id=259 data-nosnippet>259</a>    event.set(<span class="string">"button"</span>.to_string(), JSValue::from_number(<span class="number">0.0</span>));
+<a href=#260 id=260 data-nosnippet>260</a>    event.set(<span class="string">"buttons"</span>.to_string(), JSValue::from_number(<span class="number">0.0</span>));
+<a href=#261 id=261 data-nosnippet>261</a>    event.set(<span class="string">"which"</span>.to_string(), JSValue::from_number(<span class="number">1.0</span>));
+<a href=#262 id=262 data-nosnippet>262</a>    event.set(<span class="string">"defaultPrevented"</span>.to_string(), JSValue::from_bool(<span class="bool-val">false</span>));
+<a href=#263 id=263 data-nosnippet>263</a>    event.set(<span class="string">"cancelBubble"</span>.to_string(), JSValue::from_bool(<span class="bool-val">false</span>));
+<a href=#264 id=264 data-nosnippet>264</a>    event.set(<span class="string">"eventPhase"</span>.to_string(), JSValue::from_number(<span class="number">0.0</span>));
+<a href=#265 id=265 data-nosnippet>265</a>    event.set(
+<a href=#266 id=266 data-nosnippet>266</a>        <span class="string">"preventDefault"</span>.to_string(),
+<a href=#267 id=267 data-nosnippet>267</a>        JSValue::from_native_function(<span class="kw">super</span>::<span class="kw">super</span>::events::event_prevent_default),
+<a href=#268 id=268 data-nosnippet>268</a>    );
+<a href=#269 id=269 data-nosnippet>269</a>    event.set(
+<a href=#270 id=270 data-nosnippet>270</a>        <span class="string">"stopPropagation"</span>.to_string(),
+<a href=#271 id=271 data-nosnippet>271</a>        JSValue::from_native_function(<span class="kw">super</span>::<span class="kw">super</span>::events::event_stop_propagation),
+<a href=#272 id=272 data-nosnippet>272</a>    );
+<a href=#273 id=273 data-nosnippet>273</a>    event.set(
+<a href=#274 id=274 data-nosnippet>274</a>        <span class="string">"stopImmediatePropagation"</span>.to_string(),
+<a href=#275 id=275 data-nosnippet>275</a>        JSValue::from_native_function(<span class="kw">super</span>::<span class="kw">super</span>::events::event_stop_immediate_propagation),
+<a href=#276 id=276 data-nosnippet>276</a>    );
+<a href=#277 id=277 data-nosnippet>277</a>    <span class="kw">let </span>event = Rc::new(RefCell::new(event));
+<a href=#278 id=278 data-nosnippet>278</a>
+<a href=#279 id=279 data-nosnippet>279</a>    <span class="comment">// Build the ancestor path (target first) like element_dispatch_event.
+<a href=#280 id=280 data-nosnippet>280</a>    </span><span class="kw">let </span>target_obj = Rc::clone(<span class="kw-2">&amp;</span>target);
+<a href=#281 id=281 data-nosnippet>281</a>    <span class="kw">let </span><span class="kw-2">mut </span>path: Vec&lt;Rc&lt;RefCell&lt;JSObject&gt;&gt;&gt; = <span class="macro">vec!</span>[Rc::clone(<span class="kw-2">&amp;</span>target_obj)];
+<a href=#282 id=282 data-nosnippet>282</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(<span class="kw-2">mut </span>node) = dom_node(vm, args.first().unwrap_or(<span class="kw-2">&amp;</span>UNDEFINED)) {
+<a href=#283 id=283 data-nosnippet>283</a>        <span class="kw">loop </span>{
+<a href=#284 id=284 data-nosnippet>284</a>            <span class="kw">let </span>parent = node.borrow().parent();
+<a href=#285 id=285 data-nosnippet>285</a>            <span class="kw">let </span><span class="prelude-val">Some</span>(parent) = parent <span class="kw">else </span>{ <span class="kw">break </span>};
+<a href=#286 id=286 data-nosnippet>286</a>            node = parent;
+<a href=#287 id=287 data-nosnippet>287</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(object) =
+<a href=#288 id=288 data-nosnippet>288</a>                expose_node(vm, Rc::clone(<span class="kw-2">&amp;</span>node)).and_then(|value| value.as_object())
+<a href=#289 id=289 data-nosnippet>289</a>            {
+<a href=#290 id=290 data-nosnippet>290</a>                path.push(object);
+<a href=#291 id=291 data-nosnippet>291</a>            }
+<a href=#292 id=292 data-nosnippet>292</a>        }
 <a href=#293 id=293 data-nosnippet>293</a>    }
-<a href=#294 id=294 data-nosnippet>294</a>    <span class="prelude-val">Ok</span>(allowed)
-<a href=#295 id=295 data-nosnippet>295</a>}
-<a href=#296 id=296 data-nosnippet>296</a>
-<a href=#297 id=297 data-nosnippet>297</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>focus_element(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#298 id=298 data-nosnippet>298</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(args.first().unwrap_or(<span class="kw-2">&amp;</span>UNDEFINED)) <span class="kw">else </span>{
-<a href=#299 id=299 data-nosnippet>299</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
-<a href=#300 id=300 data-nosnippet>300</a>    };
-<a href=#301 id=301 data-nosnippet>301</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
-<a href=#302 id=302 data-nosnippet>302</a>        host.active_element = <span class="prelude-val">Some</span>(dom_id);
-<a href=#303 id=303 data-nosnippet>303</a>    });
-<a href=#304 id=304 data-nosnippet>304</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#305 id=305 data-nosnippet>305</a>}
-<a href=#306 id=306 data-nosnippet>306</a>
-<a href=#307 id=307 data-nosnippet>307</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>blur_element(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#308 id=308 data-nosnippet>308</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(args.first().unwrap_or(<span class="kw-2">&amp;</span>UNDEFINED)) <span class="kw">else </span>{
-<a href=#309 id=309 data-nosnippet>309</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
-<a href=#310 id=310 data-nosnippet>310</a>    };
-<a href=#311 id=311 data-nosnippet>311</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
-<a href=#312 id=312 data-nosnippet>312</a>        <span class="kw">if </span>host.active_element == <span class="prelude-val">Some</span>(dom_id) {
-<a href=#313 id=313 data-nosnippet>313</a>            host.active_element = <span class="prelude-val">None</span>;
-<a href=#314 id=314 data-nosnippet>314</a>        }
-<a href=#315 id=315 data-nosnippet>315</a>    });
-<a href=#316 id=316 data-nosnippet>316</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#317 id=317 data-nosnippet>317</a>}
-<a href=#318 id=318 data-nosnippet>318</a>
-<a href=#319 id=319 data-nosnippet>319</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>add_element_event_listener(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#320 id=320 data-nosnippet>320</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(args.first().unwrap_or(<span class="kw-2">&amp;</span>UNDEFINED)) <span class="kw">else </span>{
-<a href=#321 id=321 data-nosnippet>321</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
-<a href=#322 id=322 data-nosnippet>322</a>    };
-<a href=#323 id=323 data-nosnippet>323</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(event_type) = args.get(<span class="number">1</span>).and_then(JSValue::as_string_owned) <span class="kw">else </span>{
-<a href=#324 id=324 data-nosnippet>324</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
-<a href=#325 id=325 data-nosnippet>325</a>    };
-<a href=#326 id=326 data-nosnippet>326</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(listener) = args.get(<span class="number">2</span>).filter(|value| is_callable(value)).cloned() <span class="kw">else </span>{
+<a href=#294 id=294 data-nosnippet>294</a>    <span class="kw">let </span>allowed = propagate_event(vm, <span class="kw-2">&amp;</span>target_obj, <span class="kw-2">&amp;</span>event, path, <span class="bool-val">false</span>)<span class="question-mark">?</span>;
+<a href=#295 id=295 data-nosnippet>295</a>    <span class="kw">if </span>allowed.to_boolean()
+<a href=#296 id=296 data-nosnippet>296</a>        &amp;&amp; <span class="kw">let </span><span class="prelude-val">Some</span>(node) = clicked
+<a href=#297 id=297 data-nosnippet>297</a>    {
+<a href=#298 id=298 data-nosnippet>298</a>        activate_submit_button(vm, <span class="kw-2">&amp;</span>node)<span class="question-mark">?</span>;
+<a href=#299 id=299 data-nosnippet>299</a>    }
+<a href=#300 id=300 data-nosnippet>300</a>    <span class="prelude-val">Ok</span>(allowed)
+<a href=#301 id=301 data-nosnippet>301</a>}
+<a href=#302 id=302 data-nosnippet>302</a>
+<a href=#303 id=303 data-nosnippet>303</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>focus_element(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#304 id=304 data-nosnippet>304</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(args.first().unwrap_or(<span class="kw-2">&amp;</span>UNDEFINED)) <span class="kw">else </span>{
+<a href=#305 id=305 data-nosnippet>305</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
+<a href=#306 id=306 data-nosnippet>306</a>    };
+<a href=#307 id=307 data-nosnippet>307</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
+<a href=#308 id=308 data-nosnippet>308</a>        host.active_element = <span class="prelude-val">Some</span>(dom_id);
+<a href=#309 id=309 data-nosnippet>309</a>    });
+<a href=#310 id=310 data-nosnippet>310</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#311 id=311 data-nosnippet>311</a>}
+<a href=#312 id=312 data-nosnippet>312</a>
+<a href=#313 id=313 data-nosnippet>313</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>blur_element(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#314 id=314 data-nosnippet>314</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(args.first().unwrap_or(<span class="kw-2">&amp;</span>UNDEFINED)) <span class="kw">else </span>{
+<a href=#315 id=315 data-nosnippet>315</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
+<a href=#316 id=316 data-nosnippet>316</a>    };
+<a href=#317 id=317 data-nosnippet>317</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
+<a href=#318 id=318 data-nosnippet>318</a>        <span class="kw">if </span>host.active_element == <span class="prelude-val">Some</span>(dom_id) {
+<a href=#319 id=319 data-nosnippet>319</a>            host.active_element = <span class="prelude-val">None</span>;
+<a href=#320 id=320 data-nosnippet>320</a>        }
+<a href=#321 id=321 data-nosnippet>321</a>    });
+<a href=#322 id=322 data-nosnippet>322</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#323 id=323 data-nosnippet>323</a>}
+<a href=#324 id=324 data-nosnippet>324</a>
+<a href=#325 id=325 data-nosnippet>325</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>add_element_event_listener(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#326 id=326 data-nosnippet>326</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(args.first().unwrap_or(<span class="kw-2">&amp;</span>UNDEFINED)) <span class="kw">else </span>{
 <a href=#327 id=327 data-nosnippet>327</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
 <a href=#328 id=328 data-nosnippet>328</a>    };
-<a href=#329 id=329 data-nosnippet>329</a>    <span class="kw">let </span>capture = args.get(<span class="number">3</span>).is_some_and(|v| <span class="kw">match </span>v.as_object() {
-<a href=#330 id=330 data-nosnippet>330</a>        <span class="prelude-val">Some</span>(o) =&gt; o.borrow().get(<span class="string">"capture"</span>).to_boolean(),
-<a href=#331 id=331 data-nosnippet>331</a>        <span class="prelude-val">None </span>=&gt; v.as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>),
-<a href=#332 id=332 data-nosnippet>332</a>    });
-<a href=#333 id=333 data-nosnippet>333</a>
-<a href=#334 id=334 data-nosnippet>334</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
-<a href=#335 id=335 data-nosnippet>335</a>        <span class="kw">let </span>listeners = host
-<a href=#336 id=336 data-nosnippet>336</a>            .element_event_listeners
-<a href=#337 id=337 data-nosnippet>337</a>            .entry(dom_id)
-<a href=#338 id=338 data-nosnippet>338</a>            .or_default()
-<a href=#339 id=339 data-nosnippet>339</a>            .entry(event_type.clone())
-<a href=#340 id=340 data-nosnippet>340</a>            .or_default();
-<a href=#341 id=341 data-nosnippet>341</a>        <span class="kw">if </span>!listeners
-<a href=#342 id=342 data-nosnippet>342</a>            .iter()
-<a href=#343 id=343 data-nosnippet>343</a>            .any(|(candidate, c)| c == <span class="kw-2">&amp;</span>capture &amp;&amp; candidate.strict_equals(<span class="kw-2">&amp;</span>listener))
-<a href=#344 id=344 data-nosnippet>344</a>        {
-<a href=#345 id=345 data-nosnippet>345</a>            listeners.push((listener, capture));
-<a href=#346 id=346 data-nosnippet>346</a>        }
-<a href=#347 id=347 data-nosnippet>347</a>    });
-<a href=#348 id=348 data-nosnippet>348</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#349 id=349 data-nosnippet>349</a>}
-<a href=#350 id=350 data-nosnippet>350</a>
-<a href=#351 id=351 data-nosnippet>351</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>remove_element_event_listener(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
-<a href=#352 id=352 data-nosnippet>352</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(args.first().unwrap_or(<span class="kw-2">&amp;</span>UNDEFINED)) <span class="kw">else </span>{
-<a href=#353 id=353 data-nosnippet>353</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
-<a href=#354 id=354 data-nosnippet>354</a>    };
-<a href=#355 id=355 data-nosnippet>355</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(event_type) = args.get(<span class="number">1</span>).and_then(JSValue::as_string) <span class="kw">else </span>{
-<a href=#356 id=356 data-nosnippet>356</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
-<a href=#357 id=357 data-nosnippet>357</a>    };
-<a href=#358 id=358 data-nosnippet>358</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(listener) = args.get(<span class="number">2</span>) <span class="kw">else </span>{
+<a href=#329 id=329 data-nosnippet>329</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(event_type) = args.get(<span class="number">1</span>).and_then(JSValue::as_string_owned) <span class="kw">else </span>{
+<a href=#330 id=330 data-nosnippet>330</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
+<a href=#331 id=331 data-nosnippet>331</a>    };
+<a href=#332 id=332 data-nosnippet>332</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(listener) = args.get(<span class="number">2</span>).filter(|value| is_callable(value)).cloned() <span class="kw">else </span>{
+<a href=#333 id=333 data-nosnippet>333</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
+<a href=#334 id=334 data-nosnippet>334</a>    };
+<a href=#335 id=335 data-nosnippet>335</a>    <span class="kw">let </span>capture = args.get(<span class="number">3</span>).is_some_and(|v| <span class="kw">match </span>v.as_object() {
+<a href=#336 id=336 data-nosnippet>336</a>        <span class="prelude-val">Some</span>(o) =&gt; o.borrow().get(<span class="string">"capture"</span>).to_boolean(),
+<a href=#337 id=337 data-nosnippet>337</a>        <span class="prelude-val">None </span>=&gt; v.as_boolean() == <span class="prelude-val">Some</span>(<span class="bool-val">true</span>),
+<a href=#338 id=338 data-nosnippet>338</a>    });
+<a href=#339 id=339 data-nosnippet>339</a>
+<a href=#340 id=340 data-nosnippet>340</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
+<a href=#341 id=341 data-nosnippet>341</a>        <span class="kw">let </span>listeners = host
+<a href=#342 id=342 data-nosnippet>342</a>            .element_event_listeners
+<a href=#343 id=343 data-nosnippet>343</a>            .entry(dom_id)
+<a href=#344 id=344 data-nosnippet>344</a>            .or_default()
+<a href=#345 id=345 data-nosnippet>345</a>            .entry(event_type.clone())
+<a href=#346 id=346 data-nosnippet>346</a>            .or_default();
+<a href=#347 id=347 data-nosnippet>347</a>        <span class="kw">if </span>!listeners
+<a href=#348 id=348 data-nosnippet>348</a>            .iter()
+<a href=#349 id=349 data-nosnippet>349</a>            .any(|(candidate, c)| c == <span class="kw-2">&amp;</span>capture &amp;&amp; candidate.strict_equals(<span class="kw-2">&amp;</span>listener))
+<a href=#350 id=350 data-nosnippet>350</a>        {
+<a href=#351 id=351 data-nosnippet>351</a>            listeners.push((listener, capture));
+<a href=#352 id=352 data-nosnippet>352</a>        }
+<a href=#353 id=353 data-nosnippet>353</a>    });
+<a href=#354 id=354 data-nosnippet>354</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#355 id=355 data-nosnippet>355</a>}
+<a href=#356 id=356 data-nosnippet>356</a>
+<a href=#357 id=357 data-nosnippet>357</a><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>remove_element_event_listener(vm: <span class="kw-2">&amp;mut </span>VM, args: Vec&lt;JSValue&gt;) -&gt; JSResult&lt;JSValue&gt; {
+<a href=#358 id=358 data-nosnippet>358</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(dom_id) = node_dom_id(args.first().unwrap_or(<span class="kw-2">&amp;</span>UNDEFINED)) <span class="kw">else </span>{
 <a href=#359 id=359 data-nosnippet>359</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
 <a href=#360 id=360 data-nosnippet>360</a>    };
-<a href=#361 id=361 data-nosnippet>361</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
-<a href=#362 id=362 data-nosnippet>362</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(listeners) = host
-<a href=#363 id=363 data-nosnippet>363</a>            .element_event_listeners
-<a href=#364 id=364 data-nosnippet>364</a>            .get_mut(<span class="kw-2">&amp;</span>dom_id)
-<a href=#365 id=365 data-nosnippet>365</a>            .and_then(|events| events.get_mut(event_type))
-<a href=#366 id=366 data-nosnippet>366</a>        {
-<a href=#367 id=367 data-nosnippet>367</a>            listeners.retain(|(candidate, <span class="kw">_</span>)| !candidate.strict_equals(listener));
-<a href=#368 id=368 data-nosnippet>368</a>        }
-<a href=#369 id=369 data-nosnippet>369</a>    });
-<a href=#370 id=370 data-nosnippet>370</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
-<a href=#371 id=371 data-nosnippet>371</a>}
+<a href=#361 id=361 data-nosnippet>361</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(event_type) = args.get(<span class="number">1</span>).and_then(JSValue::as_string) <span class="kw">else </span>{
+<a href=#362 id=362 data-nosnippet>362</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
+<a href=#363 id=363 data-nosnippet>363</a>    };
+<a href=#364 id=364 data-nosnippet>364</a>    <span class="kw">let </span><span class="prelude-val">Some</span>(listener) = args.get(<span class="number">2</span>) <span class="kw">else </span>{
+<a href=#365 id=365 data-nosnippet>365</a>        <span class="kw">return </span><span class="prelude-val">Ok</span>(JSValue::undefined());
+<a href=#366 id=366 data-nosnippet>366</a>    };
+<a href=#367 id=367 data-nosnippet>367</a>    <span class="kw">let _ </span>= with_host_mut(vm, |host| {
+<a href=#368 id=368 data-nosnippet>368</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(listeners) = host
+<a href=#369 id=369 data-nosnippet>369</a>            .element_event_listeners
+<a href=#370 id=370 data-nosnippet>370</a>            .get_mut(<span class="kw-2">&amp;</span>dom_id)
+<a href=#371 id=371 data-nosnippet>371</a>            .and_then(|events| events.get_mut(event_type))
+<a href=#372 id=372 data-nosnippet>372</a>        {
+<a href=#373 id=373 data-nosnippet>373</a>            listeners.retain(|(candidate, <span class="kw">_</span>)| !candidate.strict_equals(listener));
+<a href=#374 id=374 data-nosnippet>374</a>        }
+<a href=#375 id=375 data-nosnippet>375</a>    });
+<a href=#376 id=376 data-nosnippet>376</a>    <span class="prelude-val">Ok</span>(JSValue::undefined())
+<a href=#377 id=377 data-nosnippet>377</a>}
 </code></pre></div></section></main></body></html>

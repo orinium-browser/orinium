@@ -815,7 +815,7 @@
 <a href=#815 id=815 data-nosnippet>815</a>            };
 <a href=#816 id=816 data-nosnippet>816</a>            <span class="kw">let </span>parent_value = expose_node(vm, Rc::clone(<span class="kw-2">&amp;</span>parent)).unwrap_or(JSValue::null());
 <a href=#817 id=817 data-nosnippet>817</a>            <span class="kw">let </span>reference = <span class="kw">if </span>position == <span class="string">"beforebegin" </span>{
-<a href=#818 id=818 data-nosnippet>818</a>                <span class="prelude-val">Some</span>(this_value.clone())
+<a href=#818 id=818 data-nosnippet>818</a>                <span class="prelude-val">Some</span>(this_value)
 <a href=#819 id=819 data-nosnippet>819</a>            } <span class="kw">else </span>{
 <a href=#820 id=820 data-nosnippet>820</a>                <span class="kw">let </span>siblings = parent.borrow().children().to_vec();
 <a href=#821 id=821 data-nosnippet>821</a>                siblings
@@ -829,9 +829,9 @@
 <a href=#829 id=829 data-nosnippet>829</a>        <span class="string">"afterbegin" </span>=&gt; {
 <a href=#830 id=830 data-nosnippet>830</a>            <span class="kw">let </span>first = this.borrow().children().first().cloned();
 <a href=#831 id=831 data-nosnippet>831</a>            <span class="kw">let </span>reference = first.and_then(|child| expose_node(vm, child));
-<a href=#832 id=832 data-nosnippet>832</a>            (this_value.clone(), reference)
+<a href=#832 id=832 data-nosnippet>832</a>            (this_value, reference)
 <a href=#833 id=833 data-nosnippet>833</a>        }
-<a href=#834 id=834 data-nosnippet>834</a>        <span class="kw">_ </span>=&gt; (this_value.clone(), <span class="prelude-val">None</span>),
+<a href=#834 id=834 data-nosnippet>834</a>        <span class="kw">_ </span>=&gt; (this_value, <span class="prelude-val">None</span>),
 <a href=#835 id=835 data-nosnippet>835</a>    };
 <a href=#836 id=836 data-nosnippet>836</a>
 <a href=#837 id=837 data-nosnippet>837</a>    <span class="kw">let </span>values: Vec&lt;JSValue&gt; = <span class="kw">if </span>parse_html {
