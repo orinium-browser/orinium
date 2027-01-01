@@ -86,6 +86,33 @@ fn dispatcher_delivers_fast_http1_response_while_first_request_is_pending() {
     });
 }
 
+#[test]
+fn shares_an_open_h2_connection_before_the_first_response() {
+    run(async |_| {
+        let dispatcher = Dispatcher::new(test_state());
+        let server = Server::new(&[b"h2"]).await;
+        dispatcher.get(server.url("/slow"), 1).await;
+        let socket = server.accept(Some(b"h2")).await;
+        let mut connection = h2::server::handshake(socket).await.unwrap();
+        let (request, slow) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(request.uri().path(), "/slow");
+
+        dispatcher.get(server.url("/fast"), 2).await;
+        let (request, fast) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(request.uri().path(), "/fast");
+        tokio::spawn(async move { while connection.accept().await.is_some() {} });
+        reply(fast, b"fast");
+        let first = dispatcher.receive().await;
+        assert_eq!(first.msg_id, 2);
+        assert_eq!(first.response.unwrap().body, b"fast");
+
+        reply(slow, b"slow");
+        let last = dispatcher.receive().await;
+        assert_eq!(last.msg_id, 1);
+        assert_eq!(last.response.unwrap().body, b"slow");
+    });
+}
+
 struct Server {
     listener: TcpListener,
     acceptor: TlsAcceptor,

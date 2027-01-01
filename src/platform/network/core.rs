@@ -440,10 +440,12 @@ impl NetworkClient {
 
         let response = Self::collect_response(uri.to_string(), &mut res).await?;
 
-        self.sender_pool
-            .write()
-            .unwrap()
-            .add_connection(key, sender);
+        if !is_h2 {
+            self.sender_pool
+                .write()
+                .unwrap()
+                .add_connection(key, sender);
+        }
 
         Ok(response)
     }
@@ -575,6 +577,12 @@ impl NetworkClient {
                 let (sender, conn) = conn::http2::handshake(TokioExecutor::new(), io)
                     .await
                     .map_err(|_| NetworkError::HttpHandshakeFailed)?;
+                // Publish before the first stream starts. A completed stream must
+                // never put an old, draining connection back into the pool.
+                self.sender_pool
+                    .write()
+                    .unwrap()
+                    .add_connection(key.clone(), HttpSender::Http2(sender.clone()));
                 self.spawn_connection_task(conn, key);
                 Ok(HttpSender::Http2(sender))
             } else {

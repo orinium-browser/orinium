@@ -17,8 +17,8 @@ pub struct HostKey {
 
 /// HTTP/1 と HTTP/2 の Sender を統一的に扱う型
 pub enum HttpSender {
-    Http1(http1::SendRequest<Full<Bytes>>),
-    Http2(http2::SendRequest<Full<Bytes>>),
+    Http1(Http1Sender),
+    Http2(Http2Sender),
 }
 
 impl HttpSender {
@@ -37,65 +37,86 @@ impl HttpSender {
     }
 }
 
-pub struct SenderPool {
-    pool: HashMap<HostKey, Vec<HttpSender>>,
-    max_connections_per_host: usize,
-}
+type Http1Sender = http1::SendRequest<Full<Bytes>>;
+type Http2Sender = http2::SendRequest<Full<Bytes>>;
 
-impl Default for SenderPool {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Default)]
+pub struct SenderPool {
+    // HTTP/1.1 senders are exclusively checked out until the body is read.
+    idle_http1: HashMap<HostKey, Vec<Http1Sender>>,
+    // Each clone opens a stream on the same HTTP/2 connection.
+    shared_http2: HashMap<HostKey, Http2Sender>,
 }
 
 impl SenderPool {
+    const MAX_IDLE_HTTP1_PER_HOST: usize = 6;
+
     pub fn new() -> Self {
-        Self {
-            pool: HashMap::new(),
-            max_connections_per_host: 6,
-        }
+        Self::default()
     }
 
     pub fn get_connection(&mut self, key: &HostKey) -> Option<HttpSender> {
         self.prune_closed(key);
-        self.pool.get_mut(key)?.pop()
+        if let Some(sender) = self.shared_http2.get(key) {
+            return Some(HttpSender::Http2(sender.clone()));
+        }
+        self.take_idle_http1(key).map(HttpSender::Http1)
     }
 
-    /// Returns whether no connections are currently pooled.
+    fn take_idle_http1(&mut self, key: &HostKey) -> Option<Http1Sender> {
+        let idle = self.idle_http1.get_mut(key)?;
+        let sender = idle.pop()?;
+        if idle.is_empty() {
+            self.idle_http1.remove(key);
+        }
+        Some(sender)
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.pool.values().all(Vec::is_empty)
+        self.idle_http1.is_empty() && self.shared_http2.is_empty()
     }
 
     pub fn add_connection(&mut self, key: HostKey, conn: HttpSender) {
-        // A short response can finish after its connection driver has exited.
         if conn.is_closed() {
             return;
         }
-        let entry = self.pool.entry(key).or_default();
-        if entry.len() < self.max_connections_per_host {
-            entry.push(conn);
+        match conn {
+            HttpSender::Http1(sender) => {
+                let idle = self.idle_http1.entry(key).or_default();
+                if idle.len() < Self::MAX_IDLE_HTTP1_PER_HOST {
+                    idle.push(sender);
+                }
+            }
+            HttpSender::Http2(sender) => {
+                self.shared_http2.insert(key, sender);
+            }
         }
     }
 
     pub(super) fn prune_closed(&mut self, key: &HostKey) {
-        if let Some(conns) = self.pool.get_mut(key) {
-            conns.retain(|conn| !conn.is_closed());
-            if conns.is_empty() {
-                self.pool.remove(key);
+        if self
+            .shared_http2
+            .get(key)
+            .is_some_and(Http2Sender::is_closed)
+        {
+            self.shared_http2.remove(key);
+        }
+        if let Some(idle) = self.idle_http1.get_mut(key) {
+            idle.retain(|sender| !sender.is_closed());
+            if idle.is_empty() {
+                self.idle_http1.remove(key);
             }
         }
     }
 
     pub fn remove_connection(&mut self, key: &HostKey) {
-        if let Some(conns) = self.pool.get_mut(key) {
-            conns.pop();
-            if conns.is_empty() {
-                self.pool.remove(key);
-            }
+        if self.shared_http2.remove(key).is_none() {
+            self.take_idle_http1(key);
         }
     }
 
     pub fn clear(&mut self) {
-        self.pool.clear();
+        self.idle_http1.clear();
+        self.shared_http2.clear();
     }
 }
