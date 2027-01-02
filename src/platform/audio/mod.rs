@@ -205,6 +205,18 @@ impl SoundManager {
         Ok(())
     }
 
+    /// Moves the playback position to `seconds`, clamped to the decoded length.
+    pub fn seek(&mut self, seconds: f32) -> Result<()> {
+        if self.src_channels == 0 || self.src_sample_rate == 0 {
+            anyhow::bail!("Cannot seek before audio is loaded");
+        }
+        let total_frames =
+            self.samples.lock().unwrap_or_else(|e| e.into_inner()).len() / self.src_channels;
+        let frame = (seconds.max(0.0) * self.src_sample_rate as f32).round() as usize;
+        *self.play_pos.lock().unwrap_or_else(|e| e.into_inner()) = frame.min(total_frames);
+        Ok(())
+    }
+
     /// Returns the current playback position in seconds.
     pub fn current_seconds(&self) -> f32 {
         if self.src_sample_rate == 0 {
@@ -296,6 +308,12 @@ impl AudioSink for PlatformAudioSink {
     fn resume(&self) -> Result<(), AudioError> {
         self.lock()
             .resume()
+            .map_err(|e| AudioError::Device(format!("{e:#}")))
+    }
+
+    fn seek(&self, seconds: f32) -> Result<(), AudioError> {
+        self.lock()
+            .seek(seconds)
             .map_err(|e| AudioError::Device(format!("{e:#}")))
     }
 
@@ -552,6 +570,21 @@ mod tests {
         assert!(!samples.is_empty());
         assert_eq!(channels, 1);
         assert_eq!(sample_rate, 8000);
+    }
+
+    #[test]
+    fn seek_moves_and_clamps_the_playback_position() {
+        let mut manager = SoundManager::new();
+        manager
+            .load_from_bytes(&wav(&[0; 8000]))
+            .expect("loads wav");
+        assert!((manager.duration_seconds() - 1.0).abs() < 0.01);
+        manager.seek(0.5).expect("seeks inside the audio");
+        assert!((manager.current_seconds() - 0.5).abs() < 0.01);
+        manager.seek(9.0).expect("seek clamps to the end");
+        assert!((manager.current_seconds() - 1.0).abs() < 0.01);
+        assert!(manager.is_finished());
+        assert!(SoundManager::new().seek(0.5).is_err());
     }
 
     #[test]

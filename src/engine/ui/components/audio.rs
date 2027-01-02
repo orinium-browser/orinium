@@ -336,3 +336,62 @@ mod tests {
         assert!(!component.playing.load(Ordering::Relaxed));
     }
 }
+    struct RecordingSink {
+        calls: Mutex<Vec<&'static str>>,
+        finished: AtomicBool,
+        position: Mutex<f32>,
+    }
+
+    impl Default for RecordingSink {
+        fn default() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                finished: AtomicBool::new(false),
+                position: Mutex::new(1.5),
+            }
+        }
+    }
+
+    impl AudioSink for RecordingSink {
+        fn preload(&self, _data: &[u8]) -> Result<(), crate::engine::bridge::audio::AudioError> {
+            self.calls.lock().unwrap().push("preload");
+            Ok(())
+        }
+
+        fn play(
+            &self,
+            _source: &str,
+            _data: Option<&[u8]>,
+        ) -> Result<(), crate::engine::bridge::audio::AudioError> {
+            self.calls.lock().unwrap().push("play");
+            Ok(())
+        }
+
+        fn pause(&self) -> Result<(), crate::engine::bridge::audio::AudioError> {
+            self.calls.lock().unwrap().push("pause");
+            Ok(())
+        }
+
+        fn resume(&self) -> Result<(), crate::engine::bridge::audio::AudioError> {
+            self.calls.lock().unwrap().push("resume");
+            Ok(())
+        }
+
+        fn seek(&self, seconds: f32) -> Result<(), crate::engine::bridge::audio::AudioError> {
+            self.calls.lock().unwrap().push("seek");
+            *self.position.lock().unwrap() = seconds.clamp(0.0, 3.0);
+            Ok(())
+        }
+
+        fn current_seconds(&self) -> f32 {
+            *self.position.lock().unwrap()
+        }
+
+        fn duration_seconds(&self) -> f32 {
+            3.0
+        }
+
+        fn is_finished(&self) -> bool {
+            self.finished.load(Ordering::Relaxed)
+        }
+    }

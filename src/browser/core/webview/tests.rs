@@ -3448,3 +3448,79 @@ fn worker_child_error_fires_error_event() {
         "the parent worker thread to terminate",
     );
 }
+
+#[derive(Default)]
+struct RecordingSinkState {
+    calls: Vec<&'static str>,
+    finished: bool,
+    current: f32,
+    duration: f32,
+    seek_positions: Vec<f32>,
+}
+
+struct RecordingMediaSink {
+    state: Arc<std::sync::Mutex<RecordingSinkState>>,
+}
+
+impl crate::engine::bridge::audio::AudioSink for RecordingMediaSink {
+    fn preload(&self, _data: &[u8]) -> Result<(), crate::engine::bridge::audio::AudioError> {
+        self.state.lock().unwrap().calls.push("preload");
+        Ok(())
+    }
+
+    fn play(
+        &self,
+        _source: &str,
+        _data: Option<&[u8]>,
+    ) -> Result<(), crate::engine::bridge::audio::AudioError> {
+        self.state.lock().unwrap().calls.push("play");
+        Ok(())
+    }
+
+    fn pause(&self) -> Result<(), crate::engine::bridge::audio::AudioError> {
+        self.state.lock().unwrap().calls.push("pause");
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), crate::engine::bridge::audio::AudioError> {
+        self.state.lock().unwrap().calls.push("resume");
+        Ok(())
+    }
+
+    fn seek(&self, seconds: f32) -> Result<(), crate::engine::bridge::audio::AudioError> {
+        let mut state = self.state.lock().unwrap();
+        state.calls.push("seek");
+        state.seek_positions.push(seconds);
+        let duration = state.duration;
+        state.current = if duration > 0.0 {
+            seconds.min(duration)
+        } else {
+            seconds
+        };
+        Ok(())
+    }
+
+    fn current_seconds(&self) -> f32 {
+        self.state.lock().unwrap().current
+    }
+
+    fn duration_seconds(&self) -> f32 {
+        self.state.lock().unwrap().duration
+    }
+
+    fn is_finished(&self) -> bool {
+        self.state.lock().unwrap().finished
+    }
+}
+
+struct RecordingMediaSinkFactory {
+    state: Arc<std::sync::Mutex<RecordingSinkState>>,
+}
+
+impl AudioSinkFactory for RecordingMediaSinkFactory {
+    fn create(&self) -> Arc<dyn crate::engine::bridge::audio::AudioSink> {
+        Arc::new(RecordingMediaSink {
+            state: Arc::clone(&self.state),
+        })
+    }
+}

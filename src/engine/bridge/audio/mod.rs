@@ -80,6 +80,9 @@ pub trait AudioSink: Send + Sync {
     /// Resumes playback from the current position.
     fn resume(&self) -> Result<(), AudioError>;
 
+    /// Moves the playback position to `seconds`, clamped to the decoded length.
+    fn seek(&self, seconds: f32) -> Result<(), AudioError>;
+
     /// The current playback position, in seconds.
     fn current_seconds(&self) -> f32;
 
@@ -134,6 +137,10 @@ impl AudioSink for NullAudioSink {
     }
 
     fn resume(&self) -> Result<(), AudioError> {
+        Ok(())
+    }
+
+    fn seek(&self, _seconds: f32) -> Result<(), AudioError> {
         Ok(())
     }
 
