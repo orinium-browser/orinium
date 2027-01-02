@@ -26,6 +26,12 @@ const MAX_AUDIO_INPUT_BYTES: usize = 64 * 1024 * 1024;
 /// this caps the decoded buffer at roughly 200 MiB.
 const MAX_DECODED_SAMPLES: usize = 50_000_000;
 
+/// Attempts to open the default output stream. The audio server can report
+/// the device as temporarily busy while another client changes state.
+const STREAM_OPEN_ATTEMPTS: u32 = 3;
+/// Wait between attempts to open a busy output device.
+const STREAM_OPEN_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 /// 音声の管理を行う構造体
 pub struct SoundManager {
     /// f32のインタリーブドサンプルバッファ
@@ -68,59 +74,42 @@ impl SoundManager {
         }
 
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .context("No default output device available")?;
-        let supported_cfg = device
-            .default_output_config()
-            .context("Failed to get default output config")?;
-        let config: StreamConfig = supported_cfg.into();
-        let sample_format = supported_cfg.sample_format();
-        let output_channels = config.channels as usize;
-
         let samples = Arc::clone(&self.samples);
         let play_pos = Arc::clone(&self.play_pos);
         let src_channels = self.src_channels;
 
-        let err_fn = |err| log::error!("cpal stream error: {}", err);
-
-        let latency = Some(Duration::from_millis(100));
-
-        let stream = match sample_format {
-            SampleFormat::F32 => device.build_output_stream(
-                config,
-                move |data: &mut [f32], _| {
-                    write_output_f32(data, src_channels, output_channels, &samples, &play_pos)
-                },
-                err_fn,
-                latency,
-            )?,
-            SampleFormat::I16 => device.build_output_stream(
-                config,
-                move |data: &mut [i16], _| {
-                    write_output_i16(data, src_channels, output_channels, &samples, &play_pos)
-                },
-                err_fn,
-                latency,
-            )?,
-            SampleFormat::U16 => device.build_output_stream(
-                config,
-                move |data: &mut [u16], _| {
-                    write_output_u16(data, src_channels, output_channels, &samples, &play_pos)
-                },
-                err_fn,
-                latency,
-            )?,
-            _ => {
-                return Err(anyhow::anyhow!(
-                    "Unsupported sample format from output device"
-                ));
+        let mut last_error = None;
+        for device in output_devices(&host) {
+            for attempt in 1..=STREAM_OPEN_ATTEMPTS {
+                match open_output_stream(&device, &samples, &play_pos, src_channels) {
+                    Ok(stream) => {
+                        self.stream = Some(stream);
+                        return Ok(());
+                    }
+                    Err(error)
+                        if error.kind() == cpal::ErrorKind::DeviceBusy
+                            && attempt < STREAM_OPEN_ATTEMPTS =>
+                    {
+                        log::warn!(
+                            "Audio output is busy, retrying ({attempt}/{STREAM_OPEN_ATTEMPTS}): {error}"
+                        );
+                        std::thread::sleep(STREAM_OPEN_RETRY_DELAY);
+                    }
+                    Err(error) => {
+                        log::debug!("Failed to open audio output device: {error}");
+                        last_error = Some(error);
+                        break;
+                    }
+                }
             }
-        };
-
-        stream.play()?;
-        self.stream = Some(stream);
-        Ok(())
+        }
+        let error = last_error.unwrap_or_else(|| {
+            cpal::Error::with_message(
+                cpal::ErrorKind::DeviceNotAvailable,
+                "No output device available",
+            )
+        });
+        Err(anyhow::Error::new(error).context("Failed to open default audio output"))
     }
 
     /// Decodes audio bytes and resets playback to the beginning.
@@ -248,6 +237,74 @@ impl Default for SoundManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Lists output devices to try in order.
+///
+/// On Linux, the raw ALSA default can route to `dmix`, which fails while the
+/// sound server holds the hardware. Prefer the PipeWire and PulseAudio ALSA
+/// plugins, then fall back to the ALSA default.
+fn output_devices(host: &cpal::Host) -> Vec<cpal::Device> {
+    let mut devices = Vec::new();
+    #[cfg(target_os = "linux")]
+    for name in ["pipewire", "pulse"] {
+        devices.extend(host.device_by_id(&cpal::DeviceId::new(host.id(), name)));
+    }
+    devices.extend(host.default_output_device());
+    devices
+}
+
+/// Builds and starts a cpal output stream for one device.
+fn open_output_stream(
+    device: &cpal::Device,
+    samples: &Arc<Mutex<Vec<f32>>>,
+    play_pos: &Arc<Mutex<usize>>,
+    src_channels: usize,
+) -> std::result::Result<cpal::Stream, cpal::Error> {
+    let supported_cfg = device.default_output_config()?;
+    let config: StreamConfig = supported_cfg.into();
+    let sample_format = supported_cfg.sample_format();
+    let output_channels = config.channels as usize;
+    let latency = Some(Duration::from_millis(100));
+
+    let err_fn = |err| log::error!("cpal stream error: {}", err);
+    let samples = Arc::clone(samples);
+    let play_pos = Arc::clone(play_pos);
+
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_output_stream(
+            config,
+            move |data: &mut [f32], _| {
+                write_output_f32(data, src_channels, output_channels, &samples, &play_pos)
+            },
+            err_fn,
+            latency,
+        ),
+        SampleFormat::I16 => device.build_output_stream(
+            config,
+            move |data: &mut [i16], _| {
+                write_output_i16(data, src_channels, output_channels, &samples, &play_pos)
+            },
+            err_fn,
+            latency,
+        ),
+        SampleFormat::U16 => device.build_output_stream(
+            config,
+            move |data: &mut [u16], _| {
+                write_output_u16(data, src_channels, output_channels, &samples, &play_pos)
+            },
+            err_fn,
+            latency,
+        ),
+        _ => {
+            return Err(cpal::Error::with_message(
+                cpal::ErrorKind::UnsupportedConfig,
+                "Unsupported sample format from output device",
+            ));
+        }
+    }?;
+    stream.play()?;
+    Ok(stream)
 }
 
 /* ============================
