@@ -75,6 +75,16 @@ URL 関連では次の公式 WPT が通りました。`url/url-setters.any.html`
 - Worker 内では `fetch` と `XMLHttpRequest` を利用できません。
 - Worker のエラーイベントは `message` を渡します。`filename`、`lineno`、`colno`、`error` は未対応です。
 
+## メディア要素の対応範囲
+
+- `<audio>` 要素と `new Audio(src)` に対応しています。`play()`、`pause()`、`load()` で再生を操作できます。
+- `paused`、`ended`、`duration`、`currentTime`、`readyState`、`volume`、`muted` を読み書きできます。`play()` と `pause()` は `play`、`playing`、`pause` イベントを発火します。再生完了時と長さを取得した時には `ended` と `loadedmetadata` を発火します。
+- 再生は描画された `<audio>` コンポーネントの音声出力を使います。文書に追加していない要素（DOM に挿入していない `new Audio(src)`）は再生できません。
+- `currentTime` への代入は再生位置を移動します。長さを超える値は長さに合わせます。読み込み前の代入は位置を保持し、次の `play()` で反映します。
+- `volume` と `muted` はスクリプトが読む値だけを保持します。実際の音量と消音には未対応です。
+- `load()` は状態をリセットし、次の `play()` でソースを読み込み直します。
+- `timeupdate`、`seeking`、`seeked`、`canplay` などのイベントには未対応です。`<video>` の再生には未対応です。`play()` は音声の再生に失敗しても Promise を拒否しません。ソースがない場合だけ `NotSupportedError` で拒否します。
+
 ## 現在の制約
 
 - HTTP Cookie はメモリ上でオリジンごとに管理します。別オリジンへの自動転送や再起動後の復元には対応していません。`document.cookie` とネットワーク側の保存領域はまだ別です。
