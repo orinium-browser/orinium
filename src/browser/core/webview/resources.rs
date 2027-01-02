@@ -42,7 +42,11 @@ pub(super) struct ResourcePipeline {
     pub(super) pending_image_decodes: usize,
     pub(super) decoded_image_events: Vec<String>,
     pub(super) audio: HashMap<String, Arc<[u8]>>,
-    requested_images: HashSet<String>,
+    requested_images: HashSet<Url>,
+    /// Source text -> resolved URL and the reverse, so one fetch serves every
+    /// `src` spelling that resolves to the same URL.
+    image_source_urls: HashMap<String, Url>,
+    image_url_sources: HashMap<Url, Vec<String>>,
     css_image_worker: Option<BackgroundWorker<CssImageJob, CssImageJobResult>>,
     css_image_generation: u64,
 
@@ -68,6 +72,8 @@ impl ResourcePipeline {
             decoded_image_events: Vec::new(),
             audio: HashMap::new(),
             requested_images: HashSet::new(),
+            image_source_urls: HashMap::new(),
+            image_url_sources: HashMap::new(),
             css_image_worker: None,
             css_image_generation: 0,
             pending_js_fetches: Vec::new(),
@@ -90,6 +96,8 @@ impl ResourcePipeline {
         self.decoded_image_events.clear();
         self.audio.clear();
         self.requested_images.clear();
+        self.image_source_urls.clear();
+        self.image_url_sources.clear();
         self.css_image_generation += 1;
         self.pending_js_fetches.clear();
         self.pending_devtools_requests.clear();
@@ -104,6 +112,8 @@ impl ResourcePipeline {
     /// Clears per-document JS resource queues when fresh HTML is loaded.
     pub(super) fn reset_document_state(&mut self) {
         self.requested_images.clear();
+        self.image_source_urls.clear();
+        self.image_url_sources.clear();
         self.css_image_generation += 1;
         self.pending_module_fetches.clear();
         self.pending_module_fetch_urls.clear();
@@ -131,10 +141,13 @@ impl ResourcePipeline {
         images: Vec<(String, Url)>,
         audio: Vec<(String, Url)>,
     ) {
-        for (source, _) in &images {
-            self.requested_images.insert(source.clone());
+        self.pending_images.clear();
+        for (source, url) in images {
+            self.register_image_source(source.clone(), url.clone());
+            if self.requested_images.insert(url.clone()) {
+                self.pending_images.push((source, url));
+            }
         }
-        self.pending_images = images;
         self.pending_audio = audio;
     }
 
@@ -171,13 +184,22 @@ impl ResourcePipeline {
         }
     }
 
+    fn register_image_source(&mut self, source: String, url: Url) {
+        self.image_source_urls.insert(source.clone(), url.clone());
+        let sources = self.image_url_sources.entry(url).or_default();
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+
     fn push_pending_image(&mut self, source: String, url: Url) {
+        self.register_image_source(source.clone(), url.clone());
         if self.images.contains_key(&source)
             || self
                 .pending_images
                 .iter()
-                .any(|(pending, _)| pending == &source)
-            || !self.requested_images.insert(source.clone())
+                .any(|(_, pending)| pending == &url)
+            || !self.requested_images.insert(url.clone())
         {
             return;
         }
@@ -249,8 +271,16 @@ impl ResourcePipeline {
             self.pending_image_decodes -= 1;
             match result {
                 Ok(image) => {
-                    self.images.insert(source.clone(), image);
-                    self.decoded_image_events.push(source);
+                    let sources = self
+                        .image_source_urls
+                        .get(&source)
+                        .and_then(|url| self.image_url_sources.get(url))
+                        .cloned()
+                        .unwrap_or_else(|| vec![source.clone()]);
+                    for alias in sources {
+                        self.images.insert(alias.clone(), image.clone());
+                        self.decoded_image_events.push(alias);
+                    }
                     needs_layout = true;
                 }
                 Err(error) => {
