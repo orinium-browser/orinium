@@ -1,78 +1,111 @@
 # Orinium Browser Architecture
 
+This document explains the layer structure and dependency direction.
+Processing flows are split into separate documents by purpose.
+
+| What you want to know                                         | Document                                           |
+| ------------------------------------------------------------- | -------------------------------------------------- |
+| Page fetch, CSS, scripts, layout, and draw command generation | [rendering-pipeline.md](./rendering-pipeline.md)   |
+| Window event loop and redraw                                  | [render-process-flow.md](./render-process-flow.md) |
+| GPU renderer and `DrawSink`                                   | [renderer.md](./renderer.md)                       |
+| `engine::ui` replaced-element components                      | [components.md](./components.md)                   |
+| Development commands and tests                                | [DEVELOP.md](./DEVELOP.md)                         |
+| Live-site checks and limits                                   | [site-compatibility.md](./site-compatibility.md)   |
+
 ## 1. Overall structure
 
 ```
 User Input
    │
    ▼
-platform::ui (App)
-   │ event
+platform::system::App (winit)
+   │ BrowserHost
    ▼
-browser::Browser
-   │ fetch(url)
+browser::core (BrowserApp, BrowserUi, Tab)
+   │ FetchRequest
    ▼
-platform::network::NetworkCore
+platform::network / BrowserResourceLoader
    │ HTML bytes
    ▼
 engine::html::parser
    │ DOM Tree
    ▼
-engine::layouter
+engine::layouter (builder, css_resolver)
+   │ InfoNode + LayoutNode
+   ▼
+engine::renderer_model + browser::core::ui::BrowserRenderer
    │ Vec<DrawCommand>
    ▼
-platform::renderer
-   │ GPU submission
+platform::renderer::DrawSink (GpuRenderer)
+   │ upload / present
    ▼
 Window Frame
 ```
 
+For the detailed order, see [rendering-pipeline.md](./rendering-pipeline.md) and
+[render-process-flow.md](./render-process-flow.md).
+
 ## 2. Responsibilities of each layer
 
-| Layer                                  | Main modules                                                                                | Role                                                                                                |
-| -------------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| **Application**                        | `main.rs`, `examples/tests.rs`                                                              | Entry point, CLI, and process management (`ProcessHandler`).                                        |
-| **browser::core**                      | `src/browser/core/` {`app`, `tab`, `command`, `ui/`, `webview/`, `resource_loader`}         | Orchestration layer that integrates the system: app startup, tab management, UI composition.        |
-| **engine::html / css**                 | `src/engine/html/`・`src/engine/css/`                                                       | Tokenization, parsing, and construction of the DOM/CSSOM.                                           |
-| **engine::layouter**                   | `src/engine/layouter/` {`builder`, `css_resolver`, `text_layouter`, `types`}                | Layout computation from HTML/CSS; produces InfoNode/LayoutNode trees.                               |
-| **engine::renderer_model**             | `src/engine/renderer_model/` {`draw_command`}                                               | Logical rendering layer that converts DOM+CSS into `DrawCommand` values.                            |
-| **engine::bridge / input / tree / ui** | `src/engine/bridge/`, `input/`, `tree/`, `ui/`                                              | Event bridging, input abstraction, tree structures, UI components.                                  |
-| **platform::renderer**                 | `src/platform/renderer/` {`gpu`, `glyph/`, `text/`, `image`, `scroll_bar`, `text_measurer`} | GPU abstraction (wgpu-based). Actual rendering, font atlases, texture upload, scroll bar rendering. |
-| **platform::network**                  | `src/platform/network/`                                                                     | TCP/TLS networking, HTTP handling, cache and cookie management (runs in a separate process).        |
-| **platform::system**                   | `src/platform/system/`                                                                      | OS window management and event loop (`winit`).                                                      |
-| **platform::io**                       | `src/platform/io/`                                                                          | OS-dependent I/O abstractions (files, configuration, etc.).                                         |
-| **platform::audio**                    | `src/platform/audio/`                                                                       | Audio playback (`cpal` / `symphonia`-based).                                                        |
+| Layer                      | Main modules                                                                                | Role                                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Application**            | `main.rs`, `examples/tests.rs`                                                              | Entry point, CLI, and process management (`ProcessHandler`).                                                  |
+| **browser::core**          | `src/browser/core/` {`app`, `tab`, `command`, `ui/`, `webview/`, `resource_loader`}         | Orchestration layer that integrates the system: app startup, tab management, page processing, UI composition. |
+| **engine::html / css**     | `src/engine/html/` and `src/engine/css/`                                                    | Tokenization, parsing, and construction of DOM/CSSOM.                                                         |
+| **engine::layouter**       | `src/engine/layouter/` {`builder`, `css_resolver`, `text_layouter`, `types`}                | Layout computation from HTML/CSS; produces InfoNode/LayoutNode trees.                                         |
+| **engine::renderer_model** | `src/engine/renderer_model/` {`box_model`, `draw_command`, `geom`, `path`}                  | Logical rendering layer that generates `DrawCommand` values from layout results.                              |
+| **engine::bridge**         | `src/engine/bridge/` {`text`, `audio`}                                                      | Port (trait) definitions on the boundary between engine and platform: text measurement and audio playback.    |
+| **platform::renderer**     | `src/platform/renderer/` {`gpu`, `glyph/`, `text/`, `image`, `scroll_bar`, `text_measurer`} | GPU abstraction (`wgpu`-based): actual drawing, font and texture management.                                  |
+| **platform::network**      | `src/platform/network/`                                                                     | TCP/TLS communication, HTTP handling, cache and cookie management (may run in a separate process).            |
+| **platform::system**       | `src/platform/system/` {`app`, `shell`}                                                     | OS window and event loop (`winit`) management. `shell` defines the `BrowserHost` port.                        |
+| **platform::io**           | `src/platform/io/`                                                                          | OS-dependent I/O abstractions: files, configuration, and so on.                                               |
+| **platform::audio**        | `src/platform/audio/`                                                                       | Audio playback (`cpal` / `symphonia`-based). `PlatformAudioSink` provides the engine implementation.          |
 
 ## 3. Simple execution flow
 
+This is the broad flow across layers.
+For the detailed steps, see [rendering-pipeline.md](./rendering-pipeline.md).
+
 ```mermaid
 sequenceDiagram
-    participant UI as platform::ui
-    participant Browser as browser::Browser
+    participant Shell as platform::system::App
+    participant UI as browser::core (Tab/WebView)
     participant Net as platform::network
-    participant HTML as engine::html
-    participant Layout as engine::layouter
-    participant Draw as engine::renderer_model
-    participant GPU as platform::renderer
+    participant Engine as engine (html/css/JS/layouter)
+    participant Draw as engine::renderer_model + BrowserRenderer
+    participant Sink as platform::renderer::DrawSink
 
-    UI->>Browser: User input
-    Browser->>Net: Request URL fetch
-    Net-->>Browser: HTML data
-    Browser->>HTML: Parse HTML
-    HTML-->>Browser: DOM structure
-    Browser->>Layout: Compute layout
-    Layout-->>Browser: LayoutNode
-    Browser->>Draw: Generate DrawCommands
-    Draw-->>Browser: Vec<DrawCommand>
-    Browser->>GPU: Rendering instructions
-    GPU-->>UI: Present frame
+    Shell->>UI: WindowEvent
+    UI->>Net: FetchRequest
+    Net-->>UI: HTML / subresources
+    UI->>Engine: DOM, CSS, scripts, layout task
+    Engine-->>UI: InfoNode + LayoutNode
+    UI->>Draw: Layout result
+    Draw-->>UI: Vec<DrawCommand>
+    UI->>Sink: upload / present
+    Sink-->>Shell: Show in window
 ```
+
+For window events and redraw details, see [render-process-flow.md](./render-process-flow.md).
+For GPU work, see [renderer.md](./renderer.md).
 
 ## 4. Dependency direction and inversion
 
-- Module dependencies should be strictly one-way: top → bottom.
-- Lower layers must not reference higher layers.
-- Inversion of dependencies should be avoided as it can introduce cyclic dependencies.
+Dependencies point inward, toward the domain core:
+
+```
+browser  →  platform  →  engine
+   └──────────────────→  engine
+```
+
+- `engine` is the innermost layer (the domain core). It depends only on
+  external crates and Rust std, and never performs I/O.
+- `platform` (adapters) may reference `engine`: it implements the engine-declared
+  ports and consumes engine data types.
+- `browser` (orchestration) may reference both `platform` and `engine`.
+- No layer may reference an outer layer; in particular `engine` must never
+  reference `platform`, and `platform` must never reference `browser`.
+- Cyclic dependencies are forbidden.
 
 > [!NOTE]
 > The `engine` layer must not reference the `platform` layer.
@@ -84,6 +117,13 @@ sequenceDiagram
 ┌─────────────────────┐
 │ browser::core       │
 │ (app, tab, command) │
+└──────┬───────┬──────┘
+       │       │
+       ▼       │
+┌──────────────┴──────┐
+│ platform            │
+│ (renderer, network, │
+│  system, io, audio) │
 └──────────┬──────────┘
            ▼
 ┌─────────────────────┐
@@ -92,56 +132,56 @@ sequenceDiagram
 │  renderer_model     │
 │  tree, input, ui,   │
 │  bridge)            │
-└──────────┬──────────┘
-           ▼
-┌─────────────────────┐
-│ platform            │
-│ (renderer, network, │
-│  system, io, audio) │
 └─────────────────────┘
 ```
 
-- Arrows indicate dependency direction.
-- Only the upper layer calls the lower layer in a single direction.
+- Arrows indicate dependency direction (who depends on whom).
+- Outer layers point inward; the core depends on nothing inside the crate.
 - `engine` does NOT depend on `platform`; it only depends on external crates and Rust std.
+- `platform` DOES depend on `engine` (port implementations and shared data types).
 
-### Only types owned by the lower layer cross a boundary
+### Pass only lower-layer-owned types across boundaries
 
-When the upper layer hands something to the lower layer, that type must be one the
-lower layer already owns. Otherwise the lower layer has to learn about the upper
-layer's internals and the dependency inverts.
+When a higher layer passes something to a lower layer, the type must be owned by the lower layer.
+Otherwise the lower layer learns the internal structure of the higher layer, and the dependency reverses.
 
-Seams are therefore expressed as ports (traits) declared in the lower layer, with
-the concrete implementation in the lower layer and the injection in the upper layer.
+Define boundaries as ports (traits). Lower layers implement them, and higher layers inject them.
 
-| port                                                    | declared in | implemented in           | injected from                  |
-| ------------------------------------------------------- | ----------- | ------------------------ | ------------------------------ |
-| `engine::bridge::text::TextMeasurer`                    | engine      | platform                 | browser                        |
-| `engine::bridge::audio::AudioSink` / `AudioSinkFactory` | engine      | platform                 | browser (via `LayoutTask`)     |
-| `platform::system::shell::BrowserHost`                  | platform    | browser                  | browser (`App::new`)           |
-| `platform::renderer::draw_sink::DrawSink`               | platform    | platform (`GpuRenderer`) | platform (`WindowState::sink`) |
+| Port                                                    | Defined by | Implemented by           | Injected by                    |
+| ------------------------------------------------------- | ---------- | ------------------------ | ------------------------------ |
+| `engine::bridge::text::TextMeasurer`                    | engine     | platform                 | browser                        |
+| `engine::bridge::audio::AudioSink` / `AudioSinkFactory` | engine     | platform                 | browser (via `LayoutTask`)     |
+| `platform::system::shell::BrowserHost`                  | platform   | browser                  | browser (`App::new`)           |
+| `platform::renderer::draw_sink::DrawSink`               | platform   | platform (`GpuRenderer`) | platform (`WindowState::sink`) |
 
-`platform::system::App` does not **own** a `BrowserApp`; it owns a `Box<dyn BrowserHost>`.
-Instead of passing a `BrowserUi` as window content, it passes only the window
-geometry (`WindowGeometry`).
+`platform::system::App` does **not** own `BrowserApp`. It owns `Box<dyn BrowserHost>`.
+It does not receive `BrowserUi` as window content. It receives only window geometry (`WindowGeometry`).
 
-### Drawing arrives only through a `DrawSink`
+### Drawing passes only through `DrawSink`
 
-The browser layer produces `DrawCommand` values and nothing more; _executing_
-them is the sink's job. Rather than threading `&mut GpuRenderer` down the call
-stack, `&mut dyn DrawSink` is passed instead. The browser layer therefore does
-not know that presentation happens on a `wgpu` surface, and replacing
-`WindowState::sink` is all it takes to switch to an offscreen, remote, or
-recording sink.
+The browser layer only generates `DrawCommand` values. **The sink draws them.**
+The browser layer passes `&mut dyn DrawSink`, not `&mut GpuRenderer` through the call chain.
+This way the browser layer does not assume that drawing happens on a `wgpu` surface.
+Changing `WindowState::sink` switches to an offscreen, remote, or recording sink.
 
-`upload` (record and upload) is separate from `present` (draw and show) so a
-sink can record frames without ever presenting them.
+`upload` (record and upload) and `present` (draw and show) are separate
+so a sink can record without presenting.
 
-### Mechanical verification
+### Mechanical check
 
-The rules above are checked by `scripts/check_layering.sh`, which also runs in CI.
-It exits non-zero on any upward reference, including inside doc comments.
+`scripts/check_layering.sh` checks these rules, and CI runs it.
+It exits with a non-zero status when it finds a forbidden reference, including in doc comments.
+
+## 5. Related documents
+
+- [rendering-pipeline.md](./rendering-pipeline.md): page load to draw command generation
+- [render-process-flow.md](./render-process-flow.md): event loop and redraw
+- [renderer.md](./renderer.md): GPU renderer and `DrawSink`
+- [components.md](./components.md): `engine::ui` custom components
+- [DEVELOP.md](./DEVELOP.md): development commands
+- [site-compatibility.md](./site-compatibility.md): live-site check status
 
 <!--
-Events propagate from higher layers to lower layers. Lower layers should not reference higher layers; use callbacks or channels when necessary.
+Events propagate from higher layers to lower layers. Lower layers never reference higher layers.
+Use Callback / Channel when data must flow back.
 -->

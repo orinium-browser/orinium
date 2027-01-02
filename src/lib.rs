@@ -13,7 +13,7 @@
 //! ```
 //!
 //! ## 開発／寄稿のためのヒント:
-//! - [`browser::core`] -> [`engine`] -> [`platform`] の順で実装を辿ると理解が進みます。
+//! - [`browser::core`] -> [`platform`] -> [`engine`] の順で実装を辿ると理解が進みます（依存は内側の `engine` へ向かいます）。
 //!
 //! ### 参照するべきモジュール:
 //! - `core` — アプリケーションライフサイクル、タブ管理、イベントループ
@@ -52,5 +52,8 @@ pub mod platform;
 
 mod process;
 pub use process::*;
+
+#[cfg(test)]
+pub(crate) mod test_support;
 
 mod profile;

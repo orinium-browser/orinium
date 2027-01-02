@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="ja">
+    <head>
+        <meta charset="UTF-8" />
+        <title>CSS Cursor Test</title>
+        <style>
+            body {
+                font-family: sans-serif;
+                padding: 20px;
+                line-height: 1.8;
+            }
+
+            section {
+                margin-bottom: 40px;
+            }
+
+            h2 {
+                border-bottom: 2px solid #333;
+                padding-bottom: 5px;
+            }
+
+            table {
+                border-collapse: collapse;
+                margin: 10px 0;
+            }
+
+            th,
+            td {
+                border: 1px solid #999;
+                padding: 6px 12px;
+                text-align: left;
+                vertical-align: middle;
+            }
+
+            .sample {
+                padding: 6px 12px;
+                font-size: 16px;
+                width: 200px;
+                text-align: center;
+            }
+
+            /* Basic cursor keywords */
+            .cursor-auto {
+                cursor: auto;
+            }
+
+            .cursor-default {
+                cursor: default;
+            }
+
+            .cursor-none {
+                cursor: none;
+            }
+
+            .cursor-pointer {
+                cursor: pointer;
+            }
+
+            .cursor-text {
+                cursor: text;
+            }
+
+            .cursor-move {
+                cursor: move;
+            }
+
+            .cursor-not-allowed {
+                cursor: not-allowed;
+            }
+
+            .cursor-wait {
+                cursor: wait;
+            }
+
+            .cursor-crosshair {
+                cursor: crosshair;
+            }
+
+            .cursor-grab {
+                cursor: grab;
+            }
+
+            .cursor-grabbing {
+                cursor: grabbing;
+            }
+
+            /* Custom cursor with url() */
+            .cursor-url {
+                cursor: url("resource/test/cursor.png");
+            }
+
+            /* Custom cursor with hotspot */
+            .cursor-url-hotspot {
+                cursor: url("resource/test/cursor.png") 8 8;
+            }
+
+            /* Custom cursor with fallback */
+            .cursor-url-fallback {
+                cursor: url("resource/test/cursor.png"), pointer;
+            }
+
+            /* Custom cursor with multiple fallbacks */
+            .cursor-multi {
+                cursor: url("resource/test/cursor1.png"), url("resource/test/cursor2.png") 4 4, auto;
+            }
+        </style>
+    </head>
+
+    <body>
+        <h1>CSS Cursor Test</h1>
+
+        <section>
+            <h2>Basic cursor keywords</h2>
+            <table>
+                <tr>
+                    <th>Type</th>
+                    <th>Sample</th>
+                </tr>
+
+                <tr>
+                    <td>auto</td>
+                    <td class="sample cursor-auto">auto</td>
+                </tr>
+
+                <tr>
+                    <td>default</td>
+                    <td class="sample cursor-default">default</td>
+                </tr>
+
+                <tr>
+                    <td>none</td>
+                    <td class="sample cursor-none">none</td>
+                </tr>
+
+                <tr>
+                    <td>pointer</td>
+                    <td class="sample cursor-pointer">pointer</td>
+                </tr>
+
+                <tr>
+                    <td>text</td>
+                    <td class="sample cursor-text">text</td>
+                </tr>
+
+                <tr>
+                    <td>move</td>
+                    <td class="sample cursor-move">move</td>
+                </tr>
+
+                <tr>
+                    <td>not-allowed</td>
+                    <td class="sample cursor-not-allowed">not-allowed</td>
+                </tr>
+
+                <tr>
+                    <td>wait</td>
+                    <td class="sample cursor-wait">wait</td>
+                </tr>
+
+                <tr>
+                    <td>crosshair</td>
+                    <td class="sample cursor-crosshair">crosshair</td>
+                </tr>
+
+                <tr>
+                    <td>grab</td>
+                    <td class="sample cursor-grab">grab</td>
+                </tr>
+
+                <tr>
+                    <td>grabbing</td>
+                    <td class="sample cursor-grabbing">grabbing</td>
+                </tr>
+            </table>
+        </section>
+
+        <section>
+            <h2>Custom cursor with url()</h2>
+            <table>
+                <tr>
+                    <th>Type</th>
+                    <th>Sample</th>
+                </tr>
+
+                <tr>
+                    <td>url("cursor.png")</td>
+                    <td class="sample cursor-url">url cursor</td>
+                </tr>
+
+                <tr>
+                    <td>url("cursor.png") 8 8</td>
+                    <td class="sample cursor-url-hotspot">url cursor with hotspot</td>
+                </tr>
+
+                <tr>
+                    <td>url("cursor.png"), pointer</td>
+                    <td class="sample cursor-url-fallback">url with fallback</td>
+                </tr>
+
+                <tr>
+                    <td>url("a.png"), url("b.png") 4 4, auto</td>
+                    <td class="sample cursor-multi">multi fallback</td>
+                </tr>
+            </table>
+        </section>
+
+        <section>
+            <h2>Hover interaction</h2>
+            <p>Hover over each element to see the cursor change:</p>
+            <table>
+                <tr>
+                    <td class="sample cursor-pointer">Clickable</td>
+                    <td class="sample cursor-text">Text selectable</td>
+                    <td class="sample cursor-not-allowed">Disabled</td>
+                </tr>
+                <tr>
+                    <td class="sample cursor-wait">Loading</td>
+                    <td class="sample cursor-grab">Grab</td>
+                    <td class="sample cursor-crosshair">Crosshair</td>
+                </tr>
+            </table>
+        </section>
+    </body>
+</html>

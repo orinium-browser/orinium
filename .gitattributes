@@ -1,0 +1,2 @@
+tests/wpt/**/*.js text eol=lf linguist-vendored
+tests/wpt/**/*.html text eol=lf linguist-vendored

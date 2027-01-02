@@ -1,6 +1,6 @@
 //! HTMLパーサー。トークンストリームをDOMツリーに変換する。
 
-use crate::engine::html::tokenizer::{Attribute, Token, Tokenizer};
+use crate::engine::html::tokenizer::{Token, Tokenizer};
 use crate::engine::html::util as html_util;
 use crate::engine::{
     css::{
@@ -9,13 +9,22 @@ use crate::engine::{
     },
     tree::{NodeRef, Tree, TreeNode},
 };
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShadowRootMode {
     Open,
     Closed,
+}
+
+/// Owned attribute used by the parsed DOM tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedAttribute {
+    pub name: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone)]
@@ -24,12 +33,16 @@ pub enum HtmlNodeType {
     DocumentFragment,
     Element {
         tag_name: String,
-        attributes: Vec<Attribute>,
+        attributes: Vec<OwnedAttribute>,
     },
     /// Shadow root attached to a host element.
     /// Children live here and are not part of the host's normal children.
     ShadowRoot {
         mode: ShadowRootMode,
+        /// Identity of this shadow tree, unique for the process. Selector
+        /// matching and stylesheet scoping compare it, so a `<style>` inside a
+        /// shadow root only applies to that tree.
+        id: u64,
     },
     Text(String),
     Comment(String),
@@ -43,7 +56,7 @@ pub enum HtmlNodeType {
         target: String,
         data: String,
     },
-    InvalidNode(Token, String), // 不正なトークン用
+    InvalidNode(String, String), // 不正なトークン用 (トークンのデバッグ表示, エラーメッセージ)
 }
 
 impl HtmlNodeType {
@@ -63,12 +76,34 @@ impl HtmlNodeType {
             _ => None,
         }
     }
+    /// Parse the leading non-negative HTML integer and enforce cell limits.
+    /// Only rowspan permits zero (all remaining rows of the row group).
+    pub(crate) fn cell_span(&self, name: &str) -> usize {
+        let raw = self
+            .get_attr(name)
+            .unwrap_or_default()
+            .trim_start_matches([' ', '\t', '\r', '\n', '\x0c']);
+        let digits = raw.strip_prefix('+').unwrap_or(raw);
+        let mut digits = digits.bytes().take_while(u8::is_ascii_digit).peekable();
+        if digits.peek().is_none() {
+            return 1;
+        }
+        let value = digits.fold(0usize, |value, digit| {
+            (value * 10 + usize::from(digit - b'0')).min(65534)
+        });
+        if name == "rowspan" {
+            value
+        } else {
+            value.clamp(1, 1000)
+        }
+    }
+
     pub fn set_attr(&mut self, name: &str, value: String) {
         if let HtmlNodeType::Element { attributes, .. } = self {
             if let Some(attr) = attributes.iter_mut().find(|attr| attr.name == name) {
                 attr.value = value;
             } else {
-                attributes.push(Attribute {
+                attributes.push(OwnedAttribute {
                     name: name.to_string(),
                     value,
                 });
@@ -128,6 +163,37 @@ pub enum ClassicScriptExecution {
 pub struct ClassicScriptDescriptor {
     pub source: ClassicScriptSource,
     pub execution: ClassicScriptExecution,
+    /// True for `<script type="module">`. Module scripts are deferred by
+    /// default and evaluated through the module graph, not the classic path.
+    pub is_module: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptKind {
+    Classic,
+    Module,
+    ImportMap,
+}
+
+impl ScriptKind {
+    pub(crate) fn from_element(element: &HtmlNodeType) -> Option<Self> {
+        let kind = element.get_attr("type").unwrap_or("").trim();
+        if kind.eq_ignore_ascii_case("module") {
+            Some(Self::Module)
+        } else if kind.eq_ignore_ascii_case("importmap") && !element.has_attr("src") {
+            Some(Self::ImportMap)
+        } else if !element.has_attr("nomodule") && is_classic_javascript_type(kind) {
+            Some(Self::Classic)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) struct ScriptDescriptor {
+    pub element: NodeRef<HtmlNodeType>,
+    pub kind: ScriptKind,
+    pub script: ClassicScriptDescriptor,
 }
 
 impl DomTree {
@@ -325,39 +391,90 @@ impl DomTree {
         None
     }
 
-    /// Collects classic scripts and their scheduling attributes in document order.
-    ///
-    /// Scripts nested inside a `<template>` element are skipped: template
-    /// contents are inert until the template is cloned.
     pub fn collect_classic_script_descriptors(&self) -> Vec<ClassicScriptDescriptor> {
+        self.collect_script_descriptors()
+            .into_iter()
+            .filter_map(|item| (item.kind == ScriptKind::Classic).then_some(item.script))
+            .collect()
+    }
+
+    /// Keep parser order and the element identity for currentScript and load events.
+    pub(crate) fn collect_script_descriptors(&self) -> Vec<ScriptDescriptor> {
+        self.get_elements_by_tag_name("script")
+            .into_iter()
+            .filter(|node| !is_inside_template(node))
+            .filter_map(|node| {
+                let n = node.borrow();
+                let kind = ScriptKind::from_element(&n.value)?;
+                let module = kind == ScriptKind::Module;
+                let source = match n.value.get_attr("src").map(str::trim) {
+                    Some("") => return None,
+                    Some(src) => ClassicScriptSource::External(src.to_string()),
+                    None => ClassicScriptSource::Inline(DomTree::inner_text(&node)),
+                };
+                let execution = if !module && matches!(source, ClassicScriptSource::Inline(_)) {
+                    ClassicScriptExecution::Default
+                } else if n.value.has_attr("async") {
+                    ClassicScriptExecution::Async
+                } else if module || n.value.has_attr("defer") {
+                    ClassicScriptExecution::Defer
+                } else {
+                    ClassicScriptExecution::Default
+                };
+                drop(n);
+                Some(ScriptDescriptor {
+                    script: ClassicScriptDescriptor {
+                        source,
+                        execution,
+                        is_module: module,
+                    },
+                    element: node,
+                    kind,
+                })
+            })
+            .collect()
+    }
+
+    /// Collects every JavaScript `<script>` element in document order.
+    ///
+    /// The parser only records the attributes. Execution order (blocking,
+    /// `defer`, `async`, modules) belongs to the script runner.
+    pub fn collect_scripts(&self) -> Vec<crate::engine::html::script::ScriptDescriptor> {
+        use crate::engine::html::script::ScriptDescriptor;
         self.get_elements_by_tag_name("script")
             .into_iter()
             .filter(|node| !is_inside_template(node))
             .filter_map(|node| {
                 let n = node.borrow();
                 let script_type = n.value.get_attr("type").unwrap_or("").trim();
-                if !is_classic_javascript_type(script_type) {
+                let is_module = script_type.eq_ignore_ascii_case("module");
+                if !is_module && !is_classic_javascript_type(script_type) {
                     return None;
                 }
-
-                match n.value.get_attr("src").map(str::trim) {
-                    Some(src) if !src.is_empty() => Some(ClassicScriptDescriptor {
-                        source: ClassicScriptSource::External(src.to_string()),
-                        execution: if n.value.has_attr("async") {
-                            ClassicScriptExecution::Async
-                        } else if n.value.has_attr("defer") {
-                            ClassicScriptExecution::Defer
-                        } else {
-                            ClassicScriptExecution::Default
-                        },
-                    }),
-                    Some(_) => None,
-                    None => Some(ClassicScriptDescriptor {
-                        source: ClassicScriptSource::Inline(DomTree::inner_text(&node)),
-                        // `async` and `defer` have no effect on inline classic scripts.
-                        execution: ClassicScriptExecution::Default,
-                    }),
+                let has_src = n.value.has_attr("src");
+                let src = n
+                    .value
+                    .get_attr("src")
+                    .map(str::trim)
+                    .filter(|src| !src.is_empty())
+                    .map(str::to_string);
+                if has_src && src.is_none() {
+                    return None;
                 }
+                let inline = if src.is_some() {
+                    None
+                } else {
+                    Some(DomTree::inner_text(&node))
+                };
+                Some(ScriptDescriptor {
+                    src,
+                    inline,
+                    is_module,
+                    defer: n.value.has_attr("defer"),
+                    is_async: n.value.has_attr("async"),
+                    no_module: n.value.has_attr("nomodule"),
+                    node: Some(Rc::clone(&node)),
+                })
             })
             .collect()
     }
@@ -386,12 +503,24 @@ fn query_selector_all_from(
         return Vec::new();
     }
 
+    // A compound without pseudo-classes needs no sibling positions or
+    // ancestor chain. Rebuilding those per candidate is quadratic for large
+    // sibling lists, e.g. a table with 65,534 rows.
+    let local = selectors.iter().all(|selector| {
+        selector.parts.len() == 1
+            && selector.parts[0].selector.pseudo_classes.is_empty()
+            && selector.parts[0].selector.pseudo_element.is_none()
+    });
     let mut candidates = Vec::new();
     collect_element_nodes(scope, include_scope, &mut candidates);
     candidates
         .into_iter()
         .filter(|node| {
-            let chain = element_chain(node);
+            let chain = if local {
+                ElementChain::default().prepend(basic_element_info(node))
+            } else {
+                element_chain(node)
+            };
             selectors.iter().any(|selector| selector.matches(&chain))
         })
         .collect()
@@ -464,6 +593,19 @@ pub(crate) fn collect_element_nodes(
     }
 }
 
+/// The `id` of the shadow root that owns `node`, when the node lives inside a
+/// shadow tree.
+pub fn shadow_root_owner_id(node: &NodeRef<HtmlNodeType>) -> Option<u64> {
+    let mut current = node.borrow().parent();
+    while let Some(parent) = current {
+        if let HtmlNodeType::ShadowRoot { id, .. } = parent.borrow().value {
+            return Some(id);
+        }
+        current = parent.borrow().parent();
+    }
+    None
+}
+
 pub(crate) fn element_chain(node: &NodeRef<HtmlNodeType>) -> ElementChain {
     let mut chain = Vec::new();
     let mut current = Some(Rc::clone(node));
@@ -492,7 +634,7 @@ pub fn checkedness(node: &NodeRef<HtmlNodeType>) -> bool {
 /// The `lang` attribute in effect for a node: its own, or failing that the
 /// nearest ancestor's. `:lang()` matches against this rather than the raw
 /// attribute, so language is inherited through the tree.
-fn effective_lang(node: &NodeRef<HtmlNodeType>) -> Option<String> {
+fn effective_lang(node: &NodeRef<HtmlNodeType>) -> Option<Arc<str>> {
     let mut current = Some(Rc::clone(node));
     while let Some(candidate) = current {
         if let Some(lang) = candidate
@@ -502,7 +644,7 @@ fn effective_lang(node: &NodeRef<HtmlNodeType>) -> Option<String> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            return Some(lang.to_string());
+            return Some(Arc::from(lang));
         }
         current = candidate.borrow().parent();
     }
@@ -549,7 +691,7 @@ fn element_info(node: &NodeRef<HtmlNodeType>) -> Option<ElementInfo> {
     let element_count = sibling_elements.len();
     let mut type_counts = HashMap::<String, usize>::new();
     for (_, sibling) in &sibling_elements {
-        *type_counts.entry(sibling.tag_name.clone()).or_default() += 1;
+        *type_counts.entry(sibling.tag_name.to_string()).or_default() += 1;
     }
 
     let position = sibling_elements
@@ -558,7 +700,7 @@ fn element_info(node: &NodeRef<HtmlNodeType>) -> Option<ElementInfo> {
     let element_index = position + 1;
     let type_index = sibling_elements[..=position]
         .iter()
-        .filter(|(_, sibling)| sibling.tag_name == tag_name)
+        .filter(|(_, sibling)| sibling.tag_name.as_ref() == tag_name)
         .count();
     let previous_siblings = ElementChain::from_document_order(
         sibling_elements[..position]
@@ -567,11 +709,11 @@ fn element_info(node: &NodeRef<HtmlNodeType>) -> Option<ElementInfo> {
     );
 
     Some(ElementInfo {
-        tag_name: tag_name.clone(),
+        tag_name: tag_name.as_str().into(),
         id: attributes
             .iter()
             .find(|attribute| attribute.name.eq_ignore_ascii_case("id"))
-            .map(|attribute| attribute.value.clone()),
+            .map(|attribute| Arc::from(attribute.value.as_str())),
         classes: attributes
             .iter()
             .find(|attribute| attribute.name.eq_ignore_ascii_case("class"))
@@ -579,13 +721,18 @@ fn element_info(node: &NodeRef<HtmlNodeType>) -> Option<ElementInfo> {
                 attribute
                     .value
                     .split_whitespace()
-                    .map(str::to_string)
+                    .map(Arc::<str>::from)
                     .collect()
             })
             .unwrap_or_default(),
         attributes: attributes
             .into_iter()
-            .map(|attribute| (attribute.name, attribute.value))
+            .map(|attribute| {
+                (
+                    Arc::<str>::from(attribute.name),
+                    Arc::<str>::from(attribute.value),
+                )
+            })
             .collect(),
         element_index,
         element_count,
@@ -596,6 +743,10 @@ fn element_info(node: &NodeRef<HtmlNodeType>) -> Option<ElementInfo> {
         is_empty: is_empty_element(node),
         lang,
         checked,
+        hovered: false,
+        active: false,
+        shadow_root_id: None,
+        slotted_root: None,
     })
 }
 
@@ -621,11 +772,11 @@ fn basic_element_info(node: &NodeRef<HtmlNodeType>) -> Option<ElementInfo> {
         return None;
     };
     Some(ElementInfo {
-        tag_name: tag_name.clone(),
+        tag_name: tag_name.as_str().into(),
         id: attributes
             .iter()
             .find(|attribute| attribute.name.eq_ignore_ascii_case("id"))
-            .map(|attribute| attribute.value.clone()),
+            .map(|attribute| Arc::from(attribute.value.as_str())),
         classes: attributes
             .iter()
             .find(|attribute| attribute.name.eq_ignore_ascii_case("class"))
@@ -633,13 +784,18 @@ fn basic_element_info(node: &NodeRef<HtmlNodeType>) -> Option<ElementInfo> {
                 attribute
                     .value
                     .split_whitespace()
-                    .map(str::to_string)
+                    .map(Arc::<str>::from)
                     .collect()
             })
             .unwrap_or_default(),
         attributes: attributes
             .iter()
-            .map(|attribute| (attribute.name.clone(), attribute.value.clone()))
+            .map(|attribute| {
+                (
+                    Arc::<str>::from(attribute.name.as_str()),
+                    Arc::<str>::from(attribute.value.as_str()),
+                )
+            })
             .collect(),
         element_index: 1,
         element_count: 1,
@@ -650,22 +806,23 @@ fn basic_element_info(node: &NodeRef<HtmlNodeType>) -> Option<ElementInfo> {
         is_empty,
         lang,
         checked,
+        hovered: false,
+        active: false,
+        shadow_root_id: None,
+        slotted_root: None,
     })
 }
 
-fn is_classic_javascript_type(script_type: &str) -> bool {
-    if script_type.is_empty() {
-        return true;
-    }
-
-    matches!(
-        script_type.to_ascii_lowercase().as_str(),
-        "text/javascript"
-            | "application/javascript"
-            | "text/ecmascript"
-            | "application/ecmascript"
-            | "application/x-javascript"
-    )
+pub(crate) fn is_classic_javascript_type(script_type: &str) -> bool {
+    script_type.is_empty()
+        || matches!(
+            script_type.to_ascii_lowercase().as_str(),
+            "text/javascript"
+                | "application/javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+        )
 }
 
 pub struct Parser<'a> {
@@ -697,8 +854,42 @@ impl<'a> Parser<'a> {
         self
     }
 
+    /// Parses `input` as a fragment (the `innerHTML` algorithm), not as a
+    /// whole document. The returned tree's root is a `DocumentFragment`
+    /// holding the fragment's children in order, whitespace text nodes
+    /// included: no implied `<html>`/`<head>`/`<body>` is wrapped around
+    /// them and [`split_head_and_body`] never drops a whitespace-only node.
+    /// Templates in the fragment still own their content fragment.
+    ///
+    /// This matters beyond fidelity: template-driven frameworks (Svelte 5)
+    /// count siblings between comment anchors (`nextSibling` steps), and a
+    /// dropped space shifts every anchor after it onto the wrong node.
+    pub fn parse_fragment(&mut self) -> DomTree {
+        self.parse_inner(true)
+    }
+
     pub fn parse(&mut self) -> DomTree {
-        while let Some(token) = self.tokenizer.next_token() {
+        self.parse_inner(false)
+    }
+
+    fn parse_inner(&mut self, fragment: bool) -> DomTree {
+        if fragment {
+            let root = Tree::new(HtmlNodeType::DocumentFragment);
+            self.stack = vec![Rc::clone(&root.root)];
+            self.tree = root;
+        }
+        loop {
+            let token = {
+                let mut tokenizer = std::mem::take(&mut self.tokenizer);
+                let token = tokenizer.next_token();
+                let token = match token {
+                    Some(t) => t.into_owned_static(),
+                    None => break,
+                };
+                self.tokenizer = tokenizer;
+                token
+            };
+
             log::debug!(target:"HtmlParser::Token" ,"Processing token: {token:?}");
             match token {
                 Token::StartTag { .. } => self.handle_start_tag(token),
@@ -708,25 +899,66 @@ impl<'a> Parser<'a> {
                 Token::Text(_) => self.handle_text(token),
             }
         }
+        if fragment {
+            return DomTree::from_root(Rc::clone(&self.tree.root));
+        }
         self.autofill_elements();
         apply_suspense_replacements(&self.tree);
 
         self.tree.clone()
     }
 
-    fn handle_start_tag(&mut self, token: Token) {
+    fn handle_start_tag(&mut self, token: Token<'a>) {
         if let Token::StartTag {
             name,
             attributes,
             self_closing,
         } = token
         {
+            let name: String = name.into_owned();
+            let attributes: Vec<OwnedAttribute> = attributes
+                .into_iter()
+                .map(|attr| OwnedAttribute {
+                    name: attr.name.into_owned(),
+                    value: attr.value.into_owned(),
+                })
+                .collect();
             let mut parent = Rc::clone(self.stack.last().unwrap());
             if self.special_text_mode.is_some() {
                 // TODO:
                 // attributes, self_closing
                 TreeNode::add_child_value(&parent, HtmlNodeType::Text(format!("<{}>", name)));
                 return;
+            }
+
+            // Row and cell end tags are optional, including in innerHTML
+            // fragments. Never close a row belonging to an outer table.
+            if matches!(name.as_str(), "tr" | "td" | "th") {
+                let close = self
+                    .tag_stack
+                    .iter()
+                    .rev()
+                    .take_while(|tag| {
+                        !matches!(
+                            tag.as_str(),
+                            "table" | "thead" | "tbody" | "tfoot" | "template"
+                        )
+                    })
+                    .find(|tag| {
+                        if name == "tr" {
+                            *tag == "tr"
+                        } else {
+                            matches!(tag.as_str(), "td" | "th" | "tr")
+                        }
+                    });
+                if let Some(tag) = close
+                    && (name == "tr" || tag != "tr")
+                {
+                    self.handle_end_tag(Token::EndTag {
+                        name: Cow::Owned(tag.clone()),
+                    });
+                    parent = Rc::clone(self.stack.last().unwrap());
+                }
             }
 
             // Table-context auto-insertion: a <tbody> is implied around
@@ -750,6 +982,23 @@ impl<'a> Parser<'a> {
                 self.tag_stack.push("tbody".to_string());
                 self.stack.push(tbody);
                 parent = Rc::clone(self.stack.last().unwrap());
+            }
+
+            if matches!(name.as_str(), "td" | "th")
+                && self
+                    .tag_stack
+                    .last()
+                    .is_some_and(|tag| matches!(tag.as_str(), "thead" | "tbody" | "tfoot"))
+            {
+                parent = TreeNode::add_child_value(
+                    &parent,
+                    HtmlNodeType::Element {
+                        tag_name: "tr".into(),
+                        attributes: Vec::new(),
+                    },
+                );
+                self.tag_stack.push("tr".into());
+                self.stack.push(Rc::clone(&parent));
             }
 
             // noscript は scripting フラグに応じて特別な処理を行う
@@ -783,7 +1032,7 @@ impl<'a> Parser<'a> {
                 if let HtmlNodeType::Element { tag_name, .. } = &parent.borrow().value {
                     log::info!(target:"HtmlParser::AutoClosing" ,"Auto-closing tag: <{}> to allow <{}> inside it.", tag_name, name);
                     self.handle_end_tag(Token::EndTag {
-                        name: tag_name.clone(),
+                        name: Cow::Owned(tag_name.clone()),
                     });
                 }
                 parent = Rc::clone(self.stack.last().unwrap());
@@ -829,7 +1078,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn handle_noscript(&mut self, attributes: Vec<Attribute>) {
+    fn handle_noscript(&mut self, attributes: Vec<OwnedAttribute>) {
         let in_head = self
             .stack
             .last()
@@ -846,7 +1095,7 @@ impl<'a> Parser<'a> {
     /// 現時点では body と同じ扱い（scripting 有効なら raw text）で、
     /// spec の "in head noscript" 挿入モード（link/meta/style の処理など）は
     /// head の挿入モードを導入した際に実装する。
-    fn handle_noscript_in_head(&mut self, attributes: Vec<Attribute>) {
+    fn handle_noscript_in_head(&mut self, attributes: Vec<OwnedAttribute>) {
         match self.scripting_mode {
             ScriptingMode::Enabled => self.parse_noscript_as_raw_text(attributes),
             ScriptingMode::Disabled => self.parse_noscript_as_html(attributes),
@@ -855,7 +1104,7 @@ impl<'a> Parser<'a> {
 
     /// scripting 有効なら raw text
     /// scripting 無効なら 通常の HTML
-    fn handle_noscript_in_body(&mut self, attributes: Vec<Attribute>) {
+    fn handle_noscript_in_body(&mut self, attributes: Vec<OwnedAttribute>) {
         match self.scripting_mode {
             ScriptingMode::Enabled => self.parse_noscript_as_raw_text(attributes),
             ScriptingMode::Disabled => self.parse_noscript_as_html(attributes),
@@ -863,18 +1112,18 @@ impl<'a> Parser<'a> {
     }
 
     /// `<noscript>` の内容を raw text としてパースする
-    fn parse_noscript_as_raw_text(&mut self, attributes: Vec<Attribute>) {
+    fn parse_noscript_as_raw_text(&mut self, attributes: Vec<OwnedAttribute>) {
         self.push_element("noscript", attributes);
         self.special_text_mode = Some("noscript".to_string());
     }
 
     /// `<noscript>` の内容を通常の HTML としてパースする
-    fn parse_noscript_as_html(&mut self, attributes: Vec<Attribute>) {
+    fn parse_noscript_as_html(&mut self, attributes: Vec<OwnedAttribute>) {
         self.push_element("noscript", attributes);
     }
 
     /// 要素を生成して stack に push する。
-    fn push_element(&mut self, name: &str, attributes: Vec<Attribute>) {
+    fn push_element(&mut self, name: &str, attributes: Vec<OwnedAttribute>) {
         let parent = Rc::clone(self.stack.last().unwrap());
         let node = TreeNode::add_child_value(
             &parent,
@@ -887,10 +1136,10 @@ impl<'a> Parser<'a> {
         self.stack.push(node);
     }
 
-    fn handle_end_tag(&mut self, token: Token) {
+    fn handle_end_tag(&mut self, token: Token<'a>) {
         if let Token::EndTag { ref name } = token {
             // special mode を解除
-            if self.special_text_mode.as_deref() == Some(name.as_str()) {
+            if self.special_text_mode.as_deref() == Some(name.as_ref()) {
                 self.special_text_mode = None;
             }
 
@@ -900,7 +1149,7 @@ impl<'a> Parser<'a> {
                 return;
             }
 
-            let name = name.clone();
+            let name: String = name.to_string();
             if self.tag_stack.contains(&name) {
                 while let Some(top) = self.stack.pop() {
                     if let HtmlNodeType::Element { tag_name, .. } = &top.borrow().value {
@@ -918,7 +1167,7 @@ impl<'a> Parser<'a> {
                 TreeNode::add_child_value(
                     &parent,
                     HtmlNodeType::InvalidNode(
-                        token,
+                        format!("{token:?}"),
                         format!("No matching start tag for </{}>", name),
                     ),
                 );
@@ -927,28 +1176,28 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn handle_text(&mut self, token: Token) {
+    fn handle_text(&mut self, token: Token<'a>) {
         if let Token::Text(data) = token {
             let parent = Rc::clone(self.stack.last().unwrap());
 
             // special mode 中はそのままテキスト追加
             if self.special_text_mode.is_some() {
-                TreeNode::add_child_value(&parent, HtmlNodeType::Text(data));
+                TreeNode::add_child_value(&parent, HtmlNodeType::Text(data.into_owned()));
                 return;
             }
 
-            TreeNode::add_child_value(&parent, HtmlNodeType::Text(data));
+            TreeNode::add_child_value(&parent, HtmlNodeType::Text(data.into_owned()));
         }
     }
 
-    fn handle_comment(&mut self, token: Token) {
+    fn handle_comment(&mut self, token: Token<'a>) {
         if let Token::Comment(data) = token {
             let parent = Rc::clone(self.stack.last().unwrap());
-            TreeNode::add_child_value(&parent, HtmlNodeType::Comment(data));
+            TreeNode::add_child_value(&parent, HtmlNodeType::Comment(data.into_owned()));
         }
     }
 
-    fn handle_doctype(&mut self, token: Token) {
+    fn handle_doctype(&mut self, token: Token<'a>) {
         if let Token::Doctype {
             name,
             public_id,
@@ -960,9 +1209,9 @@ impl<'a> Parser<'a> {
             TreeNode::add_child_value(
                 &parent,
                 HtmlNodeType::Doctype {
-                    name,
-                    public_id,
-                    system_id,
+                    name: name.map(|c| c.into_owned()),
+                    public_id: public_id.map(|c| c.into_owned()),
+                    system_id: system_id.map(|c| c.into_owned()),
                 },
             );
         }
@@ -1343,7 +1592,11 @@ fn split_head_and_body(nodes: Vec<NodeRef<HtmlNodeType>>) -> HeadBodySplit {
                 Slot::HeadContent
             }
             HtmlNodeType::Text(text) if text.trim().is_empty() => Slot::Drop,
-            HtmlNodeType::Comment(_) => Slot::Drop,
+            // Comments are meaningful anchors (Svelte keeps them in template
+            // fragments), so they must survive the head/body split. They do not
+            // start the body, so a following <meta> still stays in the head.
+            HtmlNodeType::Comment(_) if body_started => Slot::BodyContent,
+            HtmlNodeType::Comment(_) => Slot::HeadContent,
             _ => Slot::BodyContent,
         };
         if matches!(slot, Slot::Body | Slot::BodyContent) {
@@ -1367,6 +1620,36 @@ mod tests {
 
     fn parse(html: &str) -> DomTree {
         Parser::new(html).parse()
+    }
+
+    #[test]
+    fn wide_table_queries_keep_document_order_and_structural_matches() {
+        let dom = parse(&format!(
+            "<table>{}<tr id='last'><td></table>",
+            "<tr><td>".repeat(512)
+        ));
+        assert_eq!(dom.query_selector_all("tr, td").len(), 1026);
+        let last = dom.query_selector("tr#last").unwrap();
+        assert!(Rc::ptr_eq(
+            &last,
+            &dom.query_selector("tr:last-child").unwrap()
+        ));
+    }
+
+    #[test]
+    fn omitted_table_end_tags_produce_sibling_rows_and_cells() {
+        let dom = parse("<table><tr><td>a<th>b<tr><td><table><tr><td>x</table><td>c</table>");
+        let rows = dom.get_elements_by_tag_name("tr");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(children_of(&rows[0]).len(), 2);
+        assert_eq!(children_of(&rows[1]).len(), 2);
+        assert_eq!(children_of(&rows[2]).len(), 1);
+        let fragment = parse("<tr><td><tr><td>");
+        assert_eq!(fragment.root.borrow().children().len(), 2);
+        let header = parse("<table><thead><th>a<th>b</thead></table>");
+        let rows = header.get_elements_by_tag_name("tr");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(children_of(&rows[0]).len(), 2);
     }
 
     fn tag_of(node: &NodeRef<HtmlNodeType>) -> Option<String> {
@@ -1536,5 +1819,33 @@ mod tests {
         // The <title> is inert template content: unreachable from the document.
         assert!(tree.query_selector("title").is_none());
         assert_eq!(DomTree::inner_text(&find_first_fragment(&template)), "t");
+    }
+
+    #[test]
+    fn fragment_keeps_whitespace_text_nodes_between_anchors() {
+        let tree = Parser::new("<!----> <!----> <!----> <main><div><!----></div></main> <!---->")
+            .parse_fragment();
+        assert!(matches!(
+            tree.root.borrow().value,
+            HtmlNodeType::DocumentFragment
+        ));
+        let kids = children_of(&tree.root);
+        assert_eq!(kids.len(), 9);
+        let shape: Vec<String> = kids
+            .iter()
+            .map(|k| match &k.borrow().value {
+                HtmlNodeType::Comment(_) => "#comment".to_string(),
+                HtmlNodeType::Text(t) => format!("#text:{t}"),
+                HtmlNodeType::Element { tag_name, .. } => tag_name.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                "#comment", "#text: ", "#comment", "#text: ", "#comment", "#text: ", "main",
+                "#text: ", "#comment"
+            ]
+        );
     }
 }

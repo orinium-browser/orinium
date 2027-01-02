@@ -1,6 +1,7 @@
 //! wgpuを使用してGPUで描画するためのコンテキストと処理を提供するモジュール
 
 use crate::engine::renderer_model::DrawCommand;
+use crate::platform::cache_stats::CacheStatsSnapshot;
 use anyhow::Result;
 use winit::dpi::PhysicalSize;
 
@@ -18,7 +19,7 @@ use super::text::text_renderer::TextRenderer;
 /// GPU描画コンテキスト
 pub struct GpuRenderer {
     /// GPUの描画対象
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     /// GPUの論理デバイス
     device: wgpu::Device,
     /// コマンド送信用キュー
@@ -74,7 +75,24 @@ impl GpuRenderer {
     pub async fn new(window: Arc<Window>, font_path: Option<&str>) -> Result<Self> {
         let size = window.inner_size();
         let scale_factor = window.scale_factor();
+        Self::create(Some(window), size, scale_factor, font_path).await
+    }
 
+    /// Create a windowless renderer using the same shaders and draw order as the UI.
+    pub async fn offscreen(width: u32, height: u32) -> Result<Self> {
+        anyhow::ensure!(width > 0 && height > 0, "empty viewport");
+        let size = PhysicalSize::new(width, height);
+        let mut renderer = Self::create(None, size, 1.0, None).await?;
+        renderer.resize(size);
+        Ok(renderer)
+    }
+
+    async fn create(
+        window: Option<Arc<Window>>,
+        size: PhysicalSize<u32>,
+        scale_factor: f64,
+        font_path: Option<&str>,
+    ) -> Result<Self> {
         // GPUドライバとの通信インスタンス
         // wgpuインスタンスの作成
         //
@@ -90,13 +108,15 @@ impl GpuRenderer {
 
         // OSウィンドウとGPUの描画対象（サーフェス）を関連付ける
         // サーフェスの作成
-        let surface = instance.create_surface(Arc::clone(&window))?;
+        let surface = window
+            .map(|window| instance.create_surface(window))
+            .transpose()?;
 
         // 利用可能なGPU（物理デバイス）アダプターの取得
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::default(),
-                compatible_surface: Some(&surface),
+                compatible_surface: surface.as_ref(),
                 force_fallback_adapter: false,
                 // This is currently only used for the browser's rendering backend, but we
                 // enable limit bucketing preemptively in case WebGPU is exposed to web content
@@ -114,17 +134,31 @@ impl GpuRenderer {
                 experimental_features: Default::default(),
                 memory_hints: wgpu::MemoryHints::default(),
                 trace: Default::default(),
+                default_queue: wgpu::QueueDescriptor { label: None },
             })
             .await?;
 
         // サーフェス設定
         // フレームバッファ設定（解像度・フォーマットなど）
-        let surface_caps = surface.get_capabilities(&adapter);
+        let surface_caps = surface
+            .as_ref()
+            .map(|s| s.get_capabilities(&adapter))
+            .unwrap_or_else(|| wgpu::SurfaceCapabilities {
+                formats: vec![wgpu::TextureFormat::Rgba8UnormSrgb],
+                present_modes: vec![wgpu::PresentMode::Fifo],
+                alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+                ..Default::default()
+            });
         let surface_format = surface_caps
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+                )
+            })
             .unwrap_or(surface_caps.formats[0]);
 
         let config = wgpu::SurfaceConfiguration {
@@ -140,7 +174,9 @@ impl GpuRenderer {
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(&device, &config);
+        if let Some(surface) = &surface {
+            surface.configure(&device, &config);
+        }
 
         // シェーダーの読み込み
         // シェーダーモジュールの作成
@@ -244,7 +280,9 @@ impl GpuRenderer {
             self.config.width = new_size.width;
             self.config.height = new_size.height;
 
-            self.surface.configure(&self.device, &self.config);
+            if let Some(surface) = &self.surface {
+                surface.configure(&self.device, &self.config);
+            }
 
             if let Some(tr) = &mut self.text_renderer {
                 tr.resize_view(
@@ -254,6 +292,16 @@ impl GpuRenderer {
                 );
             }
         }
+    }
+
+    /// Returns the hit/miss/eviction counters of the internal text caches
+    /// (layout, glyph bearings, glyph atlas). Empty when text rendering is
+    /// unavailable.
+    pub fn cache_stats(&self) -> Vec<CacheStatsSnapshot> {
+        self.text_renderer
+            .as_ref()
+            .map(|renderer| renderer.cache_stats().to_vec())
+            .unwrap_or_default()
     }
 
     /// 描画命令を解析して頂点バッファやテキストキューに登録
@@ -296,7 +344,11 @@ impl GpuRenderer {
     /// 現在は、 Success 時以外の結果を無視し、Errorにまとめて返す挙動をします。
     pub fn render(&mut self) -> Result<()> {
         // 描画するフレームバッファを取得
-        let current_surface_texture = self.surface.get_current_texture();
+        let surface = self
+            .surface
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no window surface"))?;
+        let current_surface_texture = surface.get_current_texture();
 
         let output = if let wgpu::CurrentSurfaceTexture::Success(frame) = current_surface_texture {
             frame
@@ -309,7 +361,78 @@ impl GpuRenderer {
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        self.render_view(&view);
+        self.queue.present(output);
+        Ok(())
+    }
 
+    /// Render a frame to sRGB pixels for headless visual comparisons.
+    pub fn snapshot(&mut self, commands: &[DrawCommand]) -> Result<image::RgbaImage> {
+        anyhow::ensure!(
+            self.surface.is_none(),
+            "snapshot requires an offscreen renderer"
+        );
+        self.parse_draw_commands(commands);
+        let (width, height) = (self.size.width, self.size.height);
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Snapshot"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            texture_binding_view_dimension: None,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.render_view(&texture.create_view(&Default::default()));
+        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Snapshot readback"),
+            size: u64::from(stride) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        rx.recv()??;
+        let mut image = image::RgbaImage::new(width, height);
+        for (row, data) in image.chunks_exact_mut(width as usize * 4).zip(
+            buffer
+                .slice(..)
+                .get_mapped_range()?
+                .chunks_exact(stride as usize),
+        ) {
+            row.copy_from_slice(&data[..row.len()]);
+        }
+        Ok(image)
+    }
+
+    fn render_view(&mut self, view: &wgpu::TextureView) {
         // アニメーション中はテキストブラシが更新位置を反映できるようにセクションを再キューする必要がある
         // 補足: 呼び出し元（UI層）も各フレームで描画コマンドを再キューしているため、ここではアニメーション状態を返り値で通知するだけ
 
@@ -325,7 +448,7 @@ impl GpuRenderer {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         // 背景色をクリア
@@ -350,11 +473,6 @@ impl GpuRenderer {
 
         // コマンドをGPUに送信
         self.queue.submit(std::iter::once(encoder.finish()));
-
-        // フレームを画面に表示
-        self.queue.present(output);
-
-        Ok(())
     }
 
     /// Draws every [`mesh::DrawItem`] in command order within a single render

@@ -10,12 +10,13 @@ use crate::{
     engine::{
         html::HtmlNodeType,
         input::HitItem,
-        js::JsFetchResponse,
+        js::{JsFetchResponse, worker::ScriptFetcher},
         layouter::{
             self,
-            types::{ColorScheme, ContainerRole, InfoNode, NodeKind},
+            types::{ColorScheme, ContainerRole, CursorStyle, InfoNode, NodeKind},
         },
         origin::Origin,
+        permissions::Permissions,
         renderer_model::{self, DrawCommand},
         tree::TreeNode,
         ui::{CustomNode, PointerEvent, input_text_types::InputTextEvent},
@@ -25,6 +26,11 @@ use ui_layout::LayoutNode;
 use url::Url;
 use winit::event::ElementState;
 
+mod debug;
+mod fetch;
+#[cfg(test)]
+mod tests;
+
 pub use super::webview::{CssApplicationStrategy, FetchKind, WebView, WebViewTask};
 
 pub enum TabTask {
@@ -33,6 +39,8 @@ pub enum TabTask {
         kind: FetchKind,
         /// The origin of the document that requested this resource.
         origin: Origin,
+        /// The effective capabilities of the requesting frame.
+        permissions: Permissions,
         /// Monotonic generation of the document that issued the fetch.
         generation: u64,
     },
@@ -77,14 +85,34 @@ pub struct Tab {
     /// `<noscript>` contents are parsed.
     js_policy: JsPolicy,
 
+    /// Whether this tab is a browser-created chrome context (the shell or the
+    /// DevTools pane). Only chrome contexts hold [`Permissions::chrome`].
+    privileged: bool,
+
+    /// Text measurer shared by every [`WebView`] this tab has created.
+    ///
+    /// Reusing one measurer keeps its shaping cache warm across navigations, so
+    /// text shared between documents (chrome, common markup, repeated phrases)
+    /// is not re-shaped from scratch on each page load.
+    text_measurer: Option<Arc<crate::platform::renderer::text_measurer::PlatformTextMeasurer>>,
+    /// Synchronous loader shared with page WebViews for worker `importScripts`.
+    worker_script_fetcher: Option<ScriptFetcher>,
+
     state: TabState,
     /// Monotonically increasing generation for the current document.
     document_generation: u64,
+    /// Source of a page-initiated navigation. Consume the body once so
+    /// reload and history traversal can never resubmit a form silently.
+    pending_navigation: Option<(Origin, Permissions, Option<Vec<u8>>)>,
     /// Previously visited URLs, most recent last. Used by the back button.
     history: Vec<Url>,
 
     /// The custom node currently under the pointer, if any.
     hovered: Option<Arc<dyn CustomNode>>,
+    /// DOM path (root-to-target) currently under the pointer.
+    hovered_dom_path: Vec<u32>,
+    /// DOM path (root-to-target) for the active/pressed target.
+    active_dom_path: Vec<u32>,
     /// The DOM node under the pointer when the left button was pressed.
     ///
     /// Used to detect a completed click (press and release on the same node),
@@ -124,393 +152,75 @@ impl Tab {
 
             js_policy,
 
+            privileged: false,
+
+            text_measurer: None,
+            worker_script_fetcher: None,
+
             state: TabState::Loading,
             document_generation: 0,
+            pending_navigation: None,
             history: Vec::new(),
 
             hovered: None,
+            hovered_dom_path: Vec::new(),
+            active_dom_path: Vec::new(),
             pressed_dom_id: None,
         }
     }
 
-    /// The tab's current page origin, derived from the loaded document URL.
+    /// Marks this tab as a browser-created chrome context, granting it
+    /// [`Permissions::chrome`]. Only the shell and the DevTools pane should.
+    pub fn set_privileged(&mut self, privileged: bool) {
+        self.privileged = privileged;
+    }
+
+    /// The tab's root origin.
     ///
-    /// Internal until a document has been fetched, so pages backed by internal
-    /// schemes (e.g. the DevTools page) or the browser shell itself hold
-    /// internal privileges.
-    fn page_origin(&self) -> Origin {
+    /// Chrome contexts are internal; ordinary tabs derive their origin from the
+    /// loaded document, and a tab with no document yet is opaque.
+    fn root_origin(&self) -> Origin {
+        if self.privileged {
+            return Origin::internal();
+        }
         self.document_url
             .as_ref()
             .map(Origin::from_url)
-            .unwrap_or_else(Origin::internal)
+            .unwrap_or_else(Origin::opaque)
+    }
+
+    /// The effective capabilities of the tab's top-level document.
+    fn root_permissions(&self) -> Permissions {
+        if self.privileged {
+            return Permissions::chrome();
+        }
+        self.document_url
+            .as_ref()
+            .map(Permissions::content_for)
+            .unwrap_or_else(Permissions::none)
     }
 
     pub(crate) fn document_generation(&self) -> u64 {
         self.document_generation
     }
 
-    /// Whether a `fetch()`/`XMLHttpRequest` response may be read by the given
-    /// initiator.
-    ///
-    /// Internal initiators may always read responses; web origins and unprivileged
-    /// opaque origins (like `data:`) are restricted to same-origin responses and
-    /// cross-origin responses that opt in via `Access-Control-Allow-Origin`.
-    fn may_read_fetch_response(
-        &self,
-        initiator: &Origin,
-        url: &Url,
-        headers: &[(String, String)],
-    ) -> bool {
-        if initiator.is_internal() {
-            return true;
-        }
-        match url.scheme() {
-            "http" | "https" => {
-                let response_origin = Origin::from_url_string(url.as_str());
-                initiator.same_origin(&response_origin) || headers_allow_cors(headers, initiator)
-            }
-            "data" => true,
-            _ => false,
-        }
-    }
-
-    /// Tab 内の状態を 1 ステップ進める
-    ///
-    /// - WebView.tick() を呼び出す
-    /// - 発生した Task を BrowserApp に返す
-    pub fn tick(&mut self) -> Vec<TabTask> {
-        let mut tasks = Vec::new();
-        let page_origin = self.page_origin();
-        let Some(wv) = self.webview.as_mut() else {
-            return tasks;
-        };
-
-        // Handle navigations after the loop: they replace the webview, which
-        // would invalidate the `wv` borrow mid-iteration.
-        let mut navigation: Option<Url> = None;
-        for task in wv.tick() {
-            match task {
-                WebViewTask::Fetch { url, kind } => {
-                    log::info!("Fetch requested in Tab: url={}", url);
-                    tasks.push(TabTask::Fetch {
-                        url,
-                        kind,
-                        origin: page_origin.clone(),
-                        generation: self.document_generation,
-                    });
-                }
-                WebViewTask::Navigate { url } => {
-                    // Script-initiated navigation (form submit): replace the
-                    // document URL and restart the load cycle.
-                    log::info!("Navigating (script): {url}");
-                    navigation = Some(url);
-                }
-                WebViewTask::AskTabHtml => {
-                    tasks.push(TabTask::Fetch {
-                        url: self.document_url.as_ref().unwrap().clone(),
-                        kind: FetchKind::Html,
-                        origin: page_origin.clone(),
-                        generation: self.document_generation,
-                    });
-                }
-                WebViewTask::DevToolsRequest { id, method, params } => {
-                    tasks.push(TabTask::DevToolsRequest { id, method, params });
-                }
-            }
-        }
-
-        if wv.needs_redraw() {
-            tasks.push(TabTask::NeedsRedraw);
-        }
-
-        // Apply the navigation last: it drops `wv`, so this must be after all
-        // other uses of the borrow above.
-        if let Some(url) = navigation {
-            self.navigate(url);
-            return tasks;
-        }
-
-        tasks
-    }
-
-    /// Delivers the result of a resource fetch to this tab.
-    ///
-    /// This is shared by regular browser tabs and the DevTools tab embedded in
-    /// the browser chrome so both follow the same loading and error handling
-    /// path.
-    pub(crate) fn deliver_fetch(
-        &mut self,
-        kind: FetchKind,
-        url: Url,
-        response: Result<BrowserResponse, BrowserNetworkError>,
-    ) {
-        match response {
-            Ok(resp) => match kind {
-                FetchKind::Html => {
-                    let html = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_html(html);
-                }
-                FetchKind::Css => {
-                    let css = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_css_from(css, &url);
-                }
-                FetchKind::Script { index } => {
-                    let source = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_script(index, source);
-                }
-                FetchKind::DynamicScript { node_id } => {
-                    let source = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_dynamic_script(node_id, source);
-                }
-                FetchKind::DynamicCss { node_id } => {
-                    let source = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_dynamic_style(node_id, source, &url);
-                }
-                FetchKind::CssImport { target } => {
-                    let source = String::from_utf8_lossy(&resp.body).to_string();
-                    self.on_fetch_succeeded_css_import(source, &target);
-                }
-                FetchKind::Image { source } => {
-                    self.on_fetch_succeeded_image(source, &resp.body);
-                }
-                FetchKind::Audio { source } => {
-                    self.on_fetch_succeeded_audio(source, &resp.body);
-                }
-                FetchKind::Iframe { dom_id } => {
-                    let html = String::from_utf8_lossy(&resp.body).to_string();
-                    match Url::parse(&resp.url) {
-                        Ok(final_url) => self.on_fetch_succeeded_iframe(dom_id, html, final_url),
-                        Err(error) => {
-                            log::warn!(
-                                "Iframe response has invalid final URL {}: {error}",
-                                resp.url
-                            );
-                            self.on_fetch_failed_iframe(dom_id);
-                        }
-                    }
-                }
-                FetchKind::JavaScript { request_id, .. } => {
-                    let initiator = self.page_origin();
-                    let response_url = Url::parse(&resp.url);
-                    if response_url.as_ref().is_ok_and(|response_url| {
-                        self.may_read_fetch_response(&initiator, response_url, &resp.headers)
-                    }) {
-                        let redirected = resp.url != url.as_str();
-                        self.on_fetch_succeeded_js(request_id, resp, redirected);
-                    } else {
-                        log::warn!(
-                            "Blocked CORS read of {} from {}",
-                            resp.url,
-                            initiator.ascii_serialization()
-                        );
-                        self.on_fetch_failed_js(
-                            request_id,
-                            "Cross-origin response blocked by CORS policy".to_string(),
-                        );
-                    }
-                }
-            },
-            Err(err) => match kind {
-                FetchKind::Image { .. } | FetchKind::Audio { .. } => {
-                    log::warn!("Media fetch failed without aborting page load: {url}");
-                }
-                FetchKind::Iframe { dom_id } => {
-                    log::warn!("Iframe fetch failed without aborting page load: {url}");
-                    self.on_fetch_failed_iframe(dom_id);
-                }
-                FetchKind::Script { index } => {
-                    log::warn!("Classic script fetch failed without aborting page load: {url}");
-                    self.on_fetch_failed_script(index);
-                }
-                FetchKind::DynamicScript { node_id } => {
-                    log::warn!("Dynamic script fetch failed without aborting page load: {url}");
-                    self.on_fetch_failed_dynamic_script(node_id);
-                }
-                FetchKind::DynamicCss { node_id } => {
-                    log::warn!("Dynamic stylesheet fetch failed without aborting page load: {url}");
-                    self.on_fetch_failed_dynamic_style(node_id);
-                }
-                FetchKind::CssImport { target } => {
-                    log::warn!("CSS import fetch failed without aborting page load: {url}");
-                    self.on_fetch_failed_css_import(&target);
-                }
-                FetchKind::JavaScript { request_id, .. } => {
-                    self.on_fetch_failed_js(request_id, err.to_string());
-                }
-                FetchKind::Html | FetchKind::Css => self.on_fetch_failed(err, url),
-            },
-        }
-    }
-
-    /// BrowserApp から CSS fetch 完了を通知
-    pub fn on_css_fetched(&mut self, css: String) {
-        log::info!("CSS fetched in Tab");
+    pub fn set_worker_script_fetcher(&mut self, fetcher: ScriptFetcher) {
         if let Some(webview) = self.webview.as_mut() {
-            webview.on_css_fetched(css);
+            webview.set_worker_script_fetcher(fetcher.clone());
         }
+        self.worker_script_fetcher = Some(fetcher);
     }
 
-    /// BrowserApp からの HTML fetch 完了を通知
-    pub fn on_fetch_succeeded_html(&mut self, html: String) {
-        let Some(wv) = self.webview.as_mut() else {
-            return;
-        };
-
-        wv.on_html_fetched(html, self.document_url.as_ref().unwrap().clone());
-        self.title = wv.title().cloned();
-        let base_url = wv.base_url().unwrap().clone();
-        log::info!("HTML fetched, base_url={}", base_url);
-        self.base_url = Some(base_url);
-
-        if let TabState::Error(TabError::NetworkError(err), url_opt) = &self.state {
-            let error_message = match url_opt {
-                Some(url) => format!("Failed to load {}: {}", url, err),
-                None => format!("Failed to load page: {}", err),
-            };
-
-            let error_message_element = wv
-                .document_info()
-                .unwrap()
-                .dom
-                .get_elements_by_class_name("error-message");
-            let error_message_element = error_message_element.first().unwrap();
-            let new_child = TreeNode::new(HtmlNodeType::Text(error_message));
-            TreeNode::replace_child(error_message_element, 0, new_child);
-
-            // Update page to show error message
-            // This is a stub implementation for now as you can see in WebView.update_page().
-            wv.update_page();
-        } else {
-            self.state = TabState::Loaded;
-        }
+    /// The page view this tab owns, for the headless pipeline test harness.
+    #[cfg(test)]
+    pub(crate) fn webview(&self) -> Option<&WebView> {
+        self.webview.as_ref()
     }
 
-    pub fn on_fetch_succeeded_css(&mut self, css: String) {
-        let Some(wv) = self.webview.as_mut() else {
-            return;
-        };
-
-        wv.on_css_fetched(css);
-    }
-
-    pub fn on_fetch_succeeded_css_from(&mut self, css: String, stylesheet_url: &Url) {
-        let Some(wv) = self.webview.as_mut() else {
-            return;
-        };
-        wv.on_css_fetched_from(css, stylesheet_url);
-    }
-
-    /// Delivers encoded image bytes to the page that requested them.
-    pub fn on_fetch_succeeded_image(&mut self, source: String, bytes: &[u8]) {
-        let Some(wv) = self.webview.as_mut() else {
-            return;
-        };
-        if let Err(error) = wv.on_image_fetched(source, bytes) {
-            log::warn!("Failed to decode fetched image: {error}");
-        }
-    }
-
-    /// Delivers encoded audio bytes to the page that requested them.
-    pub fn on_fetch_succeeded_audio(&mut self, source: String, bytes: &[u8]) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_audio_fetched(source, bytes);
-        }
-    }
-
-    /// Delivers a fetched external classic script in document order.
-    pub fn on_fetch_succeeded_script(&mut self, index: usize, source: String) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_script_fetched(index, source);
-        }
-    }
-
-    /// Skips a failed external classic script without replacing the page.
-    pub fn on_fetch_failed_script(&mut self, index: usize) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_script_fetch_failed(index);
-        }
-    }
-
-    pub fn on_fetch_succeeded_dynamic_script(&mut self, node_id: u64, source: String) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_dynamic_script_fetched(node_id, source);
-        }
-    }
-
-    pub fn on_fetch_failed_dynamic_script(&mut self, node_id: u64) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_dynamic_script_fetch_failed(node_id);
-        }
-    }
-
-    pub fn on_fetch_succeeded_dynamic_style(&mut self, node_id: u64, source: String, url: &Url) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_dynamic_style_fetched(node_id, source, url);
-        }
-    }
-
-    pub fn on_fetch_failed_dynamic_style(&mut self, node_id: u64) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_dynamic_style_fetch_failed(node_id);
-        }
-    }
-
-    /// Records a fetched `@import`-ed stylesheet against its own URL.
-    pub fn on_fetch_succeeded_css_import(&mut self, source: String, url: &Url) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_css_import_fetched(source, url);
-        }
-    }
-
-    /// Records a failed `@import` fetch so importers settle without the sheet.
-    pub fn on_fetch_failed_css_import(&mut self, url: &Url) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_css_import_fetch_failed(url);
-        }
-    }
-
-    /// Installs fetched HTML as an `<iframe>` element's `contentDocument`.
-    pub fn on_fetch_succeeded_iframe(&mut self, dom_id: u64, html: String, final_url: Url) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_iframe_fetched(dom_id, html, final_url);
-        }
-    }
-
-    /// Marks an iframe load as failed so later `contentDocument` accesses do
-    /// not keep re-queuing a fetch.
-    pub fn on_fetch_failed_iframe(&mut self, dom_id: u64) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_iframe_fetch_failed(dom_id);
-        }
-    }
-
-    /// Delivers a completed JavaScript `fetch()` response.
-    pub fn on_fetch_succeeded_js(
-        &mut self,
-        request_id: u64,
-        response: BrowserResponse,
-        redirected: bool,
-    ) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_js_fetch_succeeded(
-                request_id,
-                JsFetchResponse {
-                    url: response.url,
-                    status: response.status.as_u16(),
-                    status_text: response.status_text,
-                    redirected,
-                    body: response.body,
-                    headers: response.headers,
-                },
-            );
-        }
-    }
-
-    /// Delivers a JavaScript `fetch()` network failure without navigating away.
-    pub fn on_fetch_failed_js(&mut self, request_id: u64, reason: String) {
-        if let Some(webview) = self.webview.as_mut() {
-            webview.on_js_fetch_failed(request_id, reason);
-        }
+    /// Mutable page view access for the headless pipeline test harness.
+    #[cfg(test)]
+    pub(crate) fn webview_mut(&mut self) -> Option<&mut WebView> {
+        self.webview.as_mut()
     }
 
     /// Answers a DevTools inspection query against this tab's page.
@@ -525,13 +235,17 @@ impl Tab {
         self.relayout((width, height));
 
         if let Some((layout, info)) = self.layout_and_info() {
+            let page_start = cmd_buf.len();
             renderer_model::generate_draw_commands(cmd_buf, layout, info, (width, height));
             self.clear_redraw_flag();
+            self.gui_dump_probe(&cmd_buf[page_start..]);
         } else {
             log::debug!(target: "Tab", "No layout/info available for tab");
         }
     }
 
+    /// Returns (needs repaint, focused a text input on this press).
+    /// Releases leave keyboard focus unchanged.
     pub fn handle_mouse_input(&mut self, px: f32, py: f32, state: ElementState) -> (bool, bool) {
         // Hit-test the content area, dispatch the pointer event to custom
         // nodes, and remember which DOM element the press/release landed on.
@@ -543,10 +257,14 @@ impl Tab {
         let dom_id = crate::engine::input::hit_dom_id(&path);
 
         let mut repaint = false;
+        let mut input_focused = false;
 
         match state {
             ElementState::Pressed => {
-                crate::engine::input::dismiss_open_popups(info, &path);
+                let pointer_consumed = crate::engine::input::dispatch_pointer(
+                    &path,
+                    PointerEvent::Down { x: px, y: py },
+                );
 
                 let input_target = path.iter().find_map(|hit| {
                     if let layouter::types::NodeKind::Custom { node, .. } = &hit.info.kind
@@ -558,12 +276,15 @@ impl Tab {
                     }
                 });
 
-                let input_focused =
-                    crate::engine::input::focus_text_input(info, input_target.as_ref());
+                input_focused = crate::engine::input::focus_text_input(info, input_target.as_ref());
 
-                crate::engine::input::dispatch_pointer(&path, PointerEvent::Down { x: px, y: py });
+                // Text inputs consume presses to position the caret, but
+                // clicking one must still dismiss another control's popup.
+                if !pointer_consumed || input_focused {
+                    repaint |= crate::engine::input::dismiss_open_popups(info, &path, px, py);
+                }
 
-                if let Some(href) = path.iter().find_map(|hit| {
+                let href = path.iter().find_map(|hit| {
                     if let layouter::types::NodeKind::Container { role, .. } = &hit.info.kind
                         && let layouter::types::ContainerRole::Link { href } = role
                     {
@@ -571,17 +292,30 @@ impl Tab {
                     } else {
                         None
                     }
-                }) {
+                });
+                let active_dom_path = crate::engine::input::hit_dom_path(&path);
+
+                repaint |= input_focused | pointer_consumed;
+
+                if let Some(href) = href {
                     self.move_to(&href);
                 }
 
-                repaint |= input_focused;
-
                 self.pressed_dom_id = dom_id;
+                self.active_dom_path = active_dom_path;
+                if let Some(wv) = self.webview.as_mut() {
+                    repaint |= wv.set_interaction_paths(
+                        self.hovered_dom_path.clone(),
+                        self.active_dom_path.clone(),
+                    );
+                }
             }
 
             ElementState::Released => {
-                crate::engine::input::dispatch_pointer(&path, PointerEvent::Up { x: px, y: py });
+                repaint |= crate::engine::input::dispatch_pointer(
+                    &path,
+                    PointerEvent::Up { x: px, y: py },
+                );
 
                 let pressed = self.pressed_dom_id.take();
                 if let (Some(pressed), Some(released)) = (pressed, dom_id)
@@ -589,13 +323,17 @@ impl Tab {
                 {
                     repaint |= self.on_js_click(released);
                 }
+                if !self.active_dom_path.is_empty() {
+                    self.active_dom_path.clear();
+                    if let Some(wv) = self.webview.as_mut() {
+                        repaint |= wv.clear_active_interaction();
+                    }
+                }
             }
         }
 
-        let (move_repaint, move_focused) = self.handle_pointer_move(px, py);
-        repaint |= move_repaint;
-
-        (repaint, move_focused)
+        repaint |= self.handle_pointer_move(px, py).0;
+        (repaint, input_focused)
     }
 
     /// Dispatches a pointer move and updates hover state without touching
@@ -605,21 +343,49 @@ impl Tab {
     pub fn handle_pointer_move(&mut self, px: f32, py: f32) -> (bool, bool) {
         let move_path = self.hit_test(px, py);
 
-        let input_focused =
+        let move_consumed =
             crate::engine::input::dispatch_pointer(&move_path, PointerEvent::Move { x: px, y: py });
 
-        let hover_changed = {
-            let previous = self.hovered.as_ref();
-            crate::engine::input::update_hover(&move_path, previous)
-        };
+        let previous = self.hovered.as_ref();
+        let hover_changed = crate::engine::input::update_hover(&move_path, previous);
+        let next_hovered = crate::engine::input::hit_custom_node(&move_path).cloned();
+        let hovered_dom_path = crate::engine::input::hit_dom_path(&move_path);
 
         let mut repaint = false;
         if hover_changed {
             repaint = true;
-            self.hovered = crate::engine::input::hit_custom_node(&move_path).cloned();
+        }
+        self.hovered = next_hovered;
+
+        if hovered_dom_path != self.hovered_dom_path {
+            self.hovered_dom_path = hovered_dom_path;
+            if let Some(wv) = self.webview.as_mut() {
+                repaint |= wv.set_interaction_paths(
+                    self.hovered_dom_path.clone(),
+                    self.active_dom_path.clone(),
+                );
+            }
         }
 
-        (repaint, input_focused)
+        (repaint, move_consumed)
+    }
+
+    /// Clears pointer interaction state when the pointer leaves the content.
+    pub fn handle_pointer_leave(&mut self) -> bool {
+        let mut repaint = false;
+        if let Some(prev) = self.hovered.take() {
+            prev.set_hovered(false);
+            repaint = true;
+        }
+        if !self.hovered_dom_path.is_empty() || !self.active_dom_path.is_empty() {
+            self.hovered_dom_path.clear();
+            self.active_dom_path.clear();
+            if let Some(wv) = self.webview.as_mut() {
+                repaint |= wv.set_interaction_paths(Vec::new(), Vec::new());
+            }
+        }
+        self.pressed_dom_id = None;
+        repaint
     }
 
     /// Whether a press is waiting for its release to complete a click.
@@ -664,15 +430,8 @@ impl Tab {
 
     /// Scrolls the scrollable container under the cursor.
     pub fn scroll_at(&mut self, px: f32, py: f32, dx: f32, dy: f32, viewport: (f32, f32)) {
-        let Some(scrolled_id) = self.layout_and_info_mut().and_then(|(layout, info)| {
-            crate::engine::input::scroll_at(layout, info, viewport, px, py, dx, dy)
-        }) else {
-            return;
-        };
-        if scrolled_id != crate::engine::input::NO_SCROLL_DOM_ID
-            && let Some(wv) = self.webview.as_mut()
-        {
-            wv.on_js_scroll(scrolled_id);
+        if let Some(wv) = self.webview.as_mut() {
+            wv.scroll_at(px, py, dx, dy, viewport);
         }
     }
 
@@ -705,10 +464,11 @@ impl Tab {
         }
     }
 
-    /// Display error page on fetch failure
-    pub fn on_fetch_failed(&mut self, err: BrowserNetworkError, failed_url: Url) {
-        self.navigate("resource:///error.html".parse().unwrap());
-        self.state = TabState::Error(TabError::NetworkError(err), Some(failed_url));
+    /// Returns the cursor style for the element under the given point, if any.
+    ///
+    /// The point is in CSS pixels relative to the viewport origin.
+    pub fn cursor_at(&self, x: f32, y: f32) -> Option<CursorStyle> {
+        self.webview.as_ref().and_then(|wv| wv.cursor_at(x, y))
     }
 
     pub fn navigate(&mut self, url: Url) {
@@ -738,7 +498,21 @@ impl Tab {
         !self.history.is_empty()
     }
 
+    /// Creates this tab's shared text measurer on first use.
+    ///
+    /// Failure to initialize a system font leaves the slot empty, and the web
+    /// view falls back to creating its own measurer.
+    fn ensure_text_measurer(&mut self) {
+        if self.text_measurer.is_none() {
+            self.text_measurer =
+                crate::platform::renderer::text_measurer::PlatformTextMeasurer::new()
+                    .ok()
+                    .map(Arc::new);
+        }
+    }
+
     fn navigate_internal(&mut self, url: Url, record_history: bool) {
+        self.pending_navigation = None;
         if record_history
             && self.document_url.as_ref() != Some(&url)
             && let Some(previous) = self.document_url.clone()
@@ -747,12 +521,22 @@ impl Tab {
         }
         self.document_generation = self.document_generation.saturating_add(1);
         self.document_url = Some(url);
+        self.ensure_text_measurer();
         let mut webview = WebView::new(self.system_color_scheme, self.js_policy);
+        webview.set_privileged(self.privileged);
+        webview.set_text_measurer(self.text_measurer.clone());
+        if let Some(fetcher) = self.worker_script_fetcher.clone() {
+            webview.set_worker_script_fetcher(fetcher);
+        }
         webview.navigate();
         self.webview = Some(webview);
         self.state = TabState::Loading;
         self.title = None;
         self.base_url = None;
+        self.hovered = None;
+        self.hovered_dom_path.clear();
+        self.active_dom_path.clear();
+        self.pressed_dom_id = None;
     }
 
     pub fn move_to(&mut self, href: &str) {
@@ -760,7 +544,9 @@ impl Tab {
             return;
         };
 
-        let url = super::webview::resolve_url(&base_url, href).unwrap();
+        let Ok(url) = crate::engine::url::resolve_url(&base_url, href) else {
+            return;
+        };
 
         // Same-document anchor navigation (`<a href="#id">`): scroll in place
         // instead of reloading the page, and record the new URL with a history
@@ -778,8 +564,9 @@ impl Tab {
             return;
         }
 
-        // navigate と同じ扱い
-        self.navigate(url)
+        let source = (self.root_origin(), self.root_permissions(), None);
+        self.navigate(url);
+        self.pending_navigation = Some(source);
     }
 
     pub fn relayout(&mut self, viewport: (f32, f32)) {
@@ -788,17 +575,18 @@ impl Tab {
         }
     }
 
-    /// Returns layout_and_info
-    /// Only InfoNode will be mutable.
-    pub(crate) fn layout_and_info_mut(&mut self) -> Option<(&LayoutNode, &mut InfoNode)> {
+    /// Hit-tests the page at page-space `(x, y)` and returns the
+    /// inspector-facing DOM id of the element under the cursor, if any.
+    pub(crate) fn inspect_element_at(&mut self, x: f32, y: f32) -> Option<u64> {
         self.webview
             .as_mut()
-            .and_then(|wv| wv.layout_and_info_mut())
+            .and_then(|wv| wv.inspect_element_at(x, y))
     }
 
     /// Dispatches a click on a DOM node to the page's JS `onclick` handler.
     ///
-    /// Returns whether the click mutated the DOM and needs a redraw.
+    /// Returns whether the click was queued and needs another frame to apply
+    /// any DOM updates produced by the JavaScript worker.
     pub fn on_js_click(&mut self, dom_id: u32) -> bool {
         self.webview
             .as_mut()
@@ -872,222 +660,4 @@ fn same_document_navigation(current: Option<&Url>, next: &Url) -> bool {
         )
     }
     identity(next) == identity(current)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn url(s: &str) -> Url {
-        Url::parse(s).unwrap()
-    }
-
-    #[test]
-    fn navigate_records_history() {
-        let mut tab = Tab::default();
-        tab.navigate(url("https://example.test/a"));
-        tab.navigate(url("https://example.test/b"));
-
-        assert!(tab.can_go_back());
-        assert_eq!(
-            tab.document_url().as_ref().map(Url::as_str),
-            Some("https://example.test/b")
-        );
-    }
-
-    #[test]
-    fn navigating_to_same_url_does_not_duplicate_history() {
-        let mut tab = Tab::default();
-        tab.navigate(url("https://example.test/a"));
-        tab.navigate(url("https://example.test/a"));
-        assert!(!tab.can_go_back());
-    }
-
-    #[test]
-    fn go_back_restores_previous_url() {
-        let mut tab = Tab::default();
-        tab.navigate(url("https://example.test/a"));
-        tab.navigate(url("https://example.test/b"));
-
-        assert!(tab.go_back());
-        assert_eq!(
-            tab.document_url().as_ref().map(Url::as_str),
-            Some("https://example.test/a")
-        );
-        assert!(!tab.can_go_back());
-        // No history left: going back again reports failure.
-        assert!(!tab.go_back());
-    }
-
-    #[test]
-    fn reload_keeps_url_without_recording_history() {
-        let mut tab = Tab::default();
-        tab.navigate(url("https://example.test/a"));
-        tab.reload();
-        assert_eq!(
-            tab.document_url().as_ref().map(Url::as_str),
-            Some("https://example.test/a")
-        );
-        assert!(!tab.can_go_back());
-    }
-
-    #[test]
-    fn fragment_only_url_change_is_a_same_document_navigation() {
-        assert!(same_document_navigation(
-            Some(&url("https://example.test/a#one")),
-            &url("https://example.test/a#two"),
-        ));
-        assert!(same_document_navigation(
-            Some(&url("https://example.test/a?q=1#one")),
-            &url("https://example.test/a?q=1#two"),
-        ));
-        assert!(same_document_navigation(
-            Some(&url("https://example.test/a")),
-            &url("https://example.test/a"),
-        ));
-        assert!(!same_document_navigation(
-            Some(&url("https://example.test/a")),
-            &url("https://example.test/b"),
-        ));
-        assert!(!same_document_navigation(
-            Some(&url("https://www.example.test/a#one")),
-            &url("https://example.test/a#one"),
-        ));
-        assert!(!same_document_navigation(
-            Some(&url("https://example.test/a?q=1")),
-            &url("https://example.test/a?q=2#x"),
-        ));
-        assert!(!same_document_navigation(
-            None,
-            &url("https://example.test/a#x")
-        ));
-    }
-
-    #[test]
-    fn pointer_move_between_press_and_release_keeps_click_pending() {
-        let mut tab = Tab::default();
-        tab.navigate(url("https://example.test/a"));
-        tab.on_fetch_succeeded_html("<html><body><p>click me</p></body></html>".to_string());
-
-        // Force a relayout, wait for the background layout thread, then draw
-        // again so the applied tree gets its boxes positioned.
-        let mut buf = Vec::new();
-        tab.draw(&mut buf, 800.0, 600.0);
-        for _ in 0..500 {
-            for _ in tab.tick() {}
-            if tab.layout_and_info().is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        tab.draw(&mut buf, 800.0, 600.0);
-
-        // Press on the page, move before releasing: the move must not
-        // complete or cancel the in-flight press.
-        tab.handle_mouse_input(400.0, 12.0, ElementState::Pressed);
-        assert!(tab.has_pending_press(), "press should land on an element");
-
-        tab.handle_pointer_move(401.0, 13.0);
-        assert!(
-            tab.has_pending_press(),
-            "a pointer move must not cancel an in-flight press"
-        );
-
-        // The release completes the click and clears the pending press.
-        tab.handle_mouse_input(401.0, 13.0, ElementState::Released);
-        assert!(!tab.has_pending_press());
-    }
-
-    #[test]
-    fn cross_origin_fetch_requires_matching_cors_header() {
-        let tab = Tab::default();
-        let web_origin = Origin::from_url_string("https://example.test/index.html");
-        let url = Url::parse("https://other.test/data.json").unwrap();
-
-        assert!(!tab.may_read_fetch_response(&web_origin, &url, &[]));
-
-        let wildcard = vec![("Access-Control-Allow-Origin".to_string(), "*".to_string())];
-        assert!(tab.may_read_fetch_response(&web_origin, &url, &wildcard));
-
-        let matching = vec![(
-            "Access-Control-Allow-Origin".to_string(),
-            "https://example.test".to_string(),
-        )];
-        assert!(tab.may_read_fetch_response(&web_origin, &url, &matching));
-
-        let other = vec![(
-            "Access-Control-Allow-Origin".to_string(),
-            "https://other.test".to_string(),
-        )];
-        assert!(!tab.may_read_fetch_response(&web_origin, &url, &other));
-    }
-
-    #[test]
-    fn same_origin_fetch_is_readable_without_cors_header() {
-        let tab = Tab::default();
-        let web_origin = Origin::from_url_string("https://example.test/");
-        let url = Url::parse("https://example.test:443/api").unwrap();
-        assert!(tab.may_read_fetch_response(&web_origin, &url, &[]));
-    }
-
-    #[test]
-    fn internal_page_reads_any_response_without_cors() {
-        let tab = Tab::default();
-        let internal = Origin::internal();
-        let url = Url::parse("https://other.test/api").unwrap();
-        assert!(tab.may_read_fetch_response(&internal, &url, &[]));
-    }
-
-    #[test]
-    fn data_page_cannot_read_internal_scheme_responses() {
-        let tab = Tab::default();
-        let data_origin = Origin::from_url(&Url::parse("data:text/html,test").unwrap());
-        let resource_url = Url::parse("resource:///devtools/index.html").unwrap();
-        assert!(!tab.may_read_fetch_response(&data_origin, &resource_url, &[]));
-        let file_url = Url::parse("file:///etc/passwd").unwrap();
-        assert!(!tab.may_read_fetch_response(&data_origin, &file_url, &[]));
-    }
-
-    #[test]
-    fn opaque_origin_cannot_read_internal_scheme_responses() {
-        let tab = Tab::default();
-        let opaque = Origin::opaque();
-        let resource_url = Url::parse("resource:///devtools/index.html").unwrap();
-        assert!(!tab.may_read_fetch_response(&opaque, &resource_url, &[]));
-        let file_url = Url::parse("file:///etc/passwd").unwrap();
-        assert!(!tab.may_read_fetch_response(&opaque, &file_url, &[]));
-    }
-
-    #[test]
-    fn web_page_reads_internal_scheme_responses_without_cors() {
-        // The resource loader refuses to serve internal schemes to web origins,
-        // so such responses never reach this check in practice.
-        let tab = Tab::default();
-        let web_origin = Origin::from_url_string("https://example.test/");
-        let url = Url::parse("data:text/plain,hello").unwrap();
-        assert!(tab.may_read_fetch_response(&web_origin, &url, &[]));
-    }
-
-    #[test]
-    fn headers_allow_cors_requires_exact_origin_value() {
-        let initiator = Origin::from_url_string("https://example.test/");
-        assert!(headers_allow_cors(
-            &[("Access-Control-Allow-Origin".to_string(), "*".to_string())],
-            &initiator
-        ));
-        assert!(headers_allow_cors(
-            &[(
-                "ACCEss-cOntRoL-aLLow-orIgIn".to_string(),
-                "https://example.test".to_string()
-            )],
-            &initiator
-        ));
-        assert!(!headers_allow_cors(
-            &[(
-                "Access-Control-Allow-Origin".to_string(),
-                "https://other.test".to_string()
-            )],
-            &initiator
-        ));
-    }
 }

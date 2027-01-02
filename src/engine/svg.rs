@@ -18,41 +18,89 @@
 //! segments, expanded into cubic Béziers), `<rect>`, `<circle>`, `<ellipse>`,
 //! container `<g>`/`<a>`/`<symbol>` with composed `transform`/`opacity`
 //! attributes, `fill-rule`, and `opacity`/`fill-opacity` (approximated as a
-//! per-shape alpha multiplier). `<use>`/`<clipPath>`/gradients, strokes, and
-//! text are out of scope.
+//! per-shape alpha multiplier). Inline SVG also supports basic `<textPath>`
+//! fill text. Standalone rasterization still omits text. `<use>`/`<clipPath>`/
+//! gradients and strokes remain outside the standalone rasterizer's scope.
 
 mod rasterize;
 
-pub use rasterize::{RasterResult, rasterize_from_bytes};
+pub use rasterize::{RasterResult, rasterize_from_bytes, rasterize_many, svg_to_draw_commands};
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::sync::{Mutex, OnceLock};
+
+use lru::LruCache;
 
 use crate::engine::css::values::CssValue;
 use crate::engine::layouter::css_resolver::resolve_inline_value;
 use crate::engine::layouter::dom_snapshot::{DomSnapshot, NodeId};
 use crate::engine::layouter::resolve_css_color;
 use crate::engine::layouter::types::{
-    Color, ColorScheme, ColorStop, Gradient, GradientKind, GradientSpread,
+    Color, ColorScheme, ColorStop, FontStyle, FontWeight, Gradient, GradientKind, GradientSpread,
+    LineHeight, TextAlign, TextFlowStyle, TextStyle, VerticalAlign, WhiteSpace,
 };
-use crate::engine::renderer_model::Path;
 use crate::engine::renderer_model::{
-    AffineTransform, Brush, DrawCommand, FillRule, Paint, StrokeCap, StrokeJoin, ellipse_path,
-    line_path, polygon_path, polyline_path, rect_path, rounded_rect_path, stroke_path,
-    transform_path,
+    AffineTransform, Brush, DrawCommand, FillRule, StrokeCap, StrokeJoin, ellipse_path, line_path,
+    polygon_path, polyline_path, rect_path, rounded_rect_path, stroke_path, transform_path,
 };
+use crate::engine::renderer_model::{Paint, Path, TextPathAnchor};
+use crate::separated_css_values_pat;
 
 /// An `SVG viewBox` rectangle: `(min-x, min-y, width, height)`.
 pub type ViewBox = (f32, f32, f32, f32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgAlign {
+    Min,
+    Mid,
+    Max,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgScaleMode {
+    Meet,
+    Slice,
+    None,
+}
+
+/// SVG's `preserveAspectRatio` viewport fitting policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SvgPreserveAspectRatio {
+    pub x: SvgAlign,
+    pub y: SvgAlign,
+    pub scale: SvgScaleMode,
+}
+
+impl Default for SvgPreserveAspectRatio {
+    fn default() -> Self {
+        Self {
+            x: SvgAlign::Mid,
+            y: SvgAlign::Mid,
+            scale: SvgScaleMode::Meet,
+        }
+    }
+}
+
 /// A single shape inside an inline SVG: a viewBox-space path, its paint
 /// (solid color or gradient), and the fill rule (default nonzero). `stroke`
-/// is `None` when the shape has no stroke.
+/// is `None` when the shape has no stroke. `clip_path` optionally references a
+/// clip path that masks this shape.
 #[derive(Debug, Clone)]
 pub struct SvgShape {
     pub path: Path,
     pub fill: Brush,
     pub rule: FillRule,
     pub stroke: Option<SvgStroke>,
+    pub clip_path: Option<ClipPath>,
+}
+
+/// A clipping path: a viewBox-space path plus its fill rule, used to mask
+/// shapes that reference it via `clip-path="url(#id)"`.
+#[derive(Debug, Clone)]
+pub struct ClipPath {
+    pub path: Path,
+    pub rule: FillRule,
 }
 
 /// A resolved SVG stroke: paint color plus the geometry parameters that
@@ -104,7 +152,22 @@ impl SvgStroke {
 #[derive(Debug, Clone)]
 pub struct SvgContent {
     pub view_box: ViewBox,
+    pub preserve_aspect_ratio: SvgPreserveAspectRatio,
     pub shapes: Vec<SvgShape>,
+    pub text_paths: Vec<SvgTextPath>,
+}
+
+/// Text content laid out along an SVG `<textPath>`.
+#[derive(Debug, Clone)]
+pub struct SvgTextPath {
+    pub path: Path,
+    pub text_transform: AffineTransform,
+    pub text: String,
+    pub start_offset: f32,
+    pub anchor: TextPathAnchor,
+    pub style: TextStyle,
+    pub flow_style: TextFlowStyle,
+    pub paint: Paint,
 }
 
 /// Translates an SVG path `d` string into a [`Path`].
@@ -365,9 +428,15 @@ fn append_arc(
                 sin_phi * px + cos_phi * py + cy,
             )
         };
+        // The last segment ends exactly at `to` to avoid a gap from floating
+        // point drift in the trigonometric end-point computation.
+        let (p3x, p3y) = if i + 1 == segments {
+            to
+        } else {
+            world((rx * cos_b, ry * sin_b))
+        };
         let (p1x, p1y) = world((rx * (cos_a - k * sin_a), ry * (sin_a + k * cos_a)));
         let (p2x, p2y) = world((rx * (cos_b + k * sin_b), ry * (sin_b - k * cos_b)));
-        let (p3x, p3y) = world((rx * cos_b, ry * sin_b));
         path.cubic_to((p1x, p1y), (p2x, p2y), (p3x, p3y));
     }
 }
@@ -384,6 +453,53 @@ pub fn parse_view_box(value: &str) -> ViewBox {
         nums.next().unwrap_or(0.0),
         nums.next().unwrap_or(0.0),
     )
+}
+
+pub fn parse_preserve_aspect_ratio(value: &str) -> SvgPreserveAspectRatio {
+    let mut words = value.split_ascii_whitespace();
+    let Some(mut align) = words.next() else {
+        return SvgPreserveAspectRatio::default();
+    };
+    if align.eq_ignore_ascii_case("defer") {
+        let Some(next) = words.next() else {
+            return SvgPreserveAspectRatio::default();
+        };
+        align = next;
+    }
+    if align.eq_ignore_ascii_case("none") {
+        return SvgPreserveAspectRatio {
+            scale: SvgScaleMode::None,
+            ..SvgPreserveAspectRatio::default()
+        };
+    }
+
+    let (x, y) = if let Some(rest) = align.strip_prefix('x') {
+        if let Some((x, y)) = rest.split_once('Y') {
+            let x = match x {
+                "Min" => SvgAlign::Min,
+                "Mid" => SvgAlign::Mid,
+                "Max" => SvgAlign::Max,
+                _ => return SvgPreserveAspectRatio::default(),
+            };
+            let y = match y {
+                "Min" => SvgAlign::Min,
+                "Mid" => SvgAlign::Mid,
+                "Max" => SvgAlign::Max,
+                _ => return SvgPreserveAspectRatio::default(),
+            };
+            (x, y)
+        } else {
+            return SvgPreserveAspectRatio::default();
+        }
+    } else {
+        return SvgPreserveAspectRatio::default();
+    };
+    let scale = match words.next() {
+        Some("slice") => SvgScaleMode::Slice,
+        Some("meet") | None => SvgScaleMode::Meet,
+        Some(_) => return SvgPreserveAspectRatio::default(),
+    };
+    SvgPreserveAspectRatio { x, y, scale }
 }
 
 /// Parses a `points` attribute into a vertex list, tolerating commas,
@@ -527,15 +643,19 @@ pub(crate) fn parse_svg_fill(
     current_color: Color,
 ) -> Option<Color> {
     let css = resolve_inline_value(value.trim())?;
-    match &css {
-        CssValue::Keyword(kw) if is_transparent_keyword(kw) => Some(Color(0, 0, 0, 0)),
-        CssValue::Keyword(kw) if kw.eq_ignore_ascii_case("currentColor") => Some(current_color),
-        CssValue::Keyword(kw) if kw.eq_ignore_ascii_case("inherit") => None,
+    match css.as_separated_slice() {
+        separated_css_values_pat![Keyword(kw)] if is_transparent_keyword(kw) => {
+            Some(Color(0, 0, 0, 0))
+        }
+        separated_css_values_pat![Keyword(kw)] if kw.eq_ignore_ascii_case("currentColor") => {
+            Some(current_color)
+        }
+        separated_css_values_pat![Keyword(kw)] if kw.eq_ignore_ascii_case("inherit") => None,
         // `url(...)` names a gradient paint server, never a solid color. Falling
         // through to the CSS pipeline would log a spurious error and return
         // `None` anyway, so short-circuit to keep the log clean.
-        CssValue::Function(name, _) if name.eq_ignore_ascii_case("url") => None,
-        _ => resolve_css_color("fill", &css, color_scheme),
+        separated_css_values_pat![Function(name, _)] if name.eq_ignore_ascii_case("url") => None,
+        _ => resolve_css_color("fill", css.try_as_single()?, color_scheme),
     }
 }
 
@@ -543,20 +663,30 @@ pub(crate) fn parse_svg_fill(
 /// `fill="url(#blinearGradient971)"`. Returns `None` for any other value.
 pub(crate) fn parse_svg_url(value: &str) -> Option<String> {
     let css = resolve_inline_value(value.trim())?;
-    let CssValue::Function(name, args) = &css else {
+    let separated_css_values_pat![Function(name, args)] = css.as_separated_slice() else {
         return None;
     };
     if !name.eq_ignore_ascii_case("url") {
         return None;
     }
     // The fragment is either an unquoted identifier or a quoted string.
-    let fragment = args.first()?.as_slice().iter().find_map(|arg| match arg {
+    let fragment = args.iter().find_map(|arg| match arg {
         CssValue::Keyword(kw) => Some(kw.to_string()),
         CssValue::String(s) => Some(s.clone()),
         _ => None,
     })?;
     let fragment = fragment.strip_prefix('#').unwrap_or(&fragment);
     (!fragment.is_empty()).then(|| fragment.to_owned())
+}
+
+/// Parses a `<use href="...">` reference, accepting both `#id` (bare hash) and
+/// `url(#id)` forms. Returns the referenced fragment id.
+pub(crate) fn parse_use_ref(value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Some(id) = value.strip_prefix('#') {
+        return (!id.is_empty()).then_some(id.to_owned());
+    }
+    parse_svg_url(value)
 }
 
 fn is_transparent_keyword(keyword: &str) -> bool {
@@ -612,7 +742,6 @@ pub(crate) fn resolve_shape_fill(
 
 /// Resolves the `fill-rule` presentation value (`attribute` first, then the
 /// `style` declaration), defaulting to nonzero winding.
-#[cfg(test)]
 pub(crate) fn resolve_fill_rule(el: &impl SvgElement) -> FillRule {
     match presentation_value(el, "fill-rule") {
         Some(value) if value.eq_ignore_ascii_case("evenodd") => FillRule::EvenOdd,
@@ -824,6 +953,64 @@ pub(crate) fn with_alpha(color: Color, alpha: f32) -> Color {
     Color(color.0, color.1, color.2, a)
 }
 
+/// Memoized inline SVG collections, keyed by SVG node id plus a content
+/// signature. Re-collecting an unchanged SVG returns the cached [`SvgContent`]
+/// without re-walking or re-parsing its subtree (differential update).
+static SVG_CONTENT_CACHE: OnceLock<Mutex<LruCache<NodeId, (u64, SvgContent)>>> = OnceLock::new();
+
+fn svg_content_cache() -> &'static Mutex<LruCache<NodeId, (u64, SvgContent)>> {
+    SVG_CONTENT_CACHE.get_or_init(|| Mutex::new(LruCache::new(NonZeroUsize::new(64).unwrap())))
+}
+
+// Number of times the real SVG collection work ran (cache misses). Test-only
+// instrumentation used to assert that unchanged SVGs are not re-collected.
+// Kept thread-local so parallel tests do not disturb each other's deltas.
+#[cfg(test)]
+thread_local! {
+    static COLLECT_SVG_MISSES: std::sync::atomic::AtomicU64 =
+        const { std::sync::atomic::AtomicU64::new(0) };
+}
+
+/// Hashes everything about the SVG subtree that affects its collected content:
+/// the `viewBox` and every descendant's tag name and attributes.
+fn svg_subtree_hash(snapshot: &DomSnapshot, svg_id: NodeId) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    fn hash_node(h: &mut u64, snapshot: &DomSnapshot, id: NodeId) {
+        let mut mix_byte = |b: u8| {
+            *h ^= b as u64;
+            *h = (*h).wrapping_mul(0x100000001b3);
+        };
+        let node = &snapshot.node(id).kind;
+        if let crate::engine::html::HtmlNodeType::Element {
+            tag_name,
+            attributes,
+            ..
+        } = node
+        {
+            for b in tag_name.bytes() {
+                mix_byte(b);
+            }
+            let len = attributes.len() as u32;
+            for b in len.to_le_bytes() {
+                mix_byte(b);
+            }
+            for attr in attributes {
+                for b in attr.name.bytes() {
+                    mix_byte(b);
+                }
+                for b in attr.value.bytes() {
+                    mix_byte(b);
+                }
+            }
+        }
+        for &child in snapshot.children(id) {
+            hash_node(h, snapshot, child);
+        }
+    }
+    hash_node(&mut h, snapshot, svg_id);
+    h
+}
+
 /// Collects the inline SVG content of an `<svg>` element: its `viewBox` and
 /// the solid-color shapes of its content, recursively.
 ///
@@ -840,32 +1027,366 @@ pub fn collect_svg(
     color_scheme: ColorScheme,
     text_color: Color,
 ) -> Option<SvgContent> {
-    let view_box = parse_view_box(snapshot.node(svg_id).kind.get_attr("viewBox")?);
-    if view_box.2 <= 0.0 || view_box.3 <= 0.0 {
-        return None;
+    let mut signature = svg_subtree_hash(snapshot, svg_id);
+    signature = signature
+        .wrapping_add(color_scheme as u64)
+        .wrapping_add(text_color.0 as u64)
+        .wrapping_add((text_color.1 as u64) << 8)
+        .wrapping_add((text_color.2 as u64) << 16)
+        .wrapping_add((text_color.3 as u64) << 24);
+    {
+        let mut cache = svg_content_cache().lock().unwrap();
+        if let Some((cached_sig, content)) = cache.get(&svg_id)
+            && *cached_sig == signature
+        {
+            return Some(content.clone());
+        }
     }
-    let mut gradients = HashMap::new();
-    for &child in snapshot.children(svg_id) {
-        collect_gradient_defs(snapshot, child, color_scheme, text_color, &mut gradients);
+    #[cfg(test)]
+    COLLECT_SVG_MISSES.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+
+    let content = {
+        // SVGs without a viewBox still paint in their viewport coordinate
+        // system. A zero-sized viewBox is the sentinel for the identity map.
+        let view_box = snapshot
+            .node(svg_id)
+            .kind
+            .get_attr("viewBox")
+            .map(parse_view_box)
+            .filter(|(x, y, width, height)| {
+                x.is_finite()
+                    && y.is_finite()
+                    && width.is_finite()
+                    && height.is_finite()
+                    && *width > 0.0
+                    && *height > 0.0
+            })
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let mut gradients = HashMap::new();
+        for &child in snapshot.children(svg_id) {
+            collect_gradient_defs(snapshot, child, color_scheme, text_color, &mut gradients);
+        }
+        let mut id_map = HashMap::new();
+        for &child in snapshot.children(svg_id) {
+            collect_id_map(snapshot, child, &mut id_map);
+        }
+        let mut clip_paths = HashMap::new();
+        for &child in snapshot.children(svg_id) {
+            collect_clip_path_defs(snapshot, child, &mut clip_paths);
+        }
+        let mut shapes = Vec::new();
+        let mut use_stack: Vec<NodeId> = Vec::new();
+        for &child in snapshot.children(svg_id) {
+            collect_content(
+                snapshot,
+                child,
+                &AffineTransform::identity(),
+                1.0,
+                color_scheme,
+                text_color,
+                PaintState::new(),
+                &gradients,
+                &id_map,
+                &clip_paths,
+                &mut use_stack,
+                &mut shapes,
+            );
+        }
+        let mut text_paths = Vec::new();
+        for &child in snapshot.children(svg_id) {
+            collect_text_paths(
+                snapshot,
+                svg_id,
+                child,
+                None,
+                color_scheme,
+                text_color,
+                &id_map,
+                &mut text_paths,
+            );
+        }
+        SvgContent {
+            view_box,
+            preserve_aspect_ratio: snapshot
+                .node(svg_id)
+                .kind
+                .get_attr("preserveAspectRatio")
+                .map(parse_preserve_aspect_ratio)
+                .unwrap_or_default(),
+            shapes,
+            text_paths,
+        }
+    };
+    svg_content_cache()
+        .lock()
+        .unwrap()
+        .put(svg_id, (signature, content.clone()));
+    Some(content)
+}
+
+fn collect_text_paths(
+    snapshot: &DomSnapshot,
+    svg_root: NodeId,
+    id: NodeId,
+    text_root: Option<NodeId>,
+    color_scheme: ColorScheme,
+    text_color: Color,
+    id_map: &HashMap<String, NodeId>,
+    out: &mut Vec<SvgTextPath>,
+) {
+    let el = &snapshot.node(id).kind;
+    let text_root = if el.tag_name() == Some("text") {
+        Some(id)
+    } else {
+        text_root
+    };
+
+    if el.tag_name() == Some("textPath")
+        && let Some(text_root) = text_root
+    {
+        'collect_text_path: {
+            let Some(reference) = el
+                .svg_attr("href")
+                .or_else(|| el.svg_attr("xlink:href"))
+                .and_then(parse_use_ref)
+            else {
+                break 'collect_text_path;
+            };
+            let Some(path_id) = id_map.get(&reference).copied() else {
+                break 'collect_text_path;
+            };
+            let Some(mut path) = element_shape(&snapshot.node(path_id).kind) else {
+                break 'collect_text_path;
+            };
+            let Some(path_transform) = transform_to_root(snapshot, svg_root, path_id) else {
+                break 'collect_text_path;
+            };
+            path = transform_path(&path, &path_transform);
+            let Some(points) = path.subpaths().into_iter().find(|points| points.len() >= 2) else {
+                break 'collect_text_path;
+            };
+            let path_length = points
+                .windows(2)
+                .map(|pair| (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1))
+                .sum::<f32>();
+            if path_length <= 0.0 {
+                break 'collect_text_path;
+            }
+
+            let text_element = &snapshot.node(text_root).kind;
+            let mut text = String::new();
+            collect_text_content(snapshot, id, &mut text);
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if text.is_empty() {
+                break 'collect_text_path;
+            }
+
+            let start_offset = el
+                .svg_attr("startOffset")
+                .or_else(|| text_element.svg_attr("startOffset"))
+                .map(|value| {
+                    let value = value.trim();
+                    value.strip_suffix('%').map_or_else(
+                        || parse_len(value).unwrap_or(0.0),
+                        |percent| parse_len(percent).unwrap_or(0.0) * path_length / 100.0,
+                    )
+                })
+                .unwrap_or(0.0);
+            let anchor = match presentation_value(text_element, "text-anchor")
+                .or_else(|| presentation_value(el, "text-anchor"))
+                .unwrap_or("start")
+            {
+                "middle" => TextPathAnchor::Middle,
+                "end" => TextPathAnchor::End,
+                _ => TextPathAnchor::Start,
+            };
+
+            let mut style = TextStyle::default();
+            style.font_style = match presentation_value(text_element, "font-style")
+                .or_else(|| presentation_value(el, "font-style"))
+            {
+                Some("italic") => FontStyle::Italic,
+                Some("oblique") => FontStyle::Oblique,
+                _ => FontStyle::Normal,
+            };
+            style.font_weight = presentation_value(text_element, "font-weight")
+                .or_else(|| presentation_value(el, "font-weight"))
+                .and_then(|value| match value.trim() {
+                    "normal" => Some(FontWeight::NORMAL),
+                    "bold" => Some(FontWeight::BOLD),
+                    value => value.parse::<u16>().ok().map(FontWeight),
+                })
+                .unwrap_or_default();
+            if let Some(families) = presentation_value(text_element, "font-family")
+                .or_else(|| presentation_value(el, "font-family"))
+            {
+                style.font_families = families
+                    .split(',')
+                    .map(|family| family.trim().trim_matches(['\'', '"']).to_owned())
+                    .filter(|family| !family.is_empty())
+                    .collect();
+            }
+            let font_size = presentation_value(text_element, "font-size")
+                .or_else(|| presentation_value(el, "font-size"))
+                .and_then(parse_len)
+                .unwrap_or(16.0)
+                .max(0.0);
+            let mut flow_style = TextFlowStyle::default();
+            flow_style.font_size = font_size;
+            flow_style.line_height = LineHeight::Px(font_size * 1.2);
+            flow_style.text_align = TextAlign::Left;
+            flow_style.vertical_align = VerticalAlign::Baseline;
+            flow_style.white_space = WhiteSpace::Nowrap;
+
+            let fill_value =
+                presentation_value(el, "fill").or_else(|| presentation_value(text_element, "fill"));
+            let Some(fill_color) = fill_value
+                .map(|value| parse_svg_fill(value, color_scheme, text_color))
+                .unwrap_or(Some(Color(0, 0, 0, 255)))
+            else {
+                break 'collect_text_path;
+            };
+            style.color = fill_color;
+            let opacity = numeric_presentation_value(text_element, "opacity")
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0)
+                * numeric_presentation_value(el, "opacity")
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0)
+                * numeric_presentation_value(text_element, "fill-opacity")
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0)
+                * numeric_presentation_value(el, "fill-opacity")
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
+            let text_transform =
+                transform_to_root(snapshot, svg_root, id).unwrap_or_else(AffineTransform::identity);
+            out.push(SvgTextPath {
+                path,
+                text_transform,
+                text,
+                start_offset,
+                anchor,
+                style,
+                flow_style,
+                paint: Paint {
+                    brush: Brush::Solid(fill_color),
+                    opacity,
+                },
+            });
+        }
     }
-    let mut shapes = Vec::new();
-    for &child in snapshot.children(svg_id) {
-        collect_content(
+
+    for &child in snapshot.children(id) {
+        collect_text_paths(
             snapshot,
+            svg_root,
             child,
-            &AffineTransform::identity(),
-            1.0,
+            text_root,
             color_scheme,
             text_color,
-            PaintState::new(),
-            &gradients,
-            &mut shapes,
+            id_map,
+            out,
         );
     }
-    if shapes.is_empty() {
-        return None;
+}
+
+fn collect_text_content(snapshot: &DomSnapshot, id: NodeId, out: &mut String) {
+    match &snapshot.node(id).kind {
+        crate::engine::html::HtmlNodeType::Text(text) => out.push_str(text),
+        _ => {
+            for &child in snapshot.children(id) {
+                collect_text_content(snapshot, child, out);
+            }
+        }
     }
-    Some(SvgContent { view_box, shapes })
+}
+
+fn transform_to_root(snapshot: &DomSnapshot, root: NodeId, id: NodeId) -> Option<AffineTransform> {
+    let mut chain = Vec::new();
+    let mut current = id;
+    while current != root {
+        chain.push(current);
+        current = snapshot.parent(current)?;
+    }
+    let mut transform = AffineTransform::identity();
+    for node in chain.into_iter().rev() {
+        if let Some(value) = snapshot.node(node).kind.get_attr("transform") {
+            let next = parse_transform(value).ok()?;
+            transform = transform.then(&next);
+        }
+    }
+    Some(transform)
+}
+
+/// Collects `<clipPath>` definitions under `root` into `out`, keyed by their
+/// `id` attribute. All shape descendants of a `<clipPath>` are combined into a
+/// single path (transformed by the clipPath element's `transform` attribute).
+fn collect_clip_path_defs(snapshot: &DomSnapshot, id: NodeId, out: &mut HashMap<String, ClipPath>) {
+    let el = &snapshot.node(id).kind;
+    if el.tag_name() == Some("clipPath")
+        && let Some(clip_id) = el.get_attr("id").filter(|id| !id.is_empty())
+    {
+        let mut path = Path::new();
+        let transform = match el.get_attr("transform") {
+            Some(value) => parse_transform(value).unwrap_or(AffineTransform::identity()),
+            None => AffineTransform::identity(),
+        };
+        let rule = resolve_fill_rule(el);
+        collect_clip_path_shapes(snapshot, id, &transform, &mut path);
+        if !path.commands().is_empty() {
+            out.entry(clip_id.to_owned())
+                .or_insert(ClipPath { path, rule });
+        }
+    }
+    for &child in snapshot.children(id) {
+        collect_clip_path_defs(snapshot, child, out);
+    }
+}
+
+/// Recursively collects all shape descendants under `id` into `path`, applying
+/// `transform` to each shape's geometry.
+fn collect_clip_path_shapes(
+    snapshot: &DomSnapshot,
+    id: NodeId,
+    transform: &AffineTransform,
+    path: &mut Path,
+) {
+    let el = &snapshot.node(id).kind;
+    if let Some(shape_path) = element_shape(el) {
+        let transformed = transform_path(&shape_path, transform);
+        // Append the transformed subpaths into the combined path.
+        for subpath in transformed.subpaths() {
+            if let Some(&first) = subpath.first() {
+                path.move_to(first.0, first.1);
+                for &(x, y) in &subpath[1..] {
+                    path.line_to(x, y);
+                }
+                path.close();
+            }
+        }
+    }
+    for &child in snapshot.children(id) {
+        collect_clip_path_shapes(snapshot, child, transform, path);
+    }
+}
+
+/// Builds a map of `id` attribute values to node ids for all elements under
+/// `root`, so `<use href="#id">` can resolve its target.
+pub(crate) fn collect_id_map(
+    snapshot: &DomSnapshot,
+    id: NodeId,
+    out: &mut HashMap<String, NodeId>,
+) {
+    let el = &snapshot.node(id).kind;
+    if let Some(id_value) = el.get_attr("id")
+        && !id_value.is_empty()
+    {
+        out.entry(id_value.to_owned()).or_insert(id);
+    }
+    for &child in snapshot.children(id) {
+        collect_id_map(snapshot, child, out);
+    }
 }
 
 /// Collects the `<linearGradient>`/`<radialGradient>` definitions reachable
@@ -1030,6 +1551,9 @@ fn collect_content(
     text_color: Color,
     mut paint: PaintState,
     gradients: &HashMap<String, Gradient>,
+    id_map: &HashMap<String, NodeId>,
+    clip_paths: &HashMap<String, ClipPath>,
+    use_stack: &mut Vec<NodeId>,
     shapes: &mut Vec<SvgShape>,
 ) {
     let el = &snapshot.node(id).kind;
@@ -1056,8 +1580,44 @@ fn collect_content(
                     text_color,
                     paint.clone(),
                     gradients,
+                    id_map,
+                    clip_paths,
+                    use_stack,
                     shapes,
                 );
+            }
+        }
+        Some("use") => {
+            // `<use href="#id">` clones the referenced element's content at the
+            // use element's position, with x/y translating the content.
+            let href = el.svg_attr("href").or_else(|| el.svg_attr("xlink:href"));
+            let target_id = href
+                .and_then(parse_use_ref)
+                .and_then(|frag| id_map.get(&frag).copied());
+            if let Some(target) = target_id {
+                // Circular reference detection: bail out if the target is
+                // already being expanded by an ancestor `<use>`.
+                if !use_stack.contains(&target) {
+                    let x = el.svg_attr("x").and_then(parse_len).unwrap_or(0.0);
+                    let y = el.svg_attr("y").and_then(parse_len).unwrap_or(0.0);
+                    let use_transform = eff.then(&AffineTransform::translate(x, y));
+                    use_stack.push(target);
+                    collect_content(
+                        snapshot,
+                        target,
+                        &use_transform,
+                        opacity,
+                        color_scheme,
+                        text_color,
+                        paint.clone(),
+                        gradients,
+                        id_map,
+                        clip_paths,
+                        use_stack,
+                        shapes,
+                    );
+                    use_stack.pop();
+                }
             }
         }
         Some("path" | "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "line") => {
@@ -1084,11 +1644,16 @@ fn collect_content(
                 }
                 stroke
             });
+            let clip_path = el
+                .svg_attr("clip-path")
+                .and_then(parse_use_ref)
+                .and_then(|frag| clip_paths.get(&frag).cloned());
             shapes.push(SvgShape {
                 path,
                 fill,
                 rule: paint.rule,
                 stroke,
+                clip_path,
             });
         }
         _ => {}
@@ -1184,18 +1749,44 @@ fn element_shape(el: &impl SvgElement) -> Option<Path> {
 /// `xMidYMid meet` (the SVG default: fit the whole box inside the viewport,
 /// centered). Without a usable `viewBox`, coordinates map 1:1.
 pub fn viewbox_meet_transform(view_box: ViewBox, vw: f32, vh: f32) -> AffineTransform {
+    viewbox_transform(view_box, vw, vh, SvgPreserveAspectRatio::default())
+}
+
+pub fn viewbox_transform(
+    view_box: ViewBox,
+    vw: f32,
+    vh: f32,
+    preserve: SvgPreserveAspectRatio,
+) -> AffineTransform {
     let (vx, vy, vbw, vbh) = view_box;
     if vbw <= 0.0 || vbh <= 0.0 {
         return AffineTransform::identity();
     }
-    let scale = (vw / vbw).min(vh / vbh);
-    let tx = (vw - vbw * scale) * 0.5;
-    let ty = (vh - vbh * scale) * 0.5;
+    let sx = vw / vbw;
+    let sy = vh / vbh;
+    let (sx, sy) = match preserve.scale {
+        SvgScaleMode::None => (sx, sy),
+        SvgScaleMode::Meet => {
+            let scale = sx.min(sy);
+            (scale, scale)
+        }
+        SvgScaleMode::Slice => {
+            let scale = sx.max(sy);
+            (scale, scale)
+        }
+    };
+    let align_factor = |align| match align {
+        SvgAlign::Min => 0.0,
+        SvgAlign::Mid => 0.5,
+        SvgAlign::Max => 1.0,
+    };
+    let tx = (vw - vbw * sx) * align_factor(preserve.x);
+    let ty = (vh - vbh * sy) * align_factor(preserve.y);
     AffineTransform {
-        m11: scale,
-        m22: scale,
-        dx: tx - vx * scale,
-        dy: ty - vy * scale,
+        m11: sx,
+        m22: sy,
+        dx: tx - vx * sx,
+        dy: ty - vy * sy,
         ..AffineTransform::identity()
     }
 }
@@ -1217,16 +1808,46 @@ pub fn emit_commands(
     shapes: &[SvgShape],
     opacity: f32,
 ) {
+    emit_commands_with_aspect_ratio(
+        cmd_buf,
+        content_box,
+        is_inline,
+        view_box,
+        SvgPreserveAspectRatio::default(),
+        shapes,
+        opacity,
+    );
+}
+
+pub fn emit_commands_with_aspect_ratio(
+    cmd_buf: &mut Vec<DrawCommand>,
+    content_box: (f32, f32, f32, f32),
+    is_inline: bool,
+    view_box: ViewBox,
+    preserve: SvgPreserveAspectRatio,
+    shapes: &[SvgShape],
+    opacity: f32,
+) {
     let (cx, cy, cw, ch) = content_box;
     if cw <= 0.0 || ch <= 0.0 {
         return;
     }
     let (ox, oy) = if is_inline { (cx, cy) } else { (0.0, 0.0) };
-    let mut transform = viewbox_meet_transform(view_box, cw, ch);
+    cmd_buf.push(DrawCommand::PushClip {
+        path: rect_path(ox, oy, cw, ch),
+        rule: FillRule::NonZero,
+    });
+    let mut transform = viewbox_transform(view_box, cw, ch, preserve);
     transform.dx += ox;
     transform.dy += oy;
     cmd_buf.push(DrawCommand::PushTransform { transform });
     for shape in shapes {
+        if let Some(clip) = &shape.clip_path {
+            cmd_buf.push(DrawCommand::PushClip {
+                path: clip.path.clone(),
+                rule: clip.rule,
+            });
+        }
         cmd_buf.push(DrawCommand::Fill {
             path: shape.path.clone(),
             paint: Paint {
@@ -1249,8 +1870,58 @@ pub fn emit_commands(
                 rule: FillRule::NonZero,
             });
         }
+        if shape.clip_path.is_some() {
+            cmd_buf.push(DrawCommand::PopClip);
+        }
     }
     cmd_buf.push(DrawCommand::PopTransform);
+    cmd_buf.push(DrawCommand::PopClip);
+}
+
+/// Emits the shaped textPath commands after regular SVG geometry so text keeps
+/// the element's document paint order.
+pub fn emit_text_path_commands(
+    cmd_buf: &mut Vec<DrawCommand>,
+    content_box: (f32, f32, f32, f32),
+    is_inline: bool,
+    view_box: ViewBox,
+    preserve: SvgPreserveAspectRatio,
+    text_paths: &[SvgTextPath],
+    opacity: f32,
+) {
+    let (cx, cy, cw, ch) = content_box;
+    if cw <= 0.0 || ch <= 0.0 || text_paths.is_empty() {
+        return;
+    }
+    let (ox, oy) = if is_inline { (cx, cy) } else { (0.0, 0.0) };
+    cmd_buf.push(DrawCommand::PushClip {
+        path: rect_path(ox, oy, cw, ch),
+        rule: FillRule::NonZero,
+    });
+    let mut transform = viewbox_transform(view_box, cw, ch, preserve);
+    transform.dx += ox;
+    transform.dy += oy;
+    cmd_buf.push(DrawCommand::PushTransform { transform });
+    for text_path in text_paths {
+        cmd_buf.push(DrawCommand::PushTransform {
+            transform: text_path.text_transform,
+        });
+        cmd_buf.push(DrawCommand::DrawTextPath {
+            path: text_path.path.clone(),
+            start_offset: text_path.start_offset,
+            anchor: text_path.anchor,
+            text: text_path.text.as_str().into(),
+            style: text_path.style.clone(),
+            flow_style: text_path.flow_style,
+            paint: Paint {
+                brush: text_path.paint.brush.clone(),
+                opacity: text_path.paint.opacity * opacity,
+            },
+        });
+        cmd_buf.push(DrawCommand::PopTransform);
+    }
+    cmd_buf.push(DrawCommand::PopTransform);
+    cmd_buf.push(DrawCommand::PopClip);
 }
 
 /// SVG path number lexer: reads sign-separated floats per the path `d`
@@ -1367,7 +2038,6 @@ impl SvgNum {
 mod tests {
     use super::*;
     use crate::engine::html::HtmlNodeType;
-    use crate::engine::html::tokenizer::Attribute;
     use crate::engine::layouter::dom_snapshot::DomSnapshot;
     use crate::engine::renderer_model::PathCommand;
     use crate::engine::tree::TreeNode;
@@ -1378,10 +2048,12 @@ mod tests {
             tag_name: tag.to_string(),
             attributes: attrs
                 .iter()
-                .map(|(name, value)| Attribute {
-                    name: name.to_string(),
-                    value: value.to_string(),
-                })
+                .map(
+                    |(name, value)| crate::engine::html::parser::OwnedAttribute {
+                        name: name.to_string(),
+                        value: value.to_string(),
+                    },
+                )
                 .collect(),
         }
     }
@@ -1860,6 +2532,7 @@ mod tests {
             fill: Brush::Solid(Color(255, 0, 0, 255)),
             rule: FillRule::EvenOdd,
             stroke: None,
+            clip_path: None,
         };
         let mut buf = Vec::new();
         emit_commands(
@@ -1870,18 +2543,21 @@ mod tests {
             std::slice::from_ref(&shape),
             0.5,
         );
-        assert_eq!(buf.len(), 3);
-        let DrawCommand::PushTransform { transform } = &buf[0] else {
+        // The viewport clip wraps the transform, the fill, and the pops.
+        assert_eq!(buf.len(), 5);
+        assert!(matches!(&buf[0], DrawCommand::PushClip { .. }));
+        let DrawCommand::PushTransform { transform } = &buf[1] else {
             panic!("expected transform");
         };
         assert!((transform.m11 - 1.0).abs() < 1e-6);
         assert!((transform.dx - 5.0).abs() < 1e-6);
-        let DrawCommand::Fill { paint, rule, .. } = &buf[1] else {
+        let DrawCommand::Fill { paint, rule, .. } = &buf[2] else {
             panic!("expected fill");
         };
         assert!(matches!(*rule, FillRule::EvenOdd));
         assert!((paint.opacity - 0.5).abs() < 1e-6);
-        assert!(matches!(&buf[2], DrawCommand::PopTransform));
+        assert!(matches!(&buf[3], DrawCommand::PopTransform));
+        assert!(matches!(&buf[4], DrawCommand::PopClip));
     }
 
     #[test]
@@ -1891,6 +2567,7 @@ mod tests {
             fill: Brush::Solid(Color(255, 0, 0, 255)),
             rule: FillRule::NonZero,
             stroke: None,
+            clip_path: None,
         };
         let mut buf = Vec::new();
         emit_commands(
@@ -1901,11 +2578,15 @@ mod tests {
             std::slice::from_ref(&shape),
             1.0,
         );
-        let DrawCommand::PushTransform { transform } = &buf[0] else {
+        assert_eq!(buf.len(), 5);
+        assert!(matches!(&buf[0], DrawCommand::PushClip { .. }));
+        let DrawCommand::PushTransform { transform } = &buf[1] else {
             panic!("expected transform");
         };
         assert!((transform.dx - 30.0).abs() < 1e-6);
         assert!((transform.dy - 40.0).abs() < 1e-6);
+        assert!(matches!(&buf[3], DrawCommand::PopTransform));
+        assert!(matches!(&buf[4], DrawCommand::PopClip));
     }
 
     #[test]
@@ -1915,6 +2596,7 @@ mod tests {
             fill: Brush::Solid(Color(255, 0, 0, 255)),
             rule: FillRule::NonZero,
             stroke: None,
+            clip_path: None,
         };
         let mut buf = Vec::new();
         emit_commands(
@@ -1964,14 +2646,20 @@ mod tests {
     }
 
     #[test]
-    fn collect_svg_returns_none_without_usable_viewbox_or_paths() {
+    fn collect_svg_defaults_missing_viewbox_and_allows_empty_shapes() {
         let no_viewbox = TreeNode::new(element("svg", &[]));
         let (snapshot, _) = DomSnapshot::from_tree(&no_viewbox);
-        assert!(collect_svg(&snapshot, 0, ColorScheme::Light, Color::default()).is_none());
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+            .expect("viewBox-less SVG uses the identity map");
+        assert_eq!(content.view_box, (0.0, 0.0, 0.0, 0.0));
+        assert!(content.shapes.is_empty());
 
         let empty = TreeNode::new(element("svg", &[("viewBox", "0 0 10 10")]));
         let (snapshot, _) = DomSnapshot::from_tree(&empty);
-        assert!(collect_svg(&snapshot, 0, ColorScheme::Light, Color::default()).is_none());
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+            .expect("SVG without shapes is still collected");
+        assert_eq!(content.view_box, (0.0, 0.0, 10.0, 10.0));
+        assert!(content.shapes.is_empty());
     }
 
     #[test]
@@ -2150,6 +2838,7 @@ mod tests {
                 dash: None,
                 dash_offset: 0.0,
             }),
+            clip_path: None,
         };
         let mut buf = Vec::new();
         emit_commands(
@@ -2160,11 +2849,13 @@ mod tests {
             std::slice::from_ref(&shape),
             1.0,
         );
-        // Push + shape fill + stroke fill + pop.
-        assert_eq!(buf.len(), 4);
+        // Viewport clip + push + shape fill + stroke fill + pops.
+        assert_eq!(buf.len(), 6);
+        assert!(matches!(&buf[0], DrawCommand::PushClip { .. }));
+        assert!(matches!(&buf[1], DrawCommand::PushTransform { .. }));
         let DrawCommand::Fill {
             paint: fill_paint, ..
-        } = &buf[1]
+        } = &buf[2]
         else {
             panic!("expected shape fill");
         };
@@ -2177,7 +2868,7 @@ mod tests {
             path: stroke_path,
             paint,
             rule,
-        } = &buf[2]
+        } = &buf[3]
         else {
             panic!("expected stroke fill");
         };
@@ -2193,6 +2884,8 @@ mod tests {
         assert!((bb.height - 2.0).abs() < 1e-3);
         assert!((bb.x - 0.0).abs() < 1e-3);
         assert!((bb.width - 10.0).abs() < 1e-3);
+        assert!(matches!(&buf[4], DrawCommand::PopTransform));
+        assert!(matches!(&buf[5], DrawCommand::PopClip));
     }
 
     #[test]
@@ -2210,6 +2903,7 @@ mod tests {
     fn rasterize_commands(commands: &[DrawCommand], width: u32, height: u32) -> Vec<u8> {
         let mut rgba = vec![0u8; width as usize * height as usize * 4];
         let mut stack = vec![AffineTransform::identity()];
+        let mut clip_stack: Vec<(Path, FillRule)> = Vec::new();
         for command in commands {
             match command {
                 DrawCommand::PushTransform { transform } => {
@@ -2219,12 +2913,41 @@ mod tests {
                 DrawCommand::PopTransform => {
                     stack.pop();
                 }
+                DrawCommand::PushClip { path, rule } => {
+                    clip_stack.push((path.clone(), *rule));
+                }
+                DrawCommand::PopClip => {
+                    clip_stack.pop();
+                }
                 DrawCommand::Fill { path, paint, rule } => {
                     let Brush::Solid(color) = &paint.brush else {
                         continue;
                     };
                     let fill = with_alpha(*color, paint.opacity);
                     let transformed = transform_path(path, stack.last().unwrap());
+                    let clip_mask = if !clip_stack.is_empty() {
+                        let mut combined = vec![255u8; (width as usize) * (height as usize) * 4];
+                        for (clip_path, clip_rule) in &clip_stack {
+                            let mut tmp = vec![0u8; (width as usize) * (height as usize) * 4];
+                            let clip_transformed = transform_path(clip_path, stack.last().unwrap());
+                            super::rasterize::fill_path_into(
+                                &mut tmp,
+                                width,
+                                height,
+                                &clip_transformed,
+                                Color(255, 255, 255, 255),
+                                *clip_rule,
+                                None,
+                            );
+                            // Intersect: combined alpha *= tmp alpha.
+                            for i in (3..combined.len()).step_by(4) {
+                                combined[i] = ((combined[i] as u16 * tmp[i] as u16) / 255) as u8;
+                            }
+                        }
+                        Some(combined)
+                    } else {
+                        None
+                    };
                     super::rasterize::fill_path_into(
                         &mut rgba,
                         width,
@@ -2232,6 +2955,7 @@ mod tests {
                         &transformed,
                         fill,
                         *rule,
+                        clip_mask.as_deref(),
                     );
                 }
                 _ => {}
@@ -2503,6 +3227,7 @@ mod tests {
                 dash: None,
                 dash_offset: 0.0,
             }),
+            clip_path: None,
         };
         let mut buf = Vec::new();
         emit_commands(
@@ -2513,18 +3238,22 @@ mod tests {
             std::slice::from_ref(&shape),
             1.0,
         );
-        let DrawCommand::Fill { paint, .. } = &buf[1] else {
+        assert!(matches!(&buf[0], DrawCommand::PushClip { .. }));
+        assert!(matches!(&buf[1], DrawCommand::PushTransform { .. }));
+        let DrawCommand::Fill { paint, .. } = &buf[2] else {
             panic!("expected fill");
         };
         assert!(matches!(paint.brush, Brush::Gradient(_)));
         let DrawCommand::Fill {
             paint: stroke_paint,
             ..
-        } = &buf[2]
+        } = &buf[3]
         else {
             panic!("expected stroke fill");
         };
         assert!(matches!(stroke_paint.brush, Brush::Gradient(_)));
+        assert!(matches!(&buf[4], DrawCommand::PopTransform));
+        assert!(matches!(&buf[5], DrawCommand::PopClip));
     }
 
     #[test]
@@ -2648,5 +3377,442 @@ mod tests {
             inline_pixels.chunks(4).any(|p| p[3] != 0),
             "expected non-transparent pixels"
         );
+    }
+
+    /// Converts a parsed [`XmlElement`] tree into an [`HtmlNodeType`] tree so
+    /// the inline SVG pipeline can process real SVG documents.
+    fn xml_to_html_tree(
+        node: &crate::engine::tree::NodeRef<crate::engine::html::xml::XmlElement>,
+    ) -> crate::engine::tree::NodeRef<crate::engine::html::HtmlNodeType> {
+        let el = node.borrow();
+        let html_value = crate::engine::html::HtmlNodeType::Element {
+            tag_name: el.value.name.clone(),
+            attributes: el
+                .value
+                .attributes
+                .iter()
+                .map(
+                    |(name, value)| crate::engine::html::parser::OwnedAttribute {
+                        name: name.clone(),
+                        value: value.clone(),
+                    },
+                )
+                .collect(),
+        };
+        let html_node = TreeNode::new(html_value);
+        for child in el.children() {
+            TreeNode::add_child(&html_node, xml_to_html_tree(child));
+        }
+        html_node
+    }
+
+    /// Real-world icon SVGs must rasterize identically through the inline
+    /// (`collect_svg` → `emit_commands`) and standalone (`rasterize_from_bytes`)
+    /// pipelines.
+    #[test]
+    fn icon_svg_inline_matches_standalone() {
+        fn run_icon_test(file_path: &str, target_size: (u32, u32)) {
+            let svg_bytes = std::fs::read(file_path).expect("read icon svg");
+            let markup = std::str::from_utf8(&svg_bytes).expect("valid UTF-8");
+
+            // Standalone rasterization.
+            let standalone = super::rasterize::rasterize(markup, Some(target_size))
+                .expect("rasterizes standalone");
+
+            // Inline pipeline: parse XML → HtmlNodeType tree → DomSnapshot →
+            // collect_svg → emit_commands → software fill.
+            let tree = crate::engine::html::xml::parse(markup).expect("parses SVG XML");
+            let root = tree.root.borrow();
+            assert_eq!(root.value.name, "svg");
+            let html_root = xml_to_html_tree(&tree.root);
+            let (snapshot, _refs) = DomSnapshot::from_tree(&html_root);
+
+            let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+                .expect("collects inline SVG");
+            let mut commands = Vec::new();
+            emit_commands(
+                &mut commands,
+                (0.0, 0.0, target_size.0 as f32, target_size.1 as f32),
+                false,
+                content.view_box,
+                &content.shapes,
+                1.0,
+            );
+            let inline_pixels = rasterize_commands(&commands, target_size.0, target_size.1);
+
+            assert_eq!(
+                inline_pixels, standalone.rgba,
+                "inline and standalone SVG rasterization differ for {file_path}"
+            );
+            assert!(
+                inline_pixels.chunks(4).any(|p| p[3] != 0),
+                "expected non-transparent pixels for {file_path}"
+            );
+        }
+
+        run_icon_test("resource/icons/audio_play.svg", (256, 256));
+        run_icon_test("resource/icons/audio_stop.svg", (256, 256));
+        run_icon_test("resource/icon.svg", (512, 512));
+    }
+
+    /// Truncated path data (a command letter with missing coordinates) must not
+    /// panic; the incomplete command is skipped defensively.
+    #[test]
+    fn path_from_d_truncated_command_does_not_panic() {
+        // `M` with no following coordinates: nothing to move to.
+        let path = path_from_d("M");
+        assert!(path.commands().is_empty());
+        // `L` with no coordinates: nothing to draw.
+        let path = path_from_d("M 0 0 L");
+        assert_eq!(path.subpaths(), vec![vec![(0.0, 0.0)]]);
+        // Truncated cubic: missing control/end points.
+        let path = path_from_d("M 0 0 C 10 10");
+        assert_eq!(path.subpaths(), vec![vec![(0.0, 0.0)]]);
+    }
+
+    /// An invalid `transform` attribute on a shape element must not crash; the
+    /// element inherits the parent's transform unchanged.
+    #[test]
+    fn collect_svg_invalid_transform_is_ignored() {
+        let svg = TreeNode::new(element("svg", &[("viewBox", "0 0 10 10")]));
+        let g = TreeNode::new(element("g", &[("transform", "not-a-valid-transform")]));
+        TreeNode::add_child(&svg, Rc::clone(&g));
+        TreeNode::add_child(
+            &g,
+            TreeNode::new(element(
+                "rect",
+                &[
+                    ("x", "0"),
+                    ("y", "0"),
+                    ("width", "5"),
+                    ("height", "5"),
+                    ("fill", "#ff0000"),
+                ],
+            )),
+        );
+
+        let (snapshot, _refs) = DomSnapshot::from_tree(&svg);
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default()).unwrap();
+        assert_eq!(content.shapes.len(), 1);
+        // Invalid transform is ignored: rect stays at (0,0)×(5,5).
+        let bb = content.shapes[0].path.bounding_box().unwrap();
+        assert!((bb.x - 0.0).abs() < 1e-6);
+        assert!((bb.y - 0.0).abs() < 1e-6);
+        assert!((bb.width - 5.0).abs() < 1e-6);
+        assert!((bb.height - 5.0).abs() < 1e-6);
+    }
+
+    /// A `<path>` without a `d` attribute produces no shape.
+    #[test]
+    fn element_shape_missing_d_attribute_returns_none() {
+        let el = element("path", &[("fill", "#ff0000")]);
+        assert!(crate::engine::svg::element_shape(&el).is_none());
+    }
+
+    /// Malformed SVG markup is rejected by the standalone rasterizer instead of
+    /// crashing or producing garbage pixels.
+    #[test]
+    fn rasterize_malformed_svg_returns_error() {
+        assert!(super::rasterize::rasterize("<svg><unclosed>", None).is_err());
+        assert!(super::rasterize::rasterize("<notsvg></notsvg>", None).is_err());
+        // Extremely large viewport is rejected, not allocated.
+        assert!(
+            super::rasterize::rasterize(r##"<svg width="1e300" height="10"></svg>"##, None)
+                .is_err()
+        );
+    }
+
+    /// `<use href="#id">` clones the referenced element's content at the use
+    /// element's position.
+    #[test]
+    fn collect_svg_use_element_references_target() {
+        let svg = TreeNode::new(element("svg", &[("viewBox", "0 0 10 10")]));
+        let defs = TreeNode::new(element("defs", &[]));
+        TreeNode::add_child(&svg, Rc::clone(&defs));
+        let rect = TreeNode::new(element(
+            "rect",
+            &[
+                ("id", "myRect"),
+                ("x", "1"),
+                ("y", "1"),
+                ("width", "3"),
+                ("height", "3"),
+                ("fill", "#ff0000"),
+            ],
+        ));
+        TreeNode::add_child(&defs, Rc::clone(&rect));
+        TreeNode::add_child(
+            &svg,
+            TreeNode::new(element(
+                "use",
+                &[("href", "#myRect"), ("x", "5"), ("y", "5")],
+            )),
+        );
+
+        let (snapshot, _refs) = DomSnapshot::from_tree(&svg);
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default()).unwrap();
+        assert_eq!(content.shapes.len(), 1);
+        // The rect is translated by x=5,y=5: from (1,1)×(3,3) to (6,6)×(3,3).
+        let bb = content.shapes[0].path.bounding_box().unwrap();
+        assert!((bb.x - 6.0).abs() < 1e-6);
+        assert!((bb.y - 6.0).abs() < 1e-6);
+        assert!((bb.width - 3.0).abs() < 1e-6);
+        assert!((bb.height - 3.0).abs() < 1e-6);
+        assert_eq!(content.shapes[0].fill, Brush::Solid(Color(255, 0, 0, 255)));
+    }
+
+    /// `<use>` referencing a `<g>` clones all of the group's children.
+    #[test]
+    fn collect_svg_use_element_references_group() {
+        let svg = TreeNode::new(element("svg", &[("viewBox", "0 0 20 10")]));
+        let defs = TreeNode::new(element("defs", &[]));
+        TreeNode::add_child(&svg, Rc::clone(&defs));
+        let g = TreeNode::new(element("g", &[("id", "myGroup")]));
+        TreeNode::add_child(
+            &g,
+            TreeNode::new(element(
+                "rect",
+                &[
+                    ("x", "0"),
+                    ("y", "0"),
+                    ("width", "2"),
+                    ("height", "2"),
+                    ("fill", "#ff0000"),
+                ],
+            )),
+        );
+        TreeNode::add_child(
+            &g,
+            TreeNode::new(element(
+                "circle",
+                &[("cx", "5"), ("cy", "5"), ("r", "2"), ("fill", "#00ff00")],
+            )),
+        );
+        TreeNode::add_child(&defs, Rc::clone(&g));
+        TreeNode::add_child(&svg, TreeNode::new(element("use", &[("href", "#myGroup")])));
+
+        let (snapshot, _refs) = DomSnapshot::from_tree(&svg);
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default()).unwrap();
+        assert_eq!(content.shapes.len(), 2);
+        assert_eq!(content.shapes[0].fill, Brush::Solid(Color(255, 0, 0, 255)));
+        assert_eq!(content.shapes[1].fill, Brush::Solid(Color(0, 255, 0, 255)));
+    }
+
+    /// Circular `<use>` references do not cause infinite recursion.
+    #[test]
+    fn collect_svg_use_circular_reference() {
+        let svg = TreeNode::new(element("svg", &[("viewBox", "0 0 10 10")]));
+        let use_a = TreeNode::new(element("use", &[("id", "a"), ("href", "#b")]));
+        let use_b = TreeNode::new(element("use", &[("id", "b"), ("href", "#a")]));
+        TreeNode::add_child(&svg, Rc::clone(&use_a));
+        TreeNode::add_child(&use_a, Rc::clone(&use_b));
+
+        let (snapshot, _refs) = DomSnapshot::from_tree(&svg);
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+            .expect("circular <use> terminates without infinite recursion");
+        // The cycle is skipped, so no shapes are produced.
+        assert!(content.shapes.is_empty());
+    }
+
+    /// `<use>` SVG rasterizes identically through inline and standalone pipelines.
+    #[test]
+    fn use_svg_inline_matches_standalone() {
+        let markup = r##"<svg width="20" height="10" viewBox="0 0 20 10">
+            <defs>
+                <rect id="r1" x="0" y="0" width="4" height="4" fill="#ff0000"/>
+                <circle id="c1" cx="8" cy="5" r="2" fill="#00ff00"/>
+            </defs>
+            <use href="#r1" x="2" y="2"/>
+            <use href="#c1" x="4" y="0"/>
+        </svg>"##;
+
+        // Standalone rasterization.
+        let standalone =
+            super::rasterize::rasterize(markup, Some((20, 10))).expect("rasterizes standalone");
+
+        // Inline pipeline.
+        let tree = crate::engine::html::xml::parse(markup).expect("parses SVG XML");
+        let html_root = xml_to_html_tree(&tree.root);
+        let (snapshot, _refs) = DomSnapshot::from_tree(&html_root);
+
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+            .expect("collects inline SVG");
+        let mut commands = Vec::new();
+        emit_commands(
+            &mut commands,
+            (0.0, 0.0, 20.0, 10.0),
+            false,
+            content.view_box,
+            &content.shapes,
+            1.0,
+        );
+        let inline_pixels = rasterize_commands(&commands, 20, 10);
+
+        assert_eq!(
+            inline_pixels, standalone.rgba,
+            "inline and standalone SVG rasterization differ for <use>"
+        );
+        assert!(
+            inline_pixels.chunks(4).any(|p| p[3] != 0),
+            "expected non-transparent pixels"
+        );
+    }
+
+    /// `<clipPath id="...">` collects its shape descendants into a clip path
+    /// that shapes can reference via `clip-path="url(#id)"`.
+    #[test]
+    fn collect_svg_clip_path() {
+        let svg = TreeNode::new(element("svg", &[("viewBox", "0 0 10 10")]));
+        let clip = TreeNode::new(element("clipPath", &[("id", "myClip")]));
+        TreeNode::add_child(
+            &clip,
+            TreeNode::new(element(
+                "rect",
+                &[("x", "2"), ("y", "2"), ("width", "4"), ("height", "4")],
+            )),
+        );
+        TreeNode::add_child(&svg, Rc::clone(&clip));
+        TreeNode::add_child(
+            &svg,
+            TreeNode::new(element(
+                "rect",
+                &[
+                    ("x", "0"),
+                    ("y", "0"),
+                    ("width", "10"),
+                    ("height", "10"),
+                    ("fill", "#ff0000"),
+                    ("clip-path", "#myClip"),
+                ],
+            )),
+        );
+
+        let (snapshot, _refs) = DomSnapshot::from_tree(&svg);
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default()).unwrap();
+        assert_eq!(content.shapes.len(), 1);
+        let shape = &content.shapes[0];
+        assert!(shape.clip_path.is_some());
+        let clip = shape.clip_path.as_ref().unwrap();
+        // The clip rect is (2,2)×(4,4).
+        let bb = clip.path.bounding_box().unwrap();
+        assert!((bb.x - 2.0).abs() < 1e-6);
+        assert!((bb.y - 2.0).abs() < 1e-6);
+        assert!((bb.width - 4.0).abs() < 1e-6);
+        assert!((bb.height - 4.0).abs() < 1e-6);
+    }
+
+    /// `<clipPath>` rasterizes identically through inline and standalone pipelines.
+    #[test]
+    fn clip_path_svg_inline_matches_standalone() {
+        let markup = r##"<svg width="10" height="10" viewBox="0 0 10 10">
+            <clipPath id="c1">
+                <rect x="2" y="2" width="4" height="4"/>
+            </clipPath>
+            <rect x="0" y="0" width="10" height="10" fill="#ff0000" clip-path="#c1"/>
+        </svg>"##;
+
+        let standalone =
+            super::rasterize::rasterize(markup, Some((10, 10))).expect("rasterizes standalone");
+
+        let tree = crate::engine::html::xml::parse(markup).expect("parses SVG XML");
+        let html_root = xml_to_html_tree(&tree.root);
+        let (snapshot, _refs) = DomSnapshot::from_tree(&html_root);
+
+        let content = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+            .expect("collects inline SVG");
+        let mut commands = Vec::new();
+        emit_commands(
+            &mut commands,
+            (0.0, 0.0, 10.0, 10.0),
+            false,
+            content.view_box,
+            &content.shapes,
+            1.0,
+        );
+        let inline_pixels = rasterize_commands(&commands, 10, 10);
+
+        assert_eq!(
+            inline_pixels, standalone.rgba,
+            "inline and standalone SVG rasterization differ for <clipPath>"
+        );
+    }
+
+    #[test]
+    fn collect_svg_memoizes_and_invalidates_on_content_change() {
+        let svg = TreeNode::new(element("svg", &[("viewBox", "0 0 4 4")]));
+        TreeNode::add_child(
+            &svg,
+            TreeNode::new(element(
+                "rect",
+                &[
+                    ("x", "0"),
+                    ("y", "0"),
+                    ("width", "4"),
+                    ("height", "4"),
+                    ("fill", "#ff0000"),
+                ],
+            )),
+        );
+        let (snapshot, _refs) = DomSnapshot::from_tree(&svg);
+
+        // Clear the global cache so parallel tests cannot pollute it.
+        svg_content_cache().lock().unwrap().clear();
+        // Reset the per-thread counter so parallel tests cannot pollute it.
+        COLLECT_SVG_MISSES.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
+        let first = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+            .expect("collects red svg");
+        let m1 = COLLECT_SVG_MISSES.with(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        let second = collect_svg(&snapshot, 0, ColorScheme::Light, Color::default())
+            .expect("collects red svg");
+        let m2 = COLLECT_SVG_MISSES.with(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Same content: second call hits the cache and is not re-collected.
+        assert_eq!(first.view_box, second.view_box);
+        assert_eq!(first.shapes.len(), second.shapes.len());
+        assert_eq!(first.shapes[0].fill, second.shapes[0].fill);
+        assert_eq!(m1, 1, "first call collects");
+        assert_eq!(m2, 1, "repeat call is a cache hit (no re-collection)");
+
+        // Different fill changes the content signature, so it re-collects.
+        let svg2 = TreeNode::new(element("svg", &[("viewBox", "0 0 4 4")]));
+        TreeNode::add_child(
+            &svg2,
+            TreeNode::new(element(
+                "rect",
+                &[
+                    ("x", "0"),
+                    ("y", "0"),
+                    ("width", "4"),
+                    ("height", "4"),
+                    ("fill", "#00ff00"),
+                ],
+            )),
+        );
+        let (snapshot2, _refs) = DomSnapshot::from_tree(&svg2);
+        svg_content_cache().lock().unwrap().clear();
+        COLLECT_SVG_MISSES.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
+        let m3 = COLLECT_SVG_MISSES.with(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        let changed = collect_svg(&snapshot2, 0, ColorScheme::Light, Color::default())
+            .expect("collects green svg");
+        let m4 = COLLECT_SVG_MISSES.with(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(m3, 0, "counter reset before changed-content collect");
+        assert_eq!(m4, 1, "changed content re-collects");
+        assert_ne!(first.shapes[0].fill, changed.shapes[0].fill);
+    }
+
+    #[test]
+    fn standalone_svg_draw_commands_match_software_rasterize() {
+        let svg = r##"<svg width="4" height="4" viewBox="0 0 4 4"><rect width="4" height="4" fill="#ff0000"/></svg>"##;
+        let commands = super::rasterize::svg_to_draw_commands(svg, Some((4, 4))).expect("converts");
+        // The stream is clipped to the viewport; the shape itself is a single Fill.
+        assert_eq!(commands.len(), 3);
+        assert!(matches!(&commands[0], DrawCommand::PushClip { .. }));
+        assert!(matches!(&commands[1], DrawCommand::Fill { .. }));
+        assert!(matches!(&commands[2], DrawCommand::PopClip));
+        let command_pixels = rasterize_commands(&commands, 4, 4);
+        let software = super::rasterize::rasterize(svg, Some((4, 4))).expect("rasterizes");
+        assert_eq!((software.width, software.height), (4, 4));
+        // GPU-path commands must produce identical pixels to software rasterization.
+        assert_eq!(command_pixels, software.rgba);
     }
 }

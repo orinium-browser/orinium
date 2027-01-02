@@ -55,6 +55,16 @@ You can run Orinium using Cargo.
 cargo run
 ```
 
+### Usage
+
+Give a URL and run the command as shown below.
+
+```bash
+cargo run [URL]
+```
+
+If you leave the argument empty, the URL is set to [`resource:///test/test.html`](./resource/test/test.html) and loaded.
+
 ### Development test harness
 
 A development test harness is available at `examples/tests.rs`.
@@ -65,9 +75,26 @@ cargo run --example tests help
 
 # Parse DOM from a URL
 cargo run --example tests parse_dom https://example.com
+```
 
-# Full rendering pipeline with a window
-cargo run --example tests simple_render https://example.com
+### Security audit
+
+Run `cargo security-audit` from the repository root to check the browser lockfile against [RustSec](https://rustsec.org/), run regression tests, and load local test pages in headless Orinium. The first run needs network access to build the tool and cache the advisory database.
+
+Use `cargo security-audit --dynamic-only` to check what page scripts can read through Fetch and XMLHttpRequest over loopback HTTP. `--browser-only` includes these scenarios and the regression tests. Use `--dependencies-only` to check the lockfile, `--offline` for cached data, and `--json` for machine-readable output. The CLI exits with `0` on success, `1` on vulnerabilities or test failures, and `2` on incomplete checks or invalid arguments.
+
+### GitHub and X document checks
+
+Run `cargo test --locked --test site_document_test -- --ignored --nocapture` to fetch and parse the public GitHub pull request list and X home page. These optional checks do not sign in or execute scripts. The dynamic audit uses a local fixture for form submission, session cookies, and loading a JSON feed.
+
+### Web Platform Tests
+
+The WPT runner loads the full official manifest in `.local/wpt` by default. See the [runner notes](./tests/wpt/README.md) for setup and coverage.
+
+```bash
+cargo run --release --example wpt -- --list
+cargo run --release --example wpt -- --json target/wpt.json
+cargo run --example wpt -- --root tests/wpt
 ```
 
 ## Contributing

@@ -129,81 +129,50 @@ fn install_reflect(engine: &mut pixi_byte::JSEngine) {
         Some(object) => object,
         None => return,
     };
-    let mut reflect = JSObject::new();
-    for name in [
-        "getPrototypeOf",
-        "setPrototypeOf",
-        "getOwnPropertyDescriptor",
-        "defineProperty",
-        "preventExtensions",
-        "isExtensible",
-        "seal",
-        "freeze",
-    ] {
-        let value = object.borrow().get(name);
-        if !value.is_undefined() {
-            reflect.set(name.to_string(), value);
+    let existing = engine
+        .vm()
+        .global_object
+        .borrow()
+        .get("Reflect")
+        .as_object();
+    let reflect = existing.unwrap_or_else(|| Rc::new(RefCell::new(JSObject::new())));
+    {
+        let mut reflect_mut = reflect.borrow_mut();
+        for name in [
+            "getPrototypeOf",
+            "setPrototypeOf",
+            "getOwnPropertyDescriptor",
+            "defineProperty",
+            "preventExtensions",
+            "isExtensible",
+            "seal",
+            "freeze",
+        ] {
+            if reflect_mut.get(name).is_undefined() {
+                let value = object.borrow().get(name);
+                if !value.is_undefined() {
+                    reflect_mut.set(name.to_string(), value);
+                }
+            }
+        }
+        // `Reflect.get` / `Reflect.set` / `Reflect.has` /
+        // `Reflect.deleteProperty` / `Reflect.ownKeys` are engine-provided
+        // (they need VM property resolution with an explicit receiver, which
+        // the host layer cannot do); `Reflect.apply` has no engine
+        // counterpart and stays native here.
+        if reflect_mut.get("apply").is_undefined() {
+            reflect_mut.set(
+                "apply".to_string(),
+                JSValue::from_native_function(reflect_apply),
+            );
         }
     }
-    // `Reflect.get` / `Reflect.has` / `Reflect.ownKeys` have no `Object`
-    // static counterpart implemented in the engine, so they are native here.
-    reflect.set(
-        "get".to_string(),
-        JSValue::from_native_function(reflect_get),
-    );
-    reflect.set(
-        "has".to_string(),
-        JSValue::from_native_function(reflect_has),
-    );
-    reflect.set(
-        "ownKeys".to_string(),
-        JSValue::from_native_function(reflect_own_keys),
-    );
-    reflect.set(
-        "apply".to_string(),
-        JSValue::from_native_function(reflect_apply),
-    );
-    reflect.set(
-        "construct".to_string(),
-        JSValue::from_native_function(reflect_construct),
-    );
-    engine.global_mut().borrow_mut().set(
-        "Reflect".to_string(),
-        JSValue::from_object(Rc::new(RefCell::new(reflect))),
-    );
+    engine
+        .global_mut()
+        .borrow_mut()
+        .set("Reflect".to_string(), JSValue::from_object(reflect));
 }
 
-fn first_object_arg(args: &[JSValue]) -> Option<Rc<RefCell<JSObject>>> {
-    args.get(1).and_then(JSValue::as_object)
-}
-
-fn reflect_get(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let object = first_object_arg(&args)
-        .ok_or_else(|| JSError::TypeError("Reflect.get: target must be an object".to_string()))?;
-    let key = args.get(2).unwrap_or(&JSValue::undefined()).to_string();
-    Ok(object.borrow().get(&key))
-}
-
-fn reflect_has(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let object = first_object_arg(&args)
-        .ok_or_else(|| JSError::TypeError("Reflect.has: target must be an object".to_string()))?;
-    let key = args.get(2).unwrap_or(&JSValue::undefined()).to_string();
-    Ok(JSValue::from_bool(object.borrow().has_property(&key)))
-}
-
-fn reflect_own_keys(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let object = first_object_arg(&args).ok_or_else(|| {
-        JSError::TypeError("Reflect.ownKeys: target must be an object".to_string())
-    })?;
-    let names = object.borrow().own_property_names();
-    Ok(vm.array_from_values(
-        names
-            .into_iter()
-            .filter(|name| !name.starts_with("__orinium") && !name.starts_with("__proxy"))
-            .map(JSValue::from_string)
-            .collect(),
-    ))
-}
 fn reflect_apply(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     // Native functions receive `this` at `args[0]` (here the `Reflect`
     // namespace object), so the spec arguments start at index 1:
@@ -232,47 +201,6 @@ fn reflect_apply(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         .unwrap_or_else(|| vm.array_from_values(Vec::new()));
     let call_args = argument_list(&arguments);
     vm.call(function, this_arg, call_args)
-}
-
-fn reflect_construct(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    // Native receiver sits at `args[0]`; spec args:
-    // `Reflect.construct(target, argumentsList[, newTarget])`.
-    let Some(target) = args.get(1).cloned() else {
-        return Err(JSError::TypeError(
-            "Reflect.construct: missing target".to_string(),
-        ));
-    };
-    let arguments = args
-        .get(2)
-        .cloned()
-        .unwrap_or_else(|| vm.array_from_values(Vec::new()));
-    let call_args = argument_list(&arguments);
-    // The engine exposes construction through `__construct__` on constructor
-    // objects and plain callability on function values.
-    let constructor = match target.as_object() {
-        Some(object) => {
-            let construct = object.borrow().get("__construct__");
-            if construct.is_undefined() {
-                target.clone()
-            } else {
-                construct
-            }
-        }
-        None => target.clone(),
-    };
-    let prototype = target
-        .as_object()
-        .and_then(|object| object.borrow().get("prototype").as_object());
-    let this = JSValue::from_object(Rc::new(RefCell::new(match &prototype {
-        Some(prototype) => JSObject::with_prototype(Some(Rc::clone(prototype))),
-        None => JSObject::new(),
-    })));
-    let result = vm.call(constructor, this.clone(), call_args)?;
-    Ok(match result.kind() {
-        pixi_byte::value::jsvalue::JsValueKind::Undefined
-        | pixi_byte::value::jsvalue::JsValueKind::Null => this,
-        _ => result,
-    })
 }
 
 /// Materializes an array-like (`arguments` object or `Array`) into a `Vec`.
@@ -387,6 +315,7 @@ const FORM_DATA_METHODS: &[(&str, FormDataMethod)] = &[
     ("set", form_data_set),
     ("forEach", form_data_for_each),
     ("entries", form_data_entries),
+    ("@@iterator", form_data_entries),
     ("keys", form_data_keys),
     ("values", form_data_values),
     ("toString", form_data_to_string),
@@ -553,29 +482,64 @@ fn form_data_for_each(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     Ok(JSValue::undefined())
 }
 
-fn form_data_entries(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let form = form_data_receiver(&args)?;
-    let values = form_data_pairs(&form)
-        .into_iter()
-        .map(|(name, value)| {
-            vm.array_from_values(vec![
+fn form_data_iterator(args: &[JSValue], kind: &str) -> JSResult<JSValue> {
+    let form = form_data_receiver(args)?;
+    let mut iter = JSObject::new();
+    iter.set("form".into(), JSValue::from_object(form));
+    iter.set("kind".into(), JSValue::from_string(kind.into()));
+    iter.set("index".into(), JSValue::from_number(0.0));
+    iter.set(
+        "next".into(),
+        JSValue::from_native_function(form_data_iterator_next),
+    );
+    iter.set(
+        "@@iterator".into(),
+        JSValue::from_native_function(|_, args| {
+            Ok(args.first().cloned().unwrap_or(JSValue::undefined()))
+        }),
+    );
+    Ok(JSValue::from_object(Rc::new(RefCell::new(iter))))
+}
+
+fn form_data_iterator_next(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let iter = args
+        .first()
+        .and_then(JSValue::as_object)
+        .ok_or_else(|| JSError::TypeError("Invalid FormData iterator".to_string()))?;
+    let index = iter.borrow().get("index").to_number() as usize;
+    let form = iter.borrow().get("form").as_object();
+    let pair = form.and_then(|form| form_data_pairs(&form).into_iter().nth(index));
+    let mut result = JSObject::new();
+    result.set("done".into(), JSValue::from_bool(pair.is_none()));
+    let value = if let Some((name, value)) = pair {
+        iter.borrow_mut()
+            .set("index".into(), JSValue::from_number(index as f64 + 1.0));
+        match iter.borrow().get("kind").as_string() {
+            Some("keys") => JSValue::from_string(name),
+            Some("values") => JSValue::from_string(value),
+            _ => vm.array_from_values(vec![
                 JSValue::from_string(name),
                 JSValue::from_string(value),
-            ])
-        })
-        .collect();
-    Ok(vm.array_from_values(values))
+            ]),
+        }
+    } else {
+        iter.borrow_mut().set("form".into(), JSValue::undefined());
+        JSValue::undefined()
+    };
+    result.set("value".into(), value);
+    Ok(JSValue::from_object(Rc::new(RefCell::new(result))))
+}
+
+fn form_data_entries(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    form_data_iterator(&args, "entries")
 }
 
 fn form_data_keys(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let form = form_data_receiver(&args)?;
-    let _ = form;
-    Ok(JSValue::undefined())
+    form_data_iterator(&args, "keys")
 }
 
 fn form_data_values(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    let _ = args;
-    Ok(JSValue::undefined())
+    form_data_iterator(&args, "values")
 }
 
 fn form_data_to_string(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {

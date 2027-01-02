@@ -6,6 +6,7 @@ use orinium_text::{
     Color as OriColor, FontKey, FontStyle as OriFontStyle, FontSystem, FontWeight as OriFontWeight,
     TextLayout, TextLayouter, TextStyle as OriTextStyle, fontdb,
 };
+use smol_str::SmolStr;
 use swash::{
     FontRef,
     scale::{Render, ScaleContext, Source},
@@ -16,6 +17,8 @@ use wgpu::util::DeviceExt;
 use super::atlas::{GlyphAtlas, GlyphKey, RasterizedMask};
 use super::global_font;
 use crate::engine::layouter::types::{FontStyle, LineHeight, TextFlowStyle, TextStyle};
+use crate::engine::renderer_model::{Path, TextPathAnchor};
+use crate::platform::cache_stats::{CacheStats, CacheStatsSnapshot};
 use crate::platform::renderer::mesh::{self, TextSection};
 use crate::{perf_scope, profile_log};
 
@@ -29,6 +32,8 @@ fn rasterizable_font_size(px: f32) -> bool {
 
 const SUBPIXEL_PHASES_X: i32 = 4;
 const BEARING_CACHE_CAPACITY: usize = 32_768;
+/// Maximum number of laid-out text buffers kept in [`TextRenderer`]'s LRU.
+const LAYOUT_CACHE_CAPACITY: usize = 128;
 
 fn quantize_subpixel_x(x: f32) -> (f32, u8) {
     let quantized = (x * SUBPIXEL_PHASES_X as f32).round() as i32;
@@ -206,7 +211,7 @@ pub fn build_family_list<'a>(families: &'a [String]) -> Vec<fontdb::Family<'a>> 
 /// テキストセクション位置・クリップ・描画範囲をまとめた構造体
 /// (定義は [`mesh::TextSection`] を参照)
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CachedLineHeight {
     Normal,
     Number(u32),
@@ -223,16 +228,15 @@ impl CachedLineHeight {
     }
 }
 
-#[derive(Debug, Clone)]
-struct CachedLayout {
-    text: String,
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+struct CachedLayoutKey {
+    text: SmolStr,
     font_size_bits: u32,
     color: u32,
     font_weight: u16,
     font_style: FontStyle,
     line_height: CachedLineHeight,
     font_families: Vec<String>,
-    layout: Arc<TextLayout>,
 }
 
 fn sections_hash(sections: &[TextSection]) -> u64 {
@@ -281,8 +285,10 @@ pub struct TextRenderer {
     /// while preserving interleaved draw order.
     section_ranges: Vec<(u32, u32)>,
 
-    layout_cache: Vec<CachedLayout>,
+    layout_cache: LruCache<CachedLayoutKey, Arc<TextLayout>>,
     bearing_cache: LruCache<(fontdb::ID, u32, u32, u16), (f32, f32)>,
+    layout_stats: CacheStats,
+    bearing_stats: CacheStats,
 }
 
 impl TextRenderer {
@@ -490,8 +496,10 @@ impl TextRenderer {
             prev_sections_hash: 0,
             prev_sections_count: 0,
             section_ranges: Vec::new(),
-            layout_cache: Vec::new(),
+            layout_cache: LruCache::new(NonZeroUsize::new(LAYOUT_CACHE_CAPACITY).unwrap()),
             bearing_cache: LruCache::new(NonZeroUsize::new(BEARING_CACHE_CAPACITY).unwrap()),
+            layout_stats: CacheStats::new("text_layout"),
+            bearing_stats: CacheStats::new("glyph_bearing"),
         })
     }
 
@@ -513,45 +521,41 @@ impl TextRenderer {
         let line_height = CachedLineHeight::from_line_height(flow_style.line_height);
         let font_families = style.font_families.clone();
 
-        for i in 0..self.layout_cache.len() {
-            let cached = &self.layout_cache[i];
+        let key = CachedLayoutKey {
+            text: SmolStr::new(text),
+            font_size_bits,
+            color,
+            font_weight,
+            font_style,
+            line_height,
+            font_families,
+        };
 
-            if cached.text == text
-                && cached.font_size_bits == font_size_bits
-                && cached.color == color
-                && cached.font_weight == font_weight
-                && cached.font_style == font_style
-                && cached.line_height == line_height
-                && cached.font_families == font_families
-            {
-                let entry = self.layout_cache.remove(i);
-                let layout = Arc::clone(&entry.layout);
-                self.layout_cache.insert(0, entry);
-                return layout;
-            }
+        if let Some(layout) = self.layout_cache.get(&key) {
+            self.layout_stats.record_hit();
+            return Arc::clone(layout);
         }
+        self.layout_stats.record_miss();
 
         let layout = Arc::new(self.create_buffer_for_text_inner(text, &style, &flow_style));
 
-        self.layout_cache.insert(
-            0,
-            CachedLayout {
-                text: text.to_string(),
-                font_size_bits,
-                color,
-                font_weight,
-                font_style,
-                line_height,
-                font_families,
-                layout: Arc::clone(&layout),
-            },
-        );
-
-        if self.layout_cache.len() > 128 {
-            self.layout_cache.pop();
+        let unchanged_key = key.clone();
+        if let Some((evicted_key, _)) = self.layout_cache.push(key, Arc::clone(&layout))
+            && evicted_key != unchanged_key
+        {
+            self.layout_stats.record_eviction();
         }
 
         layout
+    }
+
+    /// Snapshot of the layout, bearing and glyph-atlas cache counters.
+    pub fn cache_stats(&self) -> [CacheStatsSnapshot; 3] {
+        [
+            self.layout_stats.snapshot(),
+            self.bearing_stats.snapshot(),
+            self.atlas.stats(),
+        ]
     }
 
     fn create_buffer_for_text_inner(
@@ -719,12 +723,19 @@ impl TextRenderer {
                         let (bearing_x, bearing_y) = if let Some(bearings) =
                             self.bearing_cache.get(&bearing_key)
                         {
+                            self.bearing_stats.record_hit();
                             *bearings
                         } else {
+                            self.bearing_stats.record_miss();
                             let bearings =
                                 unhinted_bearings(fs, font_key, glyph.glyph_id, glyph.font_size)
                                     .unwrap_or((0.0, 0.0));
-                            self.bearing_cache.put(bearing_key, bearings);
+                            if let Some((evicted_key, _)) =
+                                self.bearing_cache.push(bearing_key, bearings)
+                                && evicted_key != bearing_key
+                            {
+                                self.bearing_stats.record_eviction();
+                            }
                             bearings
                         };
 
@@ -933,6 +944,164 @@ impl mesh::TextLayoutSource for TextRenderer {
         flow_style: TextFlowStyle,
     ) -> Option<Arc<TextLayout>> {
         Some(self.create_buffer_for_text(text, style.clone(), flow_style))
+    }
+
+    fn outline_text_on_path(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        flow_style: TextFlowStyle,
+        path: &Path,
+        start_offset: f32,
+        anchor: TextPathAnchor,
+    ) -> Option<Path> {
+        let layout = self.create_buffer_for_text(text, style.clone(), flow_style);
+        let line = layout.lines.first()?;
+        let points = path
+            .subpaths()
+            .into_iter()
+            .find(|points| points.len() >= 2)?;
+        let sampler = PathSampler::new(points)?;
+        let anchor_offset = match anchor {
+            TextPathAnchor::Start => 0.0,
+            TextPathAnchor::Middle => -line.width * 0.5,
+            TextPathAnchor::End => -line.width,
+        };
+        let mut output = Path::new();
+
+        global_font::with_global_font_system(|font_system| {
+            for (index, glyph) in line.glyphs.iter().enumerate() {
+                let Some(font_key) = glyph.font_key else {
+                    continue;
+                };
+                let advance = line
+                    .glyphs
+                    .get(index + 1)
+                    .map_or(line.width - glyph.x, |next| next.x - glyph.x)
+                    .abs();
+                let Some((origin, tangent)) =
+                    sampler.sample(start_offset + anchor_offset + glyph.x + advance * 0.5)
+                else {
+                    continue;
+                };
+                let Some(face_index) = font_system.db.face(font_key.0).map(|face| face.index)
+                else {
+                    continue;
+                };
+                let Some(data) = font_system.get_font_data(font_key) else {
+                    continue;
+                };
+                let Ok(face) = ttf_parser::Face::parse(data.as_slice(), face_index) else {
+                    continue;
+                };
+                let scale = glyph.font_size / face.units_per_em() as f32;
+                let normal_offset = glyph.y - line.baseline;
+                let down = (-tangent.1, tangent.0);
+                let backward = (-tangent.0 * advance * 0.5, -tangent.1 * advance * 0.5);
+                let glyph_origin = (
+                    origin.0 + backward.0 + down.0 * normal_offset,
+                    origin.1 + backward.1 + down.1 * normal_offset,
+                );
+                let mut builder = GlyphPathBuilder {
+                    path: &mut output,
+                    origin: glyph_origin,
+                    tangent,
+                    scale,
+                };
+                let _ =
+                    face.outline_glyph(ttf_parser::GlyphId(glyph.glyph_id as u16), &mut builder);
+            }
+        });
+
+        (!output.commands().is_empty()).then_some(output)
+    }
+}
+
+struct PathSampler {
+    points: Vec<(f32, f32)>,
+    lengths: Vec<f32>,
+    total: f32,
+}
+
+impl PathSampler {
+    fn new(points: Vec<(f32, f32)>) -> Option<Self> {
+        let mut lengths = Vec::with_capacity(points.len());
+        lengths.push(0.0);
+        let mut total = 0.0;
+        for pair in points.windows(2) {
+            total += (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
+            lengths.push(total);
+        }
+        (total > 0.0).then_some(Self {
+            points,
+            lengths,
+            total,
+        })
+    }
+
+    fn sample(&self, distance: f32) -> Option<((f32, f32), (f32, f32))> {
+        if !distance.is_finite() || distance < 0.0 || distance > self.total {
+            return None;
+        }
+        let index = self.lengths.partition_point(|length| *length <= distance);
+        let end = index.min(self.points.len() - 1);
+        let start = end.saturating_sub(1);
+        let segment_len = self.lengths[end] - self.lengths[start];
+        if segment_len <= f32::EPSILON {
+            return None;
+        }
+        let t = ((distance - self.lengths[start]) / segment_len).clamp(0.0, 1.0);
+        let a = self.points[start];
+        let b = self.points[end];
+        let tangent = ((b.0 - a.0) / segment_len, (b.1 - a.1) / segment_len);
+        Some(((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), tangent))
+    }
+}
+
+struct GlyphPathBuilder<'a> {
+    path: &'a mut Path,
+    origin: (f32, f32),
+    tangent: (f32, f32),
+    scale: f32,
+}
+
+impl GlyphPathBuilder<'_> {
+    fn map(&self, x: f32, y: f32) -> (f32, f32) {
+        let x = x * self.scale;
+        let y = y * self.scale;
+        (
+            self.origin.0 + x * self.tangent.0 + y * self.tangent.1,
+            self.origin.1 + x * self.tangent.1 - y * self.tangent.0,
+        )
+    }
+}
+
+impl ttf_parser::OutlineBuilder for GlyphPathBuilder<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let (x, y) = self.map(x, y);
+        self.path.move_to(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        let (x, y) = self.map(x, y);
+        self.path.line_to(x, y);
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let control = self.map(x1, y1);
+        let point = self.map(x, y);
+        self.path.quad_to(control, point);
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let control1 = self.map(x1, y1);
+        let control2 = self.map(x2, y2);
+        let point = self.map(x, y);
+        self.path.cubic_to(control1, control2, point);
+    }
+
+    fn close(&mut self) {
+        self.path.close();
     }
 }
 

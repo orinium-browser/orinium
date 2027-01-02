@@ -2,8 +2,10 @@
 
 use ui_layout::Style;
 
-use crate::engine::layouter::types::{Color, TextFlowStyle, TextStyle};
-use crate::engine::renderer_model::{Brush, DrawCommand, FillRule, Image, Paint, rect_path};
+use crate::engine::layouter::types::{
+    BackgroundPosition, Color, ObjectFit, TextFlowStyle, TextStyle,
+};
+use crate::engine::renderer_model::{Brush, DrawCommand, FillRule, ImageElement, Paint, rect_path};
 use crate::engine::ui::custom_node::{ContentSize, CustomNode};
 
 /// A decoded image participating in layout as a replaced element.
@@ -12,13 +14,20 @@ use crate::engine::ui::custom_node::{ContentSize, CustomNode};
 /// a placeholder box with the `alt` text (if any).
 #[derive(Debug)]
 pub struct ImageComponent {
-    pub image: Option<Image>,
+    pub image: Option<ImageElement>,
     pub alt: String,
+    pub object_fit: ObjectFit,
+    pub object_position: BackgroundPosition,
 }
 
 impl ImageComponent {
-    pub fn new(image: Option<Image>, alt: String) -> Self {
-        Self { image, alt }
+    pub fn new(image: Option<ImageElement>, alt: String) -> Self {
+        Self {
+            image,
+            alt,
+            object_fit: ObjectFit::Fill,
+            object_position: BackgroundPosition::CENTER,
+        }
     }
 }
 
@@ -32,24 +41,61 @@ impl CustomNode for ImageComponent {
         size: ContentSize,
     ) {
         match &self.image {
-            Some(image) => cmd_buf.push(DrawCommand::Fill {
-                path: rect_path(0.0, 0.0, size.width, size.height),
-                paint: Paint {
-                    brush: Brush::Image(image.clone()),
-                    opacity: 1.0,
-                },
-                rule: FillRule::NonZero,
-            }),
+            Some(ImageElement::Image(image)) => {
+                let (width, height) = self.object_fit.fitted_size(
+                    (image.width() as f32, image.height() as f32),
+                    (size.width, size.height),
+                );
+                if width <= 0.0 || height <= 0.0 {
+                    return;
+                }
+                // Percentages use the remaining space, which is negative on
+                // the cropped axis of a cover image.
+                let dx = size.width - width;
+                let dy = size.height - height;
+                let x = self.object_position.x.resolve(dx, dx);
+                let y = self.object_position.y.resolve(dy, dy);
+                let clip = x < 0.0 || y < 0.0 || x > dx || y > dy;
+                if clip {
+                    cmd_buf.push(DrawCommand::PushClip {
+                        path: rect_path(0.0, 0.0, size.width, size.height),
+                        rule: FillRule::NonZero,
+                    });
+                }
+                cmd_buf.push(DrawCommand::Fill {
+                    path: rect_path(x, y, width, height),
+                    paint: Paint {
+                        brush: Brush::Image(image.clone()),
+                        opacity: 1.0,
+                    },
+                    rule: FillRule::NonZero,
+                });
+                if clip {
+                    cmd_buf.push(DrawCommand::PopClip);
+                }
+            }
+            Some(ImageElement::Svg(commands)) => {
+                cmd_buf.extend(commands.iter().cloned());
+            }
             None => self.draw_placeholder(cmd_buf, text_style, text_flow_style, size),
         }
     }
 
     fn intrinsic_size(&self) -> ContentSize {
         match &self.image {
-            Some(image) => ContentSize {
-                width: image.width() as f32,
-                height: image.height() as f32,
+            Some(ImageElement::Image(image)) => ContentSize {
+                width: image.natural_size.0,
+                height: image.natural_size.1,
             },
+            Some(ImageElement::Svg(_)) => {
+                // SVG viewport size is not carried by the command list; the
+                // caller should size the placeholder via CSS. Report zero for
+                // now so layout does not break.
+                ContentSize {
+                    width: 0.0,
+                    height: 0.0,
+                }
+            }
             None => {
                 // Placeholder sized to the alt text (or a fixed box when empty).
                 let line_count = self.alt.lines().count().max(1);
@@ -62,7 +108,11 @@ impl CustomNode for ImageComponent {
     }
 
     fn preserves_intrinsic_aspect_ratio(&self) -> bool {
-        true
+        matches!(&self.image, Some(ImageElement::Image(image)) if image.has_natural_ratio)
+    }
+
+    fn has_ratio_only(&self) -> bool {
+        matches!(&self.image, Some(ImageElement::Image(image)) if image.ratio_only)
     }
 
     fn role(&self) -> Option<&'static str> {
@@ -130,7 +180,7 @@ impl ImageComponent {
                     style: style.clone(),
                     flow_style: *text_flow_style,
                 });
-                line = String::new();
+                line.clear();
                 y += text_flow_style.font_size + 2.0;
             }
             if ch != '\n' {
@@ -152,11 +202,12 @@ impl ImageComponent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::renderer_model::Image;
 
     #[test]
     fn image_component_uses_intrinsic_size_and_draw_target() {
         let image = Image::from_rgba(2, 3, vec![255; 24]).unwrap();
-        let component = ImageComponent::new(Some(image), String::new());
+        let component = ImageComponent::new(Some(ImageElement::Image(image)), String::new());
         assert_eq!(
             component.intrinsic_size(),
             ContentSize {
@@ -182,6 +233,34 @@ mod tests {
         assert!(matches!(&paint.brush, Brush::Image(_)));
         let points = path.subpaths().remove(0);
         assert!(points.contains(&(20.0, 30.0)));
+    }
+
+    #[test]
+    fn scale_down_shrinks_portrait_images_and_skips_empty_boxes() {
+        let mut component = ImageComponent::new(
+            Some(ImageElement::Image(
+                Image::from_rgba(40, 80, vec![255; 40 * 80 * 4]).unwrap(),
+            )),
+            String::new(),
+        );
+        component.object_fit = ObjectFit::ScaleDown;
+        let mut commands = Vec::new();
+        for height in [0.0, 40.0] {
+            component.draw_sized(
+                &mut commands,
+                &TextStyle::default(),
+                &TextFlowStyle::default(),
+                &Style::default(),
+                ContentSize {
+                    width: 100.0,
+                    height,
+                },
+            );
+        }
+        let [DrawCommand::Fill { path, .. }] = commands.as_slice() else {
+            panic!("expected one visible image");
+        };
+        assert_eq!(*path, rect_path(40.0, 0.0, 20.0, 40.0));
     }
 
     #[test]
@@ -222,7 +301,9 @@ mod tests {
         assert_eq!(broken.label(), Some("alt text".to_string()));
 
         let ok = ImageComponent::new(
-            Some(Image::from_rgba(1, 1, vec![255; 4]).unwrap()),
+            Some(ImageElement::Image(
+                Image::from_rgba(1, 1, vec![255; 4]).unwrap(),
+            )),
             "alt text".to_string(),
         );
         assert_eq!(ok.role(), Some("img"));

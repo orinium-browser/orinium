@@ -80,9 +80,14 @@ pub(crate) fn install_console(engine: &mut pixi_byte::JSEngine) {
 }
 
 fn console_message(vm: &mut VM, args: Vec<JSValue>, level: log::Level) -> JSResult<JSValue> {
-    let message: Vec<String> = args.iter().skip(1).map(|v| v.to_console_string()).collect();
-    log::log!(target: "Console", level, "{}", message.join(" "));
-    let _ = vm;
+    let message: Vec<String> = args
+        .iter()
+        .skip(1)
+        .map(crate::engine::js::trace::format_console_value)
+        .collect();
+    let text = message.join(" ");
+    log::log!(target: "Console", level, "{}", text);
+    crate::engine::js::trace::record_console(vm, level, &text);
     Ok(JSValue::undefined())
 }
 
@@ -198,16 +203,239 @@ pub(crate) fn intl_plural_rules_select(_vm: &mut VM, _args: Vec<JSValue>) -> JSR
 
 pub(crate) fn intl_relative_time_constructor(
     _vm: &mut VM,
-    _args: Vec<JSValue>,
+    args: Vec<JSValue>,
 ) -> JSResult<JSValue> {
+    if let Some(this) = args.first().and_then(JSValue::as_object) {
+        let locale = match args.get(1) {
+            Some(value) if value.as_string().is_some() => value.to_string(),
+            Some(value) => value
+                .as_object()
+                .map(|locales| {
+                    let first = locales.borrow().get_index(0);
+                    if first.is_undefined() {
+                        String::new()
+                    } else {
+                        first.to_string()
+                    }
+                })
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        this.borrow_mut()
+            .set("__intl_locale".to_string(), JSValue::from_string(locale));
+        if let Some(options) = args.get(2).and_then(JSValue::as_object) {
+            this.borrow_mut().set(
+                "__intl_options".to_string(),
+                JSValue::from_object(Rc::clone(&options)),
+            );
+        }
+    }
     Ok(JSValue::undefined())
+}
+
+fn relative_time_option(args: &[JSValue], key: &str) -> Option<String> {
+    let this = args.first()?.as_object()?;
+    let options = this.borrow().get("__intl_options");
+    let value = options.as_object()?.borrow().get(key);
+    (!value.is_undefined()).then(|| value.to_string())
+}
+
+fn relative_time_locale(args: &[JSValue]) -> String {
+    args.first()
+        .and_then(JSValue::as_object)
+        .map(|this| this.borrow().get("__intl_locale").to_string())
+        .filter(|locale| !locale.is_empty())
+        .unwrap_or_else(|| "en-US".to_string())
+}
+
+fn relative_time_operands(args: &[JSValue]) -> JSResult<(f64, String)> {
+    let value = args.get(1).map(JSValue::to_number).unwrap_or(f64::NAN);
+    if !value.is_finite() {
+        return Err(JSError::RangeError(
+            "Invalid relative time value".to_string(),
+        ));
+    }
+    let unit = args
+        .get(2)
+        .map(JSValue::to_string)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    const UNITS: [&str; 8] = [
+        "year", "quarter", "month", "week", "day", "hour", "minute", "second",
+    ];
+    if !UNITS.contains(&unit.as_str()) {
+        return Err(JSError::RangeError(format!("Invalid unit: {unit}")));
+    }
+    Ok((value, unit))
+}
+
+fn relative_unit_word(unit: &str, plural: bool, style: &str, japanese: bool) -> String {
+    if japanese {
+        return match unit {
+            "year" => "\u{5e74}",
+            "quarter" => "\u{56db}\u{534a}\u{671f}",
+            "month" => "\u{304b}\u{6708}",
+            "week" => "\u{9031}\u{9593}",
+            "day" => "\u{65e5}",
+            "hour" => "\u{6642}\u{9593}",
+            "minute" => "\u{5206}",
+            "second" => "\u{79d2}",
+            other => other,
+        }
+        .to_string();
+    }
+    let base = match (unit, style) {
+        (u, "narrow") => match u {
+            "year" => "y",
+            "quarter" => "q",
+            "month" => "mo",
+            "week" => "w",
+            "day" => "d",
+            "hour" => "h",
+            "minute" => "m",
+            "second" => "s",
+            other => other,
+        }
+        .to_string(),
+        (u, "short") => match u {
+            "year" => "yr.",
+            "quarter" => "qtr.",
+            "month" => "mo.",
+            "week" => "wk.",
+            "day" => "day",
+            "hour" => "hr.",
+            "minute" => "min.",
+            "second" => "sec.",
+            other => other,
+        }
+        .to_string(),
+        _ => unit.to_string(),
+    };
+    if plural && style != "narrow" && !base.ends_with('.') {
+        format!("{base}s")
+    } else {
+        base
+    }
+}
+
+fn relative_time_parts(args: &[JSValue]) -> JSResult<Vec<(&'static str, String)>> {
+    let (value, unit) = relative_time_operands(args)?;
+    let style = relative_time_option(args, "style").unwrap_or_else(|| "long".to_string());
+    let numeric = relative_time_option(args, "numeric").unwrap_or_else(|| "always".to_string());
+    let locale = relative_time_locale(args);
+    let japanese = locale.to_ascii_lowercase().starts_with("ja");
+    let magnitude = value.abs();
+    let number = if magnitude.fract() == 0.0 {
+        format!("{}", magnitude.trunc() as i64)
+    } else {
+        format!("{magnitude}")
+    };
+    let plural = magnitude != 1.0;
+    if numeric == "auto" {
+        if japanese && unit == "day" {
+            let word = match value {
+                -1.0 => Some("\u{6628}\u{65e5}"),
+                0.0 => Some("\u{4eca}\u{65e5}"),
+                1.0 => Some("\u{660e}\u{65e5}"),
+                _ => None,
+            };
+            if let Some(word) = word {
+                return Ok(vec![("literal", word.to_string())]);
+            }
+        } else if !japanese {
+            if unit == "day" {
+                if value == -1.0 {
+                    return Ok(vec![("literal", "yesterday".to_string())]);
+                }
+                if value == 0.0 {
+                    return Ok(vec![("literal", "today".to_string())]);
+                }
+                if value == 1.0 {
+                    return Ok(vec![("literal", "tomorrow".to_string())]);
+                }
+            }
+            let word = relative_unit_word(&unit, false, &style, false);
+            if value == 0.0 {
+                return Ok(vec![("literal", format!("this {word}"))]);
+            }
+            if value == -1.0 {
+                return Ok(vec![("literal", format!("last {word}"))]);
+            }
+            if value == 1.0 {
+                return Ok(vec![("literal", format!("next {word}"))]);
+            }
+        }
+    }
+    let word = relative_unit_word(&unit, plural, &style, japanese);
+    if japanese {
+        let suffix = if value < 0.0 { "\u{524d}" } else { "\u{5f8c}" };
+        return Ok(vec![
+            ("integer", number),
+            ("literal", " ".to_string()),
+            ("unit", word),
+            ("literal", suffix.to_string()),
+        ]);
+    }
+    if value < 0.0 {
+        Ok(vec![
+            ("integer", number),
+            ("literal", " ".to_string()),
+            ("unit", word),
+            ("literal", " ago".to_string()),
+        ])
+    } else {
+        Ok(vec![
+            ("literal", "in ".to_string()),
+            ("integer", number),
+            ("literal", " ".to_string()),
+            ("unit", word),
+        ])
+    }
+}
+
+pub(crate) fn intl_relative_time_format(_vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    let parts = relative_time_parts(&args)?;
+    Ok(JSValue::from_string(
+        parts.into_iter().map(|(_, value)| value).collect(),
+    ))
+}
+
+pub(crate) fn intl_relative_time_format_to_parts(
+    vm: &mut VM,
+    args: Vec<JSValue>,
+) -> JSResult<JSValue> {
+    let parts = relative_time_parts(&args)?;
+    let values = parts
+        .into_iter()
+        .map(|(kind, value)| {
+            let mut part = JSObject::new();
+            part.set("type".to_string(), JSValue::from_string(kind.to_string()));
+            part.set("value".to_string(), JSValue::from_string(value));
+            JSValue::from_object(Rc::new(RefCell::new(part)))
+        })
+        .collect();
+    Ok(vm.array_from_values(values))
 }
 
 pub(crate) fn intl_relative_time_resolved_options(
     _vm: &mut VM,
-    _args: Vec<JSValue>,
+    args: Vec<JSValue>,
 ) -> JSResult<JSValue> {
     let mut options = JSObject::new();
+    let locale = canonicalize_locale(&relative_time_locale(&args));
+    options.set("locale".to_string(), JSValue::from_string(locale));
+    options.set(
+        "style".to_string(),
+        JSValue::from_string(
+            relative_time_option(&args, "style").unwrap_or_else(|| "long".to_string()),
+        ),
+    );
+    options.set(
+        "numeric".to_string(),
+        JSValue::from_string(
+            relative_time_option(&args, "numeric").unwrap_or_else(|| "always".to_string()),
+        ),
+    );
     options.set(
         "numberingSystem".to_string(),
         JSValue::from_string("latn".to_string()),
@@ -276,8 +504,77 @@ pub(crate) fn intl_date_time_format_constructor(
     Ok(JSValue::undefined())
 }
 
-pub(crate) fn intl_date_time_format_format(_vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    Ok(JSValue::from_string("1/1/1970".to_string()))
+pub(crate) fn intl_date_time_format_format(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
+    // `format(date)` must validate the date like a real engine: an invalid
+    // time value (NaN) throws RangeError, a valid one formats from its
+    // epoch milliseconds. Previously this returned a fixed "1/1/1970"
+    // without inspecting the argument, which masked invalid dates and
+    // produced wrong text for valid ones.
+    let input = args
+        .get(1)
+        .filter(|v| !v.is_undefined())
+        .cloned()
+        .unwrap_or_else(|| JSValue::from_number(vm_now_ms()));
+    let milliseconds = if let Some(object) = input.as_object() {
+        // Read the engine's internal time slot (with prototype walk via the
+        // ordinary property lookup) so subclass instances wrapped by
+        // Svelte's reactive Date forward correctly.
+        let value = object.borrow().get("__date_value__");
+        if value.kind() == pixi_byte::value::jsvalue::JsValueKind::Number {
+            value.as_number().unwrap_or(f64::NAN)
+        } else {
+            // Plain objects/strings without a time slot: coerce via valueOf
+            // if present, else NaN (invalid date).
+            let value_of = object.borrow().get("valueOf");
+            if value_of.kind() == pixi_byte::value::jsvalue::JsValueKind::NativeFunction
+                || value_of.kind() == pixi_byte::value::jsvalue::JsValueKind::Function
+            {
+                match vm.call(value_of, input, vec![]) {
+                    Ok(v) => v.as_number().unwrap_or(f64::NAN),
+                    Err(_) => f64::NAN,
+                }
+            } else {
+                f64::NAN
+            }
+        }
+    } else if input.kind() == pixi_byte::value::jsvalue::JsValueKind::Number {
+        input.as_number().unwrap_or(f64::NAN)
+    } else if input.kind() == pixi_byte::value::jsvalue::JsValueKind::String {
+        // `new Date(string)` coercion path is handled by the Date
+        // constructor; a bare string argument to `format` number-coerces.
+        input.to_string().trim().parse::<f64>().unwrap_or(f64::NAN)
+    } else {
+        f64::NAN
+    };
+    if !milliseconds.is_finite() {
+        return Err(JSError::RangeError("Invalid time value".to_string()));
+    }
+    Ok(JSValue::from_string(format_epoch_date(milliseconds)))
+}
+
+fn vm_now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+/// Formats epoch milliseconds as `M/D/YYYY` in UTC (the en-US numeric
+/// shape the previous stub used for the epoch). Month/day are not padded.
+fn format_epoch_date(milliseconds: f64) -> String {
+    let days = (milliseconds / 86_400_000.0).floor() as i64;
+    // Howard Hinnant's civil_from_days, matching pixi_byte's date module.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{}/{}/{}", m, d, year)
 }
 
 pub(crate) fn intl_date_time_format_to_parts(

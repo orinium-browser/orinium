@@ -58,9 +58,9 @@ fn storage_length(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let kind = storage_kind(&args)?;
     let length = with_host(vm, |host| {
         if kind == "local" {
-            host.local_storage.len()
+            host.storage.local.len()
         } else {
-            host.session_storage.len()
+            host.storage.session.len()
         }
     })
     .unwrap_or(0);
@@ -72,9 +72,9 @@ fn storage_get_item(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let key = args.get(1).unwrap_or(&JSValue::undefined()).to_string();
     let value = with_host(vm, |host| {
         let storage = if kind == "local" {
-            &host.local_storage
+            &host.storage.local
         } else {
-            &host.session_storage
+            &host.storage.session
         };
         storage.get(&key).cloned()
     })
@@ -88,9 +88,9 @@ fn storage_set_item(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let value = args.get(2).unwrap_or(&JSValue::undefined()).to_string();
     let _ = with_host_mut(vm, |host| {
         let storage = if kind == "local" {
-            &mut host.local_storage
+            &mut host.storage.local
         } else {
-            &mut host.session_storage
+            &mut host.storage.session
         };
         storage.insert(key, value);
     });
@@ -102,9 +102,9 @@ fn storage_remove_item(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let key = args.get(1).unwrap_or(&JSValue::undefined()).to_string();
     let _ = with_host_mut(vm, |host| {
         let storage = if kind == "local" {
-            &mut host.local_storage
+            &mut host.storage.local
         } else {
-            &mut host.session_storage
+            &mut host.storage.session
         };
         storage.remove(&key);
     });
@@ -115,9 +115,9 @@ fn storage_clear(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     let kind = storage_kind(&args)?;
     let _ = with_host_mut(vm, |host| {
         if kind == "local" {
-            host.local_storage.clear();
+            host.storage.local.clear();
         } else {
-            host.session_storage.clear();
+            host.storage.session.clear();
         }
     });
     Ok(JSValue::undefined())
@@ -131,9 +131,9 @@ fn storage_key(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
     }
     let value = with_host(vm, |host| {
         let storage = if kind == "local" {
-            &host.local_storage
+            &host.storage.local
         } else {
-            &host.session_storage
+            &host.storage.session
         };
         let mut keys: Vec<_> = storage.keys().cloned().collect();
         keys.sort();

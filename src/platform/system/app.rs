@@ -13,7 +13,7 @@ use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
-use winit::window::{Window, WindowId};
+use winit::window::{Cursor, Window, WindowId};
 
 use crate::platform::renderer::draw_sink::DrawSink;
 use crate::platform::renderer::gpu::GpuRenderer;
@@ -65,6 +65,12 @@ impl App {
         let scale_factor = window.scale_factor();
         let gpu_renderer = pollster::block_on(GpuRenderer::new(Arc::clone(&window), None)).unwrap();
 
+        let clipboard_reader: Box<dyn Fn() -> Option<String>> = Box::new(|| {
+            arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut c| c.get_text().ok())
+        });
+
         self.host.open_window(
             window_id,
             WindowGeometry {
@@ -72,6 +78,7 @@ impl App {
                 title,
                 scale_factor,
             },
+            clipboard_reader,
         );
 
         let mut state = WindowState {
@@ -156,6 +163,11 @@ impl ApplicationHandler for App {
                         );
                     }
                     state.window.request_redraw();
+                }
+            }
+            ShellCommand::SetCursorIcon(icon) => {
+                if let Some(state) = self.windows.get(&window_id) {
+                    state.window.set_cursor(Cursor::from(icon));
                 }
             }
             ShellCommand::None => {}

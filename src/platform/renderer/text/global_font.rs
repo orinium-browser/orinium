@@ -26,14 +26,6 @@ pub fn global_font_system_ready() -> bool {
         .unwrap_or(false)
 }
 
-#[allow(dead_code)]
-pub fn load_global_font_data(data: Vec<u8>) -> Vec<orinium_text::FontKey> {
-    let mut fs = GLOBAL_FONT_SYSTEM
-        .lock()
-        .expect("GLOBAL_FONT_SYSTEM lock failed");
-    fs.load_font_data(data)
-}
-
 pub fn load_global_font_path(path: &str) -> Option<Vec<orinium_text::FontKey>> {
     let bytes = std::fs::read(path).ok()?;
     let mut fs = GLOBAL_FONT_SYSTEM

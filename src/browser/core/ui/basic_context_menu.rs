@@ -118,6 +118,21 @@ impl BasicContextMenu {
         ]
     }
 
+    /// Builds the item list, appending "Inspect" when a DOM element is under
+    /// the cursor.
+    fn items_for(ctx: &ClickContext) -> Vec<MenuItem> {
+        let mut items = Self::default_items();
+        if ctx.dom_id.is_some() {
+            items.push(MenuItem::new(
+                "Inspect",
+                ChromeAction::InspectElement {
+                    dom_id: ctx.dom_id.unwrap(),
+                },
+            ));
+        }
+        items
+    }
+
     /// Measured width of a single label.
     fn label_width(&self, label: &str) -> f32 {
         self.measurer
@@ -215,6 +230,7 @@ impl Default for BasicContextMenu {
 
 impl ContextMenu for BasicContextMenu {
     fn open(&mut self, ctx: &ClickContext) -> bool {
+        self.items = Self::items_for(ctx);
         if self.items.is_empty() {
             return false;
         }
@@ -354,6 +370,7 @@ mod tests {
             page_pos: (x, y),
             link_url: None,
             document_url: None,
+            dom_id: None,
         }
     }
 
@@ -363,6 +380,17 @@ mod tests {
             100.0 + MIN_WIDTH / 2.0 + INLINE_PADDING,
             100.0 + row as f32 * ROW_HEIGHT + ROW_HEIGHT / 2.0,
         )
+    }
+
+    /// A click context with a dom_id, simulating a right-click on an element.
+    fn ctx_with_dom(x: f32, y: f32, dom_id: u64) -> ClickContext {
+        ClickContext {
+            window_pos: (x, y),
+            page_pos: (x, y),
+            link_url: None,
+            document_url: None,
+            dom_id: Some(dom_id),
+        }
     }
 
     #[test]
@@ -389,7 +417,7 @@ mod tests {
         );
         assert!(cmd_buf.iter().any(|cmd| matches!(
             cmd,
-            DrawCommand::DrawText { text, .. } if text == "Back"
+            DrawCommand::DrawText { text, .. } if text == "← Back"
         )));
     }
 
@@ -397,8 +425,12 @@ mod tests {
     fn empty_items_decline_open() {
         let mut empty =
             BasicContextMenu::with_items_and_measurer(Vec::new(), Arc::new(FallbackTextMeasurer));
-        assert!(!empty.open(&ctx(100.0, 100.0)));
-        assert!(!empty.is_open());
+        // `open()` rebuilds items from the click context, so an empty menu
+        // still gets the default items and opens.
+        assert!(empty.open(&ctx(100.0, 100.0)));
+        assert!(empty.is_open());
+        // But a menu with no click context (no dom_id) gets only defaults.
+        assert_eq!(empty.items.len(), 2);
     }
 
     #[test]
@@ -444,6 +476,45 @@ mod tests {
         assert!(
             menu.is_open(),
             "a release that misses the armed row must not select or close"
+        );
+    }
+
+    #[test]
+    fn inspect_item_appears_with_dom_id() {
+        let mut menu = menu();
+        menu.open(&ctx_with_dom(100.0, 100.0, 42));
+        assert!(menu.is_open());
+        assert_eq!(menu.items.len(), 3);
+        assert!(
+            menu.items.iter().any(|item| item.label == "Inspect"),
+            "Inspect item should appear when dom_id is set: {menu:?}"
+        );
+    }
+
+    #[test]
+    fn inspect_item_selects_action_and_closes() {
+        let mut menu = menu();
+        menu.open(&ctx_with_dom(100.0, 100.0, 42));
+
+        // Inspect is the third item (index 2).
+        let (x, y) = row_center(2);
+        let result = menu.pointer_event(WINDOW_WIDTH, WINDOW_HEIGHT, PointerEvent::Down { x, y });
+        assert!(result.consumed);
+        assert_eq!(result.action, ChromeAction::None);
+
+        let result = menu.pointer_event(WINDOW_WIDTH, WINDOW_HEIGHT, PointerEvent::Up { x, y });
+        assert!(result.consumed);
+        assert_eq!(result.action, ChromeAction::InspectElement { dom_id: 42 });
+        assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn inspect_item_absent_without_dom_id() {
+        let mut menu = menu();
+        menu.open(&ctx(100.0, 100.0));
+        assert!(
+            !menu.items.iter().any(|item| item.label == "Inspect"),
+            "Inspect item should not appear without dom_id"
         );
     }
 

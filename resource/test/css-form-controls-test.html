@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CSS Form Controls Test</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, sans-serif;
+      accent-color: #6d5ce8;
+      --surface: Canvas;
+      --text: CanvasText;
+      --border: color-mix(in srgb, CanvasText 28%, transparent);
+      --muted: color-mix(in srgb, CanvasText 65%, transparent);
+      --focus: #806dff;
+      --radius: 8px;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 32px 20px 64px;
+      color: var(--text);
+      background: var(--surface);
+      line-height: 1.5;
+    }
+
+    h1 { margin: 0 0 8px; font-size: 1.8rem; }
+    h2 { margin: 0 0 18px; font-size: 1.15rem; }
+    p, .hint { color: var(--muted); }
+    .intro { margin: 0 0 28px; }
+
+    section {
+      margin: 22px 0;
+      padding: 20px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 18px;
+    }
+
+    .field { display: grid; gap: 7px; align-content: start; }
+    label, legend { font-weight: 600; }
+    .hint { margin: 0; font-size: .86rem; }
+
+    /* Shared control styles */
+    input, select, button {
+      font: inherit;
+    }
+
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+    select {
+      width: 100%;
+      min-height: 42px;
+      padding: 9px 12px;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    input::placeholder { color: var(--muted); opacity: 1; }
+
+    input:hover, select:hover { border-color: var(--muted); }
+
+    input:focus-visible, select:focus-visible, button:focus-visible {
+      outline: 3px solid color-mix(in srgb, var(--focus) 55%, transparent);
+      outline-offset: 2px;
+      border-color: var(--focus);
+    }
+
+    input:disabled, select:disabled, button:disabled {
+      opacity: .48;
+      cursor: not-allowed;
+    }
+
+    input:invalid:not(:placeholder-shown) {
+      border-color: #d64b4b;
+    }
+
+    /* Native select */
+    .select-native { appearance: auto; }
+
+    /* Custom select: appearance and arrow are controlled by CSS */
+    .select-custom {
+      appearance: none;
+      padding-right: 42px;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='%23888888' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 6 5 5 5-5'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 13px center;
+    }
+
+    /* Buttons */
+    button {
+      min-height: 42px;
+      padding: 9px 16px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      color: var(--text);
+      background: color-mix(in srgb, CanvasText 7%, Canvas);
+      cursor: pointer;
+      transition: background-color .15s, border-color .15s, transform .08s;
+    }
+
+    button:hover:not(:disabled) {
+      background: color-mix(in srgb, CanvasText 13%, Canvas);
+      border-color: var(--muted);
+    }
+
+    button:active:not(:disabled) { transform: translateY(1px); }
+
+    button.primary {
+      color: white;
+      background: #5544c8;
+      border-color: #5544c8;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: #4434ae;
+      border-color: #4434ae;
+    }
+
+    .button-row { display: flex; flex-wrap: wrap; gap: 10px; }
+
+    /* Checkboxes and radio buttons */
+    .choice {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-weight: 400;
+    }
+
+    input[type="checkbox"], input[type="radio"] {
+      width: 18px;
+      height: 18px;
+      margin: 0;
+      accent-color: #6d5ce8;
+    }
+
+    input[type="range"] { width: 100%; accent-color: #6d5ce8; }
+    input[type="color"] {
+      width: 48px;
+      height: 42px;
+      padding: 3px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+    }
+
+    fieldset {
+      min-width: 0;
+      margin: 0;
+      padding: 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    fieldset legend { padding: 0 6px; }
+    .stack { display: grid; gap: 10px; }
+
+    output { font-variant-numeric: tabular-nums; }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>CSS Form Controls Test</h1>
+    <p class="intro">Select・Button・Input の標準表示、CSS による外観変更、状態セレクターを確認するためのテストページです。</p>
+  </header>
+
+  <form id="control-test">
+    <section>
+      <h2>1. Select</h2>
+      <div class="grid">
+        <div class="field">
+          <label for="native-select">Native select</label>
+          <select id="native-select" class="select-native">
+            <option value="">選択してください</option>
+            <option>Option A</option>
+            <option>Option B</option>
+            <option>Option C</option>
+          </select>
+          <p class="hint">ブラウザー標準の外観。</p>
+        </div>
+        <div class="field">
+          <label for="custom-select">Custom select</label>
+          <select id="custom-select" class="select-custom">
+            <option value="">選択してください</option>
+            <option>Option A</option>
+            <option>Option B</option>
+            <option>Option C</option>
+          </select>
+          <p class="hint">appearance: none と背景画像で矢印を変更。</p>
+        </div>
+        <div class="field">
+          <label for="disabled-select">Disabled select</label>
+          <select id="disabled-select" disabled>
+            <option>選択できません</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>2. Button</h2>
+      <div class="button-row">
+        <button type="button">Normal</button>
+        <button type="button" class="primary">Primary</button>
+        <button type="button" disabled>Disabled</button>
+        <button type="reset">Reset form</button>
+      </div>
+      <p class="hint">各ボタンで hover・active・focus-visible・disabled を確認できます。</p>
+    </section>
+
+    <section>
+      <h2>3. Text inputs</h2>
+      <div class="grid">
+        <div class="field">
+          <label for="text-input">Text</label>
+          <input id="text-input" type="text" placeholder="テキストを入力">
+        </div>
+        <div class="field">
+          <label for="search-input">Search</label>
+          <input id="search-input" type="search" placeholder="検索">
+        </div>
+        <div class="field">
+          <label for="email-input">Email (required)</label>
+          <input id="email-input" type="email" placeholder="name@example.com" required>
+        </div>
+        <div class="field">
+          <label for="number-input">Number</label>
+          <input id="number-input" type="number" min="0" max="100" value="42">
+        </div>
+        <div class="field">
+          <label for="password-input">Password</label>
+          <input id="password-input" type="password" value="sample-password">
+        </div>
+        <div class="field">
+          <label for="disabled-input">Disabled</label>
+          <input id="disabled-input" type="text" value="編集できません" disabled>
+        </div>
+      </div>
+      <p class="hint">Email 欄を空のまま送信すると :invalid の表示を確認できます。</p>
+    </section>
+
+    <section>
+      <h2>4. Other input types</h2>
+      <div class="grid">
+        <div class="field">
+          <label for="date-input">Date</label>
+          <input id="date-input" type="date">
+        </div>
+        <div class="field">
+          <label for="time-input">Time</label>
+          <input id="time-input" type="time">
+        </div>
+        <div class="field">
+          <label for="color-input">Color</label>
+          <input id="color-input" type="color" value="#6d5ce8">
+        </div>
+        <div class="field">
+          <label for="range-input">Range: <output id="range-value">50</output></label>
+          <input id="range-input" type="range" min="0" max="100" value="50">
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>5. Checkbox and radio</h2>
+      <div class="grid">
+        <fieldset>
+          <legend>Checkbox</legend>
+          <div class="stack">
+            <label class="choice"><input type="checkbox" checked> Checked</label>
+            <label class="choice"><input type="checkbox"> Unchecked</label>
+            <label class="choice"><input type="checkbox" disabled> Disabled</label>
+          </div>
+        </fieldset>
+        <fieldset>
+          <legend>Radio</legend>
+          <div class="stack">
+            <label class="choice"><input type="radio" name="radio-demo" value="a" checked> Option A</label>
+            <label class="choice"><input type="radio" name="radio-demo" value="b"> Option B</label>
+            <label class="choice"><input type="radio" name="radio-demo" value="c" disabled> Disabled</label>
+          </div>
+        </fieldset>
+      </div>
+    </section>
+
+    <section>
+      <h2>6. Form actions</h2>
+      <div class="button-row">
+        <button class="primary" type="submit">Submit</button>
+        <button type="reset">Reset</button>
+      </div>
+      <p id="form-message" class="hint" role="status">送信すると、このページ内で結果を表示します。</p>
+    </section>
+  </form>
+
+  <script>
+    const range = document.querySelector("#range-input");
+    const rangeValue = document.querySelector("#range-value");
+    range.addEventListener("input", () => {
+      rangeValue.value = range.value;
+    });
+
+    document.querySelector("#control-test").addEventListener("submit", (event) => {
+      event.preventDefault();
+      document.querySelector("#form-message").textContent = "Submit event fired.";
+    });
+  </script>
+</body>
+</html>

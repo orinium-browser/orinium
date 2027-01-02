@@ -1,0 +1,1368 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="color-scheme" content="light dark" />
+        <meta name="theme-color" content="#171923" />
+        <meta
+            name="description"
+            content="A modern web platform rendering and interaction test page for Orinium."
+        />
+        <title>Orinium · Modern Web Test</title>
+        <style>
+            @layer reset, base, components, utilities;
+            @layer reset {
+                *,
+                *::before,
+                *::after {
+                    box-sizing: border-box;
+                }
+                html {
+                    scroll-behavior: smooth;
+                    scrollbar-gutter: stable;
+                }
+                body,
+                h1,
+                h2,
+                h3,
+                p,
+                ul,
+                ol,
+                figure {
+                    margin: 0;
+                }
+                button,
+                input,
+                textarea,
+                select {
+                    font: inherit;
+                }
+                button {
+                    cursor: pointer;
+                }
+                img,
+                svg,
+                canvas {
+                    display: block;
+                    max-width: 100%;
+                }
+            }
+            @layer base {
+                :root {
+                    color-scheme: light dark;
+                    --bg: #f5f6fa;
+                    --surface: #fff;
+                    --surface-2: #eef0f6;
+                    --text: #202331;
+                    --muted: #6b7183;
+                    --line: #dfe2eb;
+                    --accent: #6658e8;
+                    --accent-2: #12a88a;
+                    --danger: #d94c65;
+                    --shadow: 0 12px 36px rgb(27 31 52 / 0.09);
+                    --radius: 18px;
+                    --content: 1180px;
+                    font-family:
+                        Inter,
+                        ui-sans-serif,
+                        system-ui,
+                        -apple-system,
+                        BlinkMacSystemFont,
+                        "Segoe UI",
+                        sans-serif;
+                    font-synthesis: none;
+                    text-rendering: optimizeLegibility;
+                }
+                :root[data-theme="dark"] {
+                    --bg: #11131b;
+                    --surface: #1a1d29;
+                    --surface-2: #242838;
+                    --text: #edf0fa;
+                    --muted: #a0a7ba;
+                    --line: #34394b;
+                    --accent: #a49aff;
+                    --accent-2: #54d7b6;
+                    --danger: #ff8195;
+                    --shadow: 0 12px 36px rgb(0 0 0 / 0.25);
+                }
+                @media (prefers-color-scheme: dark) {
+                    :root:not([data-theme="light"]) {
+                        --bg: #11131b;
+                        --surface: #1a1d29;
+                        --surface-2: #242838;
+                        --text: #edf0fa;
+                        --muted: #a0a7ba;
+                        --line: #34394b;
+                        --accent: #a49aff;
+                        --accent-2: #54d7b6;
+                        --danger: #ff8195;
+                        --shadow: 0 12px 36px rgb(0 0 0 / 0.25);
+                    }
+                }
+                body {
+                    background: var(--bg);
+                    color: var(--text);
+                    line-height: 1.55;
+                    min-height: 100vh;
+                }
+                a {
+                    color: var(--accent);
+                    text-underline-offset: 0.2em;
+                }
+                :focus-visible {
+                    outline: 3px solid var(--accent);
+                    outline-offset: 3px;
+                }
+                ::selection {
+                    background: color-mix(
+                        in srgb,
+                        var(--accent) 28%,
+                        transparent
+                    );
+                }
+                .muted {
+                    color: var(--muted);
+                }
+                .eyebrow {
+                    color: var(--accent);
+                    font-size: 0.75rem;
+                    font-weight: 800;
+                    letter-spacing: 0.13em;
+                    text-transform: uppercase;
+                }
+                .wrap {
+                    width: min(var(--content), calc(100% - 40px));
+                    margin-inline: auto;
+                }
+            }
+            @layer components {
+                .topbar {
+                    position: sticky;
+                    inset-block-start: 0;
+                    z-index: 20;
+                    border-bottom: 1px solid var(--line);
+                    background: color-mix(
+                        in srgb,
+                        var(--surface) 84%,
+                        transparent
+                    );
+                    backdrop-filter: blur(18px) saturate(1.5);
+                }
+                .nav {
+                    min-height: 66px;
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    gap: 20px;
+                }
+                .brand {
+                    display: flex;
+                    align-items: center;
+                    gap: 10px;
+                    color: var(--text);
+                    text-decoration: none;
+                    font-weight: 850;
+                    letter-spacing: -0.04em;
+                }
+                .brand-mark {
+                    width: 30px;
+                    aspect-ratio: 1;
+                    display: grid;
+                    place-items: center;
+                    color: white;
+                    border-radius: 10px;
+                    background: linear-gradient(135deg, #8274ff, #20b99c);
+                    box-shadow: 0 5px 18px #6658e855;
+                }
+                .navlinks {
+                    display: flex;
+                    align-items: center;
+                    gap: clamp(12px, 2vw, 26px);
+                }
+                .navlinks a {
+                    color: var(--muted);
+                    text-decoration: none;
+                    font-size: 0.9rem;
+                    font-weight: 650;
+                }
+                .navlinks a:hover {
+                    color: var(--accent);
+                }
+                .btn {
+                    border: 1px solid var(--line);
+                    border-radius: 999px;
+                    padding: 9px 15px;
+                    background: var(--surface);
+                    color: var(--text);
+                    font-weight: 700;
+                    transition:
+                        transform 0.18s,
+                        border-color 0.18s,
+                        background 0.18s;
+                }
+                .btn:hover {
+                    transform: translateY(-2px);
+                    border-color: var(--accent);
+                }
+                .btn.primary {
+                    background: var(--accent);
+                    border-color: var(--accent);
+                    color: white;
+                }
+                .btn:active {
+                    transform: translateY(0) scale(0.97);
+                }
+                .hero {
+                    padding-block: clamp(54px, 9vw, 112px) 54px;
+                    display: grid;
+                    grid-template-columns: minmax(0, 1.3fr) minmax(
+                            260px,
+                            0.7fr
+                        );
+                    gap: 48px;
+                    align-items: center;
+                }
+                h1 {
+                    max-width: 780px;
+                    margin-block: 13px 18px;
+                    font-size: clamp(2.65rem, 7vw, 5.8rem);
+                    line-height: 0.99;
+                    letter-spacing: -0.075em;
+                }
+                .gradient-text {
+                    color: var(--accent);
+                    background: linear-gradient(
+                        100deg,
+                        var(--accent),
+                        var(--accent-2)
+                    );
+                    background-clip: text;
+                    -webkit-text-fill-color: transparent;
+                }
+                .hero p {
+                    max-width: 650px;
+                    color: var(--muted);
+                    font-size: clamp(1rem, 1.7vw, 1.18rem);
+                }
+                .hero-actions {
+                    display: flex;
+                    gap: 10px;
+                    flex-wrap: wrap;
+                    margin-top: 25px;
+                }
+                .hero-art {
+                    min-height: 280px;
+                    display: grid;
+                    place-items: center;
+                    position: relative;
+                    isolation: isolate;
+                }
+                .orb {
+                    width: min(290px, 70vw);
+                    aspect-ratio: 1;
+                    border-radius: 42% 58% 64% 36% / 42% 42% 58% 58%;
+                    background:
+                        radial-gradient(
+                            circle at 30% 25%,
+                            #fff9 0 4%,
+                            transparent 25%
+                        ),
+                        conic-gradient(
+                            from 30deg,
+                            #6d5ce7,
+                            #29c7a2,
+                            #68a7ff,
+                            #6d5ce7
+                        );
+                    filter: drop-shadow(0 25px 40px #6658e844);
+                    animation: float 9s ease-in-out infinite alternate;
+                }
+                .orb::after {
+                    content: "";
+                    position: absolute;
+                    inset: 13%;
+                    border: 1px solid #ffffff99;
+                    border-radius: 50%;
+                    transform: rotate(-25deg) scaleX(1.35);
+                }
+                @keyframes float {
+                    to {
+                        transform: translateY(-14px) rotate(18deg);
+                        border-radius: 58% 42% 35% 65% / 55% 62% 38% 45%;
+                    }
+                }
+                .section {
+                    padding-block: 34px 58px;
+                    scroll-margin-top: 90px;
+                }
+                .section-head {
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: end;
+                    gap: 20px;
+                    margin-bottom: 20px;
+                }
+                h2 {
+                    font-size: clamp(1.55rem, 3vw, 2.2rem);
+                    letter-spacing: -0.045em;
+                }
+                h3 {
+                    font-size: 1.05rem;
+                    letter-spacing: -0.02em;
+                }
+                .grid {
+                    display: grid;
+                    grid-template-columns: repeat(12, minmax(0, 1fr));
+                    gap: 16px;
+                }
+                .card {
+                    min-width: 0;
+                    padding: 22px;
+                    border: 1px solid var(--line);
+                    border-radius: var(--radius);
+                    background: var(--surface);
+                    box-shadow: var(--shadow);
+                }
+                .span-4 {
+                    grid-column: span 4;
+                }
+                .span-6 {
+                    grid-column: span 6;
+                }
+                .span-8 {
+                    grid-column: span 8;
+                }
+                .span-12 {
+                    grid-column: span 12;
+                }
+                .card p {
+                    color: var(--muted);
+                }
+                .stat {
+                    font-size: 2.3rem;
+                    line-height: 1.15;
+                    font-weight: 850;
+                    letter-spacing: -0.06em;
+                    margin-block: 9px 4px;
+                }
+                .pill {
+                    display: inline-flex;
+                    padding: 4px 9px;
+                    border-radius: 99px;
+                    color: var(--accent);
+                    background: color-mix(
+                        in srgb,
+                        var(--accent) 12%,
+                        transparent
+                    );
+                    font-size: 0.76rem;
+                    font-weight: 750;
+                }
+                .feed {
+                    display: grid;
+                    gap: 12px;
+                }
+                .post {
+                    display: grid;
+                    grid-template-columns: 42px minmax(0, 1fr) auto;
+                    gap: 13px;
+                    align-items: start;
+                    padding: 15px;
+                    border: 1px solid var(--line);
+                    border-radius: 14px;
+                    background: var(--surface);
+                }
+                .avatar {
+                    width: 42px;
+                    aspect-ratio: 1;
+                    display: grid;
+                    place-items: center;
+                    border-radius: 14px;
+                    background: linear-gradient(145deg, #8376ff, #18b99a);
+                    color: white;
+                    font-weight: 850;
+                }
+                .post p {
+                    color: var(--muted);
+                    font-size: 0.9rem;
+                    margin-top: 4px;
+                }
+                .toolbar {
+                    display: flex;
+                    gap: 8px;
+                    align-items: center;
+                    flex-wrap: wrap;
+                }
+                .field {
+                    width: 100%;
+                    border: 1px solid var(--line);
+                    border-radius: 12px;
+                    padding: 11px 13px;
+                    color: var(--text);
+                    background: var(--bg);
+                }
+                .field:focus {
+                    outline: 2px solid var(--accent);
+                    border-color: transparent;
+                }
+                .demo-form {
+                    display: grid;
+                    gap: 12px;
+                }
+                .demo-form label {
+                    display: grid;
+                    gap: 5px;
+                    font-size: 0.86rem;
+                    font-weight: 700;
+                }
+                .progress {
+                    height: 9px;
+                    border-radius: 20px;
+                    overflow: hidden;
+                    background: var(--surface-2);
+                }
+                .progress > span {
+                    display: block;
+                    width: 68%;
+                    height: 100%;
+                    background: linear-gradient(
+                        90deg,
+                        var(--accent),
+                        var(--accent-2)
+                    );
+                    border-radius: inherit;
+                }
+                .code {
+                    overflow: auto;
+                    padding: 16px;
+                    border-radius: 12px;
+                    background: #171923;
+                    color: #e4e7f3;
+                    font:
+                        0.83rem/1.65 ui-monospace,
+                        SFMono-Regular,
+                        Consolas,
+                        monospace;
+                    tab-size: 2;
+                }
+                .code .kw {
+                    color: #c5a6ff;
+                }
+                .code .str {
+                    color: #a4e5c2;
+                }
+                .code .fn {
+                    color: #8bc9ff;
+                }
+                .table-wrap {
+                    overflow-x: auto;
+                }
+                table {
+                    width: 100%;
+                    border-collapse: collapse;
+                    font-size: 0.9rem;
+                }
+                th,
+                td {
+                    padding: 12px 10px;
+                    border-bottom: 1px solid var(--line);
+                    text-align: left;
+                    white-space: nowrap;
+                }
+                th {
+                    color: var(--muted);
+                    font-size: 0.75rem;
+                    text-transform: uppercase;
+                    letter-spacing: 0.08em;
+                }
+                .tag-list {
+                    display: flex;
+                    flex-wrap: wrap;
+                    gap: 8px;
+                }
+                .tag {
+                    padding: 6px 10px;
+                    border: 1px solid var(--line);
+                    border-radius: 8px;
+                    font-size: 0.82rem;
+                }
+                .canvas-wrap {
+                    position: relative;
+                }
+                canvas {
+                    width: 100%;
+                    height: 190px;
+                    border-radius: 12px;
+                    background: var(--surface-2);
+                }
+                dialog {
+                    width: min(480px, calc(100% - 30px));
+                    border: 1px solid var(--line);
+                    border-radius: 20px;
+                    padding: 25px;
+                    color: var(--text);
+                    background: var(--surface);
+                    box-shadow: var(--shadow);
+                    margin: auto;
+                }
+                dialog::backdrop {
+                    background: #090b15a8;
+                    backdrop-filter: blur(5px);
+                }
+                .footer {
+                    border-top: 1px solid var(--line);
+                    padding-block: 30px;
+                    color: var(--muted);
+                    font-size: 0.85rem;
+                }
+                .reveal {
+                    opacity: 0;
+                    translate: 0 18px;
+                    transition:
+                        opacity 0.65s ease,
+                        translate 0.65s ease;
+                }
+                .reveal.visible {
+                    opacity: 1;
+                    translate: 0 0;
+                }
+                .toast {
+                    position: fixed;
+                    z-index: 50;
+                    inset: auto 20px 20px auto;
+                    max-width: min(360px, calc(100% - 40px));
+                    padding: 13px 17px;
+                    border-radius: 12px;
+                    color: white;
+                    background: #202331;
+                    box-shadow: var(--shadow);
+                    opacity: 0;
+                    translate: 0 10px;
+                    pointer-events: none;
+                    transition: 0.25s;
+                }
+                .toast.show {
+                    opacity: 1;
+                    translate: 0 0;
+                }
+                .menu-button {
+                    display: none;
+                }
+            }
+            @layer utilities {
+                .mt-3 {
+                    margin-top: 12px;
+                }
+                .mt-4 {
+                    margin-top: 16px;
+                }
+                .between {
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    gap: 12px;
+                }
+                .nowrap {
+                    white-space: nowrap;
+                }
+            }
+            /* Container queries exercise component-level responsive layout. */
+            .container-demo {
+                container-type: inline-size;
+            }
+            .container-inner {
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                gap: 12px;
+            }
+            @container (max-width: 440px) {
+                .container-inner {
+                    grid-template-columns: 1fr;
+                }
+            }
+            @supports (display: grid) and
+                (color: color-mix(in srgb, white, black)) {
+                .support-note::after {
+                    content: " · modern CSS supported";
+                    color: var(--accent-2);
+                }
+            }
+            @media (max-width: 760px) {
+                .hero {
+                    grid-template-columns: 1fr;
+                    gap: 20px;
+                }
+                .hero-art {
+                    min-height: 210px;
+                }
+                .orb {
+                    width: 190px;
+                }
+                .span-4,
+                .span-6,
+                .span-8 {
+                    grid-column: span 12;
+                }
+                .navlinks {
+                    display: none;
+                    position: absolute;
+                    inset: 66px 0 auto;
+                    padding: 18px 20px;
+                    background: var(--surface);
+                    border-bottom: 1px solid var(--line);
+                    flex-direction: column;
+                    align-items: stretch;
+                }
+                .navlinks.open {
+                    display: flex;
+                }
+                .menu-button {
+                    display: inline-flex;
+                }
+                .section-head {
+                    align-items: start;
+                    flex-direction: column;
+                }
+            }
+            @media (prefers-reduced-motion: reduce) {
+                *,
+                *::before,
+                *::after {
+                    scroll-behavior: auto !important;
+                    animation-duration: 0.01ms !important;
+                    transition-duration: 0.01ms !important;
+                }
+                .reveal {
+                    opacity: 1;
+                    translate: none;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <header class="topbar">
+            <nav class="nav wrap" aria-label="Main navigation">
+                <a class="brand" href="#top"
+                    ><span class="brand-mark">O</span
+                    ><span>orinium<span class="muted">/lab</span></span></a
+                >
+                <div class="navlinks" id="navlinks">
+                    <a href="#overview">Overview</a
+                    ><a href="#components">Components</a
+                    ><a href="#interactions">Interactions</a
+                    ><a href="#platform">Platform APIs</a>
+                </div>
+                <div class="toolbar">
+                    <button
+                        class="btn"
+                        id="themeToggle"
+                        type="button"
+                        aria-label="Toggle color theme"
+                    >
+                        ◐ Theme
+                    </button>
+                    <button
+                        class="btn menu-button"
+                        id="menuToggle"
+                        type="button"
+                        aria-expanded="false"
+                        aria-controls="navlinks"
+                    >
+                        ☰
+                    </button>
+                </div>
+            </nav>
+        </header>
+
+        <main id="top">
+            <section class="hero wrap">
+                <div>
+                    <div class="eyebrow">
+                        Browser compatibility · rendering laboratory
+                    </div>
+                    <h1>
+                        Modern web,<br /><span class="gradient-text"
+                            >under the microscope.</span
+                        >
+                    </h1>
+                    <p>
+                        A single-page stress test for layout, typography,
+                        compositing, events, forms, custom elements and modern
+                        browser APIs. Built to expose rendering differences, not
+                        to imitate any one website.
+                    </p>
+                    <div class="hero-actions">
+                        <a class="btn primary" href="#components"
+                            >Explore test cases ↓</a
+                        >
+                        <button class="btn" id="dialogOpen" type="button">
+                            Open native dialog
+                        </button>
+                    </div>
+                </div>
+                <div class="hero-art" aria-hidden="true">
+                    <div class="orb"></div>
+                </div>
+            </section>
+
+            <section class="section wrap" id="overview">
+                <div class="section-head">
+                    <div>
+                        <div class="eyebrow">01 / Overview</div>
+                        <h2>At-a-glance dashboard</h2>
+                    </div>
+                    <span class="pill">Live DOM</span>
+                </div>
+                <div class="grid">
+                    <article class="card span-4 reveal">
+                        <div class="muted">Rendering surface</div>
+                        <div class="stat">HTML5</div>
+                        <p>
+                            Semantic structure, landmarks and accessible
+                            controls.
+                        </p>
+                    </article>
+                    <article class="card span-4 reveal">
+                        <div class="muted">Layout systems</div>
+                        <div class="stat">Grid + Flex</div>
+                        <p>
+                            Nested grids, intrinsic sizing, sticky and
+                            responsive layout.
+                        </p>
+                    </article>
+                    <article class="card span-4 reveal">
+                        <div class="muted">Interaction layer</div>
+                        <div class="stat" id="counter">0 events</div>
+                        <p>
+                            Click, input, keyboard, pointer and history events.
+                        </p>
+                    </article>
+                    <article class="card span-8 reveal">
+                        <div class="between">
+                            <h3>Rendering workload</h3>
+                            <span class="pill">CSS animation</span>
+                        </div>
+                        <p class="mt-3">
+                            A composited gradient and animated geometry.
+                        </p>
+                        <div
+                            class="progress mt-4"
+                            role="progressbar"
+                            aria-label="Example progress"
+                            aria-valuenow="68"
+                            aria-valuemin="0"
+                            aria-valuemax="100"
+                        >
+                            <span></span>
+                        </div>
+                    </article>
+                    <article class="card span-4 reveal">
+                        <div class="eyebrow">Environment</div>
+                        <h3 class="mt-3" id="environment">Detecting…</h3>
+                        <p class="mt-3" id="viewport"></p>
+                    </article>
+                </div>
+            </section>
+
+            <section class="section wrap" id="components">
+                <div class="section-head">
+                    <div>
+                        <div class="eyebrow">02 / Components</div>
+                        <h2>Content-rich layouts</h2>
+                    </div>
+                    <p class="muted">Responsive · nested · scrollable</p>
+                </div>
+                <div class="grid">
+                    <article class="card span-6 reveal">
+                        <div class="between">
+                            <h3>Community feed</h3>
+                            <span class="pill">Card + grid</span>
+                        </div>
+                        <div class="feed mt-4">
+                            <div class="post">
+                                <div class="avatar">A</div>
+                                <div>
+                                    <strong>Alex Morgan</strong>
+                                    <p>
+                                        Just shipped a new layout engine
+                                        experiment. Subgrid makes alignment much
+                                        easier.
+                                    </p>
+                                    <span class="muted"
+                                        >12 min ago · 18 replies</span
+                                    >
+                                </div>
+                                <button
+                                    class="btn like"
+                                    type="button"
+                                    aria-label="Like post"
+                                >
+                                    ♡
+                                </button>
+                            </div>
+                            <div class="post">
+                                <div class="avatar">J</div>
+                                <div>
+                                    <strong>Jamie Chen</strong>
+                                    <p>
+                                        Testing variable fonts, fallback stacks
+                                        and long unbroken strings:
+                                        <code
+                                            >supercalifragilisticexpialidocious</code
+                                        >.
+                                    </p>
+                                    <span class="muted"
+                                        >34 min ago · 7 replies</span
+                                    >
+                                </div>
+                                <button
+                                    class="btn like"
+                                    type="button"
+                                    aria-label="Like post"
+                                >
+                                    ♡
+                                </button>
+                            </div>
+                            <div class="post">
+                                <div class="avatar">R</div>
+                                <div>
+                                    <strong>Riley Park</strong>
+                                    <p>
+                                        Dark mode, reduced motion and keyboard
+                                        navigation should all be first-class.
+                                    </p>
+                                    <span class="muted"
+                                        >1 hr ago · 24 replies</span
+                                    >
+                                </div>
+                                <button
+                                    class="btn like"
+                                    type="button"
+                                    aria-label="Like post"
+                                >
+                                    ♡
+                                </button>
+                            </div>
+                        </div>
+                    </article>
+                    <article class="card span-6 reveal">
+                        <div class="between">
+                            <h3>Data table</h3>
+                            <span class="pill">Overflow test</span>
+                        </div>
+                        <div class="table-wrap mt-3">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Project</th>
+                                        <th>Status</th>
+                                        <th>Coverage</th>
+                                        <th>Updated</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr>
+                                        <td>Layout engine</td>
+                                        <td>
+                                            <span class="pill">Stable</span>
+                                        </td>
+                                        <td>94.8%</td>
+                                        <td>Today</td>
+                                    </tr>
+                                    <tr>
+                                        <td>DOM events</td>
+                                        <td>
+                                            <span class="pill">Testing</span>
+                                        </td>
+                                        <td>87.2%</td>
+                                        <td>Yesterday</td>
+                                    </tr>
+                                    <tr>
+                                        <td>Web APIs</td>
+                                        <td>
+                                            <span class="pill"
+                                                >In progress</span
+                                            >
+                                        </td>
+                                        <td>61.5%</td>
+                                        <td>Nov 08</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="tag-list mt-4">
+                            <span class="tag">:has()</span
+                            ><span class="tag">color-mix()</span
+                            ><span class="tag">backdrop-filter</span
+                            ><span class="tag">container queries</span
+                            ><span class="tag">clamp()</span
+                            ><span class="tag">@layer</span>
+                        </div>
+                    </article>
+                    <article class="card span-12 container-demo reveal">
+                        <div class="between">
+                            <h3>Container query component</h3>
+                            <span class="pill">Resize this card</span>
+                        </div>
+                        <p class="mt-3">
+                            The inner layout responds to its container width,
+                            rather than the viewport width.
+                        </p>
+                        <div class="container-inner mt-4">
+                            <div class="card">
+                                <strong>Panel A</strong>
+                                <p>Intrinsic sizing with minmax(0, 1fr).</p>
+                            </div>
+                            <div class="card">
+                                <strong>Panel B</strong>
+                                <p>
+                                    Container query changes this pair into a
+                                    stack.
+                                </p>
+                            </div>
+                        </div>
+                    </article>
+                </div>
+            </section>
+
+            <section class="section wrap" id="interactions">
+                <div class="section-head">
+                    <div>
+                        <div class="eyebrow">03 / Interactions</div>
+                        <h2>JavaScript playground</h2>
+                    </div>
+                    <p class="muted">Real controls, real state</p>
+                </div>
+                <div class="grid">
+                    <article class="card span-4 reveal">
+                        <h3>Form validation</h3>
+                        <form class="demo-form mt-3" id="demoForm">
+                            <label
+                                >Name
+                                <input
+                                    class="field"
+                                    name="name"
+                                    required
+                                    minlength="2"
+                                    placeholder="Ada Lovelace"
+                            /></label>
+                            <label
+                                >Email
+                                <input
+                                    class="field"
+                                    name="email"
+                                    type="email"
+                                    required
+                                    placeholder="ada@example.com"
+                            /></label>
+                            <label
+                                >Topic
+                                <select class="field" name="topic">
+                                    <option>Rendering</option>
+                                    <option>CSS layout</option>
+                                    <option>JavaScript APIs</option>
+                                </select></label
+                            >
+                            <label
+                                ><span
+                                    ><input
+                                        type="checkbox"
+                                        name="agree"
+                                        required
+                                    />
+                                    I agree to the demo terms</span
+                                ></label
+                            >
+                            <button class="btn primary" type="submit">
+                                Validate form
+                            </button>
+                        </form>
+                    </article>
+                    <article class="card span-4 reveal">
+                        <h3>Canvas drawing</h3>
+                        <p class="mt-3">
+                            Canvas 2D API, device pixel ratio and resize
+                            handling.
+                        </p>
+                        <div class="canvas-wrap mt-3">
+                            <canvas
+                                id="chart"
+                                aria-label="Animated sample chart"
+                            ></canvas>
+                        </div>
+                        <button class="btn mt-3" id="redraw" type="button">
+                            Redraw canvas
+                        </button>
+                    </article>
+                    <article class="card span-4 reveal">
+                        <h3>Event playground</h3>
+                        <p class="mt-3">
+                            Try clicking, typing, or pressing keys while this
+                            panel is focused.
+                        </p>
+                        <input
+                            class="field mt-3"
+                            id="eventInput"
+                            placeholder="Type to emit input events"
+                        />
+                        <div class="between mt-4">
+                            <span class="muted">Local event count</span
+                            ><strong id="localEvents">0</strong>
+                        </div>
+                        <button class="btn mt-3" id="toastButton" type="button">
+                            Show toast notification
+                        </button>
+                        <p class="muted mt-3" id="keyOutput">
+                            Keyboard: waiting…
+                        </p>
+                    </article>
+                    <article class="card span-12 reveal">
+                        <div class="between">
+                            <h3>Custom element + shadow DOM</h3>
+                            <span class="pill">Web Components</span>
+                        </div>
+                        <p class="mt-3">
+                            The component below owns an isolated shadow tree and
+                            styles.
+                        </p>
+                        <status-chip
+                            class="mt-3"
+                            label="Custom element connected"
+                            status="online"
+                        ></status-chip>
+                    </article>
+                </div>
+            </section>
+
+            <section class="section wrap" id="platform">
+                <div class="section-head">
+                    <div>
+                        <div class="eyebrow">04 / Platform APIs</div>
+                        <h2>Browser feature probes</h2>
+                    </div>
+                    <span class="pill support-note">Feature detection</span>
+                </div>
+                <div class="grid">
+                    <article class="card span-6 reveal">
+                        <h3>API availability</h3>
+                        <div class="table-wrap mt-3">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Feature</th>
+                                        <th>Availability</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="featureRows"></tbody>
+                            </table>
+                        </div>
+                    </article>
+                    <article class="card span-6 reveal">
+                        <h3>History API + URL state</h3>
+                        <p class="mt-3">
+                            Change the hash and browser history without
+                            reloading the page.
+                        </p>
+                        <div class="toolbar mt-4">
+                            <button class="btn" id="pushState" type="button">
+                                Push state</button
+                            ><button class="btn" id="backState" type="button">
+                                Back
+                            </button>
+                        </div>
+                        <p class="muted mt-3" id="historyOutput">
+                            Current URL: —
+                        </p>
+                    </article>
+                    <article class="card span-12 reveal">
+                        <div class="between">
+                            <h3>Code sample</h3>
+                            <button class="btn" id="copyCode" type="button">
+                                Copy snippet
+                            </button>
+                        </div>
+                        <pre
+                            class="code mt-3"
+                        ><code><span class="kw">const</span> observer = <span class="kw">new</span> <span class="fn">IntersectionObserver</span>((entries) =&gt; {
+  entries.forEach(({ isIntersecting, target }) =&gt; {
+    <span class="kw">if</span> (isIntersecting) target.classList.add(<span class="str">"visible"</span>);
+  });
+}, { threshold: <span class="str">0.12</span> });
+
+document.querySelectorAll(<span class="str">".reveal"</span>).forEach(el =&gt; observer.observe(el));</code></pre>
+                    </article>
+                </div>
+            </section>
+        </main>
+
+        <footer class="footer">
+            <div class="wrap between">
+                <span>© 2026 Orinium Rendering Lab</span
+                ><span>Built with native HTML · CSS · JavaScript</span>
+            </div>
+        </footer>
+        <div class="toast" id="toast" role="status" aria-live="polite"></div>
+        <dialog id="demoDialog">
+            <div class="eyebrow">Native HTML dialog</div>
+            <h2 class="mt-3">A top-layer element</h2>
+            <p class="muted mt-3">
+                This dialog uses showModal(), a backdrop, focus management and
+                Escape-to-close behavior provided by the browser.
+            </p>
+            <div class="toolbar mt-4">
+                <button class="btn primary" id="dialogClose" type="button">
+                    Close dialog
+                </button>
+            </div>
+        </dialog>
+
+        <script>
+            "use strict";
+
+            // A tiny custom element with an encapsulated shadow tree.
+            class StatusChip extends HTMLElement {
+                connectedCallback() {
+                    const label = this.getAttribute("label") || "Status";
+                    const status = this.getAttribute("status") || "unknown";
+                    const root = this.attachShadow({ mode: "open" });
+                    root.innerHTML = `
+          <style>
+            :host { display:inline-block; font: 700 13px/1.2 system-ui,sans-serif; }
+            .chip { display:inline-flex; align-items:center; gap:8px; padding:9px 12px; border:1px solid var(--line, #ddd); border-radius:999px; color:var(--text, #222); background:var(--surface-2, #eee); }
+            .dot { width:8px; height:8px; border-radius:50%; background:#20b98a; box-shadow:0 0 0 4px #20b98a22; }
+          </style>
+          <span class="chip"><span class="dot"></span><span>${label}</span><small>${status}</small></span>`;
+                }
+            }
+            customElements.define("status-chip", StatusChip);
+
+            const $ = (selector, root = document) =>
+                root.querySelector(selector);
+            let totalEvents = 0;
+            let localEvents = 0;
+            function countEvent() {
+                totalEvents++;
+                $("#counter").textContent = `${totalEvents} events`;
+                localEvents++;
+                $("#localEvents").textContent = localEvents;
+            }
+            function showToast(message) {
+                const toast = $("#toast");
+                toast.textContent = message;
+                toast.classList.add("show");
+                clearTimeout(showToast.timer);
+                showToast.timer = setTimeout(
+                    () => toast.classList.remove("show"),
+                    2600,
+                );
+            }
+
+            // Theme preference is stored locally when storage is available.
+            const savedTheme = (() => {
+                try {
+                    return localStorage.getItem("orinium-theme");
+                } catch {
+                    return null;
+                }
+            })();
+            if (savedTheme === "light" || savedTheme === "dark")
+                document.documentElement.dataset.theme = savedTheme;
+            $("#themeToggle").addEventListener("click", () => {
+                const current =
+                    document.documentElement.dataset.theme ||
+                    (matchMedia("(prefers-color-scheme: dark)").matches
+                        ? "dark"
+                        : "light");
+                const next = current === "dark" ? "light" : "dark";
+                document.documentElement.dataset.theme = next;
+                try {
+                    localStorage.setItem("orinium-theme", next);
+                } catch {}
+                countEvent();
+            });
+
+            $("#menuToggle").addEventListener("click", (event) => {
+                const open = $("#navlinks").classList.toggle("open");
+                event.currentTarget.setAttribute("aria-expanded", String(open));
+                countEvent();
+            });
+            $("#navlinks").addEventListener("click", (event) => {
+                if (event.target.closest("a"))
+                    $("#navlinks").classList.remove("open");
+            });
+
+            const dialog = $("#demoDialog");
+            $("#dialogOpen").addEventListener("click", () => {
+                dialog.showModal();
+                countEvent();
+            });
+            $("#dialogClose").addEventListener("click", () => dialog.close());
+            dialog.addEventListener("close", countEvent);
+
+            document.querySelectorAll(".like").forEach((button) => {
+                button.addEventListener("click", () => {
+                    const liked = button.textContent.trim() === "♥";
+                    button.textContent = liked ? "♡" : "♥";
+                    button.style().color = liked ? "" : "var(--danger)";
+                    button.setAttribute("aria-pressed", String(!liked));
+                    countEvent();
+                });
+            });
+
+            $("#demoForm").addEventListener("submit", (event) => {
+                event.preventDefault();
+                const form = event.currentTarget;
+                if (!form.reportValidity()) return;
+                const data = Object.fromEntries(new FormData(form));
+                showToast(`Form valid · ${data.name} · ${data.topic}`);
+                countEvent();
+            });
+
+            $("#eventInput").addEventListener("input", () => {
+                countEvent();
+            });
+            $("#eventInput").addEventListener("keydown", (event) => {
+                $("#keyOutput").textContent =
+                    `Keyboard: ${event.key} · code ${event.code}`;
+            });
+            $("#toastButton").addEventListener("click", () => {
+                showToast("Hello from the Orinium event layer.");
+                countEvent();
+            });
+
+            // IntersectionObserver drives reveal transitions as sections enter the viewport.
+            if ("IntersectionObserver" in window) {
+                const observer = new IntersectionObserver(
+                    (entries) => {
+                        entries.forEach((entry) => {
+                            if (entry.isIntersecting) {
+                                entry.target.classList.add("visible");
+                                observer.unobserve(entry.target);
+                            }
+                        });
+                    },
+                    { threshold: 0.12 },
+                );
+                document
+                    .querySelectorAll(".reveal")
+                    .forEach((element) => observer.observe(element));
+            } else {
+                document
+                    .querySelectorAll(".reveal")
+                    .forEach((element) => element.classList.add("visible"));
+            }
+
+            // Canvas is rendered at device-pixel resolution to test high-DPI backing stores.
+            function drawChart() {
+                const canvas = $("#chart");
+                const rect = canvas.getBoundingClientRect();
+                const dpr = Math.max(1, window.devicePixelRatio || 1);
+                canvas.width = Math.round(rect.width * dpr);
+                canvas.height = Math.round(rect.height * dpr);
+                const ctx = canvas.getContext("2d");
+                ctx.scale(dpr, dpr);
+                const width = rect.width,
+                    height = rect.height;
+                ctx.clearRect(0, 0, width, height);
+                ctx.strokeStyle = getComputedStyle(document.documentElement)
+                    .getPropertyValue("--line")
+                    .trim();
+                ctx.lineWidth = 1;
+                for (let y = 24; y < height; y += 32) {
+                    ctx.beginPath();
+                    ctx.moveTo(0, y);
+                    ctx.lineTo(width, y);
+                    ctx.stroke();
+                }
+                const gradient = ctx.createLinearGradient(0, 0, width, height);
+                gradient.addColorStop(0, "#8274ff");
+                gradient.addColorStop(1, "#20b99c");
+                ctx.beginPath();
+                for (let x = 0; x <= width; x += 3) {
+                    const y =
+                        height * 0.52 +
+                        Math.sin(x * 0.035) * 25 +
+                        Math.cos(x * 0.012) * 35;
+                    if (x === 0) ctx.moveTo(x, y);
+                    else ctx.lineTo(x, y);
+                }
+                ctx.strokeStyle = gradient;
+                ctx.lineWidth = 3;
+                ctx.stroke();
+            }
+            $("#redraw").addEventListener("click", () => {
+                drawChart();
+                countEvent();
+            });
+            new ResizeObserver(drawChart).observe($("#chart"));
+
+            const features = [
+                ["CSS Grid", CSS.supports("display", "grid")],
+                [
+                    "Container queries",
+                    CSS.supports("container-type", "inline-size"),
+                ],
+                ["Dialog element", "HTMLDialogElement" in window],
+                ["IntersectionObserver", "IntersectionObserver" in window],
+                ["ResizeObserver", "ResizeObserver" in window],
+                ["Web Components", "customElements" in window],
+                ["View Transitions", "startViewTransition" in document],
+                [
+                    "WebGL",
+                    !!document.createElement("canvas").getContext("webgl"),
+                ],
+            ];
+            $("#featureRows").innerHTML = features
+                .map(
+                    ([name, supported]) =>
+                        `<tr><td>${name}</td><td><span class="pill">${supported ? "Available" : "Unavailable"}</span></td></tr>`,
+                )
+                .join("");
+
+            $("#pushState").addEventListener("click", () => {
+                const state = { test: Date.now() };
+                history.pushState(state, "", `#state-${state.test}`);
+                updateHistory();
+                countEvent();
+            });
+            $("#backState").addEventListener("click", () => history.back());
+            function updateHistory() {
+                $("#historyOutput").textContent =
+                    `Current URL: ${location.href}`;
+            }
+            addEventListener("popstate", updateHistory);
+            updateHistory();
+
+            $("#copyCode").addEventListener("click", async () => {
+                const snippet = `const observer = new IntersectionObserver(entries => {\\n  entries.forEach(({ isIntersecting, target }) => {\\n    if (isIntersecting) target.classList.add("visible");\\n  });\\n});`;
+                try {
+                    await navigator.clipboard.writeText(snippet);
+                    showToast("Snippet copied to clipboard.");
+                } catch {
+                    showToast("Clipboard API unavailable in this context.");
+                }
+                countEvent();
+            });
+
+            function updateEnvironment() {
+                $("#environment").textContent =
+                    navigator.userAgentData?.platform ||
+                    navigator.platform ||
+                    "Unknown platform";
+                $("#viewport").textContent =
+                    `${innerWidth} × ${innerHeight}px · DPR ${devicePixelRatio}`;
+            }
+            addEventListener("resize", updateEnvironment, { passive: true });
+            updateEnvironment();
+            addEventListener(
+                "pointerdown",
+                (event) => {
+                    if (event.pointerType === "touch")
+                        document.documentElement.dataset.input = "touch";
+                },
+                { passive: true },
+            );
+        </script>
+    </body>
+</html>

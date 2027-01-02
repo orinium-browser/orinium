@@ -78,3 +78,13 @@ impl Default for NetworkConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::NetworkConfig;
+
+    #[test]
+    fn tls_verification_is_enabled_by_default() {
+        assert!(NetworkConfig::default().verify_tls);
+    }
+}

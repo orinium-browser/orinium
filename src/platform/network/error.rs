@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum NetworkError {
     // Request / protocol
     InvalidUri,
@@ -19,7 +19,9 @@ pub enum NetworkError {
     HttpRequestFailed,
     HttpResponseFailed,
     TooManyRedirects,
+    CrossOriginBodyRedirect,
     UnsupportedHttpVersion,
+    ResponseTooLarge,
 
     // Infrastructure
     InvalidIpcStatusCode,
@@ -42,7 +44,9 @@ impl std::fmt::Display for NetworkError {
             HttpRequestFailed => "HTTP request failed",
             HttpResponseFailed => "HTTP response failed",
             TooManyRedirects => "too many redirects",
+            CrossOriginBodyRedirect => "refused to resubmit a request body to another origin",
             UnsupportedHttpVersion => "unsupported HTTP version",
+            ResponseTooLarge => "response body exceeded the allowed size",
 
             InvalidIpcStatusCode => "invalid HTTP status received via IPC",
             Disconnected => "network subsystem disconnected",
