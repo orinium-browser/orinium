@@ -50,6 +50,7 @@ impl WebView {
                     body_text(),
                     module,
                     shared_port,
+                    &mut self.script,
                 );
             }
             FetchKind::Iframe { dom_id } => match Url::parse(&response.url) {

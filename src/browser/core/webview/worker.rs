@@ -52,12 +52,13 @@ impl WorkerManager {
         source: String,
         module: bool,
         shared_port: Option<u64>,
+        script: &mut ScriptRuntime,
     ) {
         self.pending.remove(&worker_id);
         if self.cancelled.remove(&worker_id) {
             return;
         }
-        let runtime = WorkerRuntime::spawn_with_endpoints(
+        match WorkerRuntime::spawn_with_endpoints(
             source,
             WorkerConfig {
                 origin,
@@ -69,9 +70,20 @@ impl WorkerManager {
             },
             worker_id,
             worker_endpoint,
-        );
-        // Dropping a replaced runtime terminates its thread.
-        self.workers.insert(worker_id, runtime);
+        ) {
+            Ok(runtime) => {
+                // Dropping a replaced runtime terminates its thread.
+                self.workers.insert(worker_id, runtime);
+            }
+            Err(message) => {
+                message_channel::release_endpoint(worker_id);
+                message_channel::release_endpoint(worker_endpoint);
+                script.send(JsTask::WorkerError {
+                    worker_id,
+                    message: format!("Failed to start worker thread: {message}"),
+                });
+            }
+        }
     }
 
     pub(super) fn on_script_failed(

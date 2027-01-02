@@ -136,6 +136,7 @@ impl WorkerRuntime {
             owner_endpoint,
             worker_endpoint,
         )
+        .expect("failed to spawn test worker thread")
     }
 
     /// Starts a worker thread on an existing endpoint pair.
@@ -147,7 +148,7 @@ impl WorkerRuntime {
         config: WorkerConfig,
         owner_endpoint: u64,
         worker_endpoint: u64,
-    ) -> Self {
+    ) -> Result<Self, String> {
         #[cfg(not(test))]
         let _ = owner_endpoint;
         let (command_tx, command_rx) = mpsc::channel();
@@ -166,10 +167,10 @@ impl WorkerRuntime {
                     thread_stop,
                 );
             })
-            .expect("failed to spawn worker thread");
+            .map_err(|error| format!("failed to spawn worker thread: {error}"))?;
         #[cfg(test)]
         let thread_id = join.thread().id();
-        Self {
+        Ok(Self {
             commands: command_tx,
             outputs: output_rx,
             stop,
@@ -179,7 +180,7 @@ impl WorkerRuntime {
             #[cfg(test)]
             thread_id,
             join: Some(join),
-        }
+        })
     }
 
     /// Endpoint the owner adopts or wraps to post to the worker.
@@ -1196,7 +1197,7 @@ fn process_worker_requests(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>
                 }
                 match loaded {
                     Ok((source, script_url)) => {
-                        let runtime = WorkerRuntime::spawn_with_endpoints(
+                        match WorkerRuntime::spawn_with_endpoints(
                             source,
                             WorkerConfig {
                                 origin,
@@ -1208,10 +1209,23 @@ fn process_worker_requests(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>
                             },
                             worker_id,
                             worker_endpoint,
-                        );
-                        with_worker_host_mut(engine.vm(), |host| {
-                            host.children.insert(worker_id, runtime);
-                        });
+                        ) {
+                            Ok(runtime) => {
+                                with_worker_host_mut(engine.vm(), |host| {
+                                    host.children.insert(worker_id, runtime);
+                                });
+                            }
+                            Err(message) => {
+                                message_channel::release_endpoint(worker_id);
+                                message_channel::release_endpoint(worker_endpoint);
+                                super::web_apis::worker_api::dispatch_worker_error(
+                                    engine.vm_mut(),
+                                    worker_id,
+                                    &format!("Failed to start worker thread: {message}"),
+                                );
+                                drain_jobs(engine.vm_mut(), Some(outputs));
+                            }
+                        }
                     }
                     Err(message) => {
                         message_channel::release_endpoint(worker_id);
