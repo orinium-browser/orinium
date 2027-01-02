@@ -891,87 +891,93 @@
 <a href=#891 id=891 data-nosnippet>891</a>                );
 <a href=#892 id=892 data-nosnippet>892</a>                <span class="self">self</span>.layout.snapshot_cache = <span class="prelude-val">None</span>;
 <a href=#893 id=893 data-nosnippet>893</a>                <span class="self">self</span>.layout.layout_dom_refs.clear();
-<a href=#894 id=894 data-nosnippet>894</a>                <span class="self">self</span>.layout.interaction_state = Arc::new(InteractionState::default());
-<a href=#895 id=895 data-nosnippet>895</a>                <span class="self">self</span>.layout.interaction_version = <span class="number">0</span>;
-<a href=#896 id=896 data-nosnippet>896</a>                style_sources_changed
-<a href=#897 id=897 data-nosnippet>897</a>            };
-<a href=#898 id=898 data-nosnippet>898</a>            <span class="kw">if </span>style_sources_changed {
-<a href=#899 id=899 data-nosnippet>899</a>                <span class="self">self</span>.layout.dirty.mark_style();
-<a href=#900 id=900 data-nosnippet>900</a>            }
-<a href=#901 id=901 data-nosnippet>901</a>            <span class="kw">let </span>ctx = <span class="self">self</span>.loader.layout_context(<span class="kw-2">&amp;</span><span class="self">self</span>.resources);
-<a href=#902 id=902 data-nosnippet>902</a>            <span class="self">self</span>.layout
-<a href=#903 id=903 data-nosnippet>903</a>                .refresh_layout_after_dom_change(ctx, <span class="kw-2">&amp;</span><span class="self">self</span>.loader.linked_css);
-<a href=#904 id=904 data-nosnippet>904</a>            <span class="self">self</span>.layout.dirty.mark_paint();
-<a href=#905 id=905 data-nosnippet>905</a>        }
-<a href=#906 id=906 data-nosnippet>906</a>    }
-<a href=#907 id=907 data-nosnippet>907</a>
-<a href=#908 id=908 data-nosnippet>908</a>    <span class="kw">fn </span>sync_dom_to_worker(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#909 id=909 data-nosnippet>909</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(doc_info) = <span class="self">self</span>.loader.document() <span class="kw">else </span>{
-<a href=#910 id=910 data-nosnippet>910</a>            <span class="kw">return</span>;
-<a href=#911 id=911 data-nosnippet>911</a>        };
-<a href=#912 id=912 data-nosnippet>912</a>        <span class="self">self</span>.script.sync_mirror(<span class="kw-2">&amp;</span>doc_info.dom);
-<a href=#913 id=913 data-nosnippet>913</a>    }
-<a href=#914 id=914 data-nosnippet>914</a>
-<a href=#915 id=915 data-nosnippet>915</a>    <span class="kw">fn </span>drain_write_backs(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#916 id=916 data-nosnippet>916</a>        <span class="kw">let </span>ctx = <span class="self">self</span>.loader.layout_context(<span class="kw-2">&amp;</span><span class="self">self</span>.resources);
-<a href=#917 id=917 data-nosnippet>917</a>        <span class="kw">let </span>(applied, submits) = <span class="self">self</span>.layout.apply_write_backs(ctx);
-<a href=#918 id=918 data-nosnippet>918</a>        <span class="kw">if </span>applied {
-<a href=#919 id=919 data-nosnippet>919</a>            <span class="self">self</span>.loader.mark_document_dirty();
-<a href=#920 id=920 data-nosnippet>920</a>            <span class="self">self</span>.script.mark_dom_dirty();
-<a href=#921 id=921 data-nosnippet>921</a>        }
-<a href=#922 id=922 data-nosnippet>922</a>        <span class="kw">if </span>!submits.is_empty() {
-<a href=#923 id=923 data-nosnippet>923</a>            <span class="self">self</span>.sync_dom_to_worker();
-<a href=#924 id=924 data-nosnippet>924</a>            <span class="kw">if </span>!<span class="self">self</span>.script.has_runtime() {
-<a href=#925 id=925 data-nosnippet>925</a>                <span class="kw">return</span>;
-<a href=#926 id=926 data-nosnippet>926</a>            }
-<a href=#927 id=927 data-nosnippet>927</a>            <span class="kw">for </span>node_id <span class="kw">in </span>submits {
-<a href=#928 id=928 data-nosnippet>928</a>                <span class="kw">let </span><span class="prelude-val">Some</span>(js_dom_id) = <span class="self">self
-<a href=#929 id=929 data-nosnippet>929</a>                    </span>.script
-<a href=#930 id=930 data-nosnippet>930</a>                    .js_dom_id_for_snapshot(<span class="kw-2">&amp;</span><span class="self">self</span>.layout.layout_dom_refs, node_id)
-<a href=#931 id=931 data-nosnippet>931</a>                <span class="kw">else </span>{
-<a href=#932 id=932 data-nosnippet>932</a>                    <span class="kw">continue</span>;
-<a href=#933 id=933 data-nosnippet>933</a>                };
-<a href=#934 id=934 data-nosnippet>934</a>                <span class="self">self</span>.script.send(JsTask::DispatchElementEvent {
-<a href=#935 id=935 data-nosnippet>935</a>                    dom_id: js_dom_id,
-<a href=#936 id=936 data-nosnippet>936</a>                    event_type: <span class="string">"submit"</span>.to_string(),
-<a href=#937 id=937 data-nosnippet>937</a>                });
-<a href=#938 id=938 data-nosnippet>938</a>            }
-<a href=#939 id=939 data-nosnippet>939</a>        }
-<a href=#940 id=940 data-nosnippet>940</a>    }
-<a href=#941 id=941 data-nosnippet>941</a>
-<a href=#942 id=942 data-nosnippet>942</a>    <span class="attr">#[cfg(test)]
-<a href=#943 id=943 data-nosnippet>943</a>    </span><span class="kw">fn </span>rebuild_styles_and_layout(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
-<a href=#944 id=944 data-nosnippet>944</a>        <span class="kw">let </span>ctx = <span class="self">self</span>.loader.layout_context(<span class="kw-2">&amp;</span><span class="self">self</span>.resources);
-<a href=#945 id=945 data-nosnippet>945</a>        <span class="self">self</span>.layout
-<a href=#946 id=946 data-nosnippet>946</a>            .rebuild_styles_and_layout(ctx, <span class="kw-2">&amp;</span><span class="self">self</span>.loader.linked_css);
-<a href=#947 id=947 data-nosnippet>947</a>    }
-<a href=#948 id=948 data-nosnippet>948</a>
-<a href=#949 id=949 data-nosnippet>949</a>    <span class="attr">#[cfg(test)]
-<a href=#950 id=950 data-nosnippet>950</a>    </span><span class="kw">fn </span>send_script(<span class="kw-2">&amp;mut </span><span class="self">self</span>, source: <span class="kw-2">&amp;</span>str, label: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) {
-<a href=#951 id=951 data-nosnippet>951</a>        <span class="self">self</span>.loader
-<a href=#952 id=952 data-nosnippet>952</a>            .send_script(source, label, <span class="kw-2">&amp;mut </span><span class="self">self</span>.script, <span class="self">self</span>.layout.layout_pending);
+<a href=#894 id=894 data-nosnippet>894</a>                <span class="self">self</span>.layout.layout_node_refs.clear();
+<a href=#895 id=895 data-nosnippet>895</a>                <span class="self">self</span>.layout.interaction_state = Arc::new(InteractionState::default());
+<a href=#896 id=896 data-nosnippet>896</a>                <span class="self">self</span>.layout.interaction_version = <span class="number">0</span>;
+<a href=#897 id=897 data-nosnippet>897</a>                style_sources_changed
+<a href=#898 id=898 data-nosnippet>898</a>            };
+<a href=#899 id=899 data-nosnippet>899</a>            <span class="kw">if </span>style_sources_changed {
+<a href=#900 id=900 data-nosnippet>900</a>                <span class="self">self</span>.layout.dirty.mark_style();
+<a href=#901 id=901 data-nosnippet>901</a>            }
+<a href=#902 id=902 data-nosnippet>902</a>            <span class="kw">let </span>ctx = <span class="self">self</span>.loader.layout_context(<span class="kw-2">&amp;</span><span class="self">self</span>.resources);
+<a href=#903 id=903 data-nosnippet>903</a>            <span class="self">self</span>.layout
+<a href=#904 id=904 data-nosnippet>904</a>                .refresh_layout_after_dom_change(ctx, <span class="kw-2">&amp;</span><span class="self">self</span>.loader.linked_css);
+<a href=#905 id=905 data-nosnippet>905</a>            <span class="self">self</span>.layout.dirty.mark_paint();
+<a href=#906 id=906 data-nosnippet>906</a>        }
+<a href=#907 id=907 data-nosnippet>907</a>    }
+<a href=#908 id=908 data-nosnippet>908</a>
+<a href=#909 id=909 data-nosnippet>909</a>    <span class="kw">fn </span>sync_dom_to_worker(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#910 id=910 data-nosnippet>910</a>        <span class="kw">let </span><span class="prelude-val">Some</span>(doc_info) = <span class="self">self</span>.loader.document() <span class="kw">else </span>{
+<a href=#911 id=911 data-nosnippet>911</a>            <span class="kw">return</span>;
+<a href=#912 id=912 data-nosnippet>912</a>        };
+<a href=#913 id=913 data-nosnippet>913</a>        <span class="self">self</span>.script.sync_mirror(<span class="kw-2">&amp;</span>doc_info.dom);
+<a href=#914 id=914 data-nosnippet>914</a>    }
+<a href=#915 id=915 data-nosnippet>915</a>
+<a href=#916 id=916 data-nosnippet>916</a>    <span class="kw">fn </span>drain_write_backs(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#917 id=917 data-nosnippet>917</a>        <span class="kw">let </span>ctx = <span class="self">self</span>.loader.layout_context(<span class="kw-2">&amp;</span><span class="self">self</span>.resources);
+<a href=#918 id=918 data-nosnippet>918</a>        <span class="kw">let </span>(applied, submits) = <span class="self">self</span>.layout.apply_write_backs(ctx);
+<a href=#919 id=919 data-nosnippet>919</a>        <span class="kw">if </span>applied {
+<a href=#920 id=920 data-nosnippet>920</a>            <span class="self">self</span>.loader.mark_document_dirty();
+<a href=#921 id=921 data-nosnippet>921</a>            <span class="self">self</span>.script.mark_dom_dirty();
+<a href=#922 id=922 data-nosnippet>922</a>        }
+<a href=#923 id=923 data-nosnippet>923</a>        <span class="kw">if </span>!submits.is_empty() {
+<a href=#924 id=924 data-nosnippet>924</a>            <span class="self">self</span>.sync_dom_to_worker();
+<a href=#925 id=925 data-nosnippet>925</a>            <span class="kw">if </span>!<span class="self">self</span>.script.has_runtime() {
+<a href=#926 id=926 data-nosnippet>926</a>                <span class="kw">return</span>;
+<a href=#927 id=927 data-nosnippet>927</a>            }
+<a href=#928 id=928 data-nosnippet>928</a>            <span class="kw">for </span>node_id <span class="kw">in </span>submits {
+<a href=#929 id=929 data-nosnippet>929</a>                <span class="kw">let </span><span class="prelude-val">Some</span>(node) = <span class="self">self
+<a href=#930 id=930 data-nosnippet>930</a>                    </span>.layout
+<a href=#931 id=931 data-nosnippet>931</a>                    .layout_node_refs
+<a href=#932 id=932 data-nosnippet>932</a>                    .get(<span class="kw-2">&amp;</span>node_id)
+<a href=#933 id=933 data-nosnippet>933</a>                    .and_then(Weak::upgrade)
+<a href=#934 id=934 data-nosnippet>934</a>                <span class="kw">else </span>{
+<a href=#935 id=935 data-nosnippet>935</a>                    <span class="kw">continue</span>;
+<a href=#936 id=936 data-nosnippet>936</a>                };
+<a href=#937 id=937 data-nosnippet>937</a>                <span class="kw">let </span><span class="prelude-val">Some</span>(js_dom_id) = <span class="self">self</span>.script.js_dom_id_for_node(<span class="kw-2">&amp;</span>node) <span class="kw">else </span>{
+<a href=#938 id=938 data-nosnippet>938</a>                    <span class="kw">continue</span>;
+<a href=#939 id=939 data-nosnippet>939</a>                };
+<a href=#940 id=940 data-nosnippet>940</a>                <span class="self">self</span>.script.send(JsTask::DispatchElementEvent {
+<a href=#941 id=941 data-nosnippet>941</a>                    dom_id: js_dom_id,
+<a href=#942 id=942 data-nosnippet>942</a>                    event_type: <span class="string">"submit"</span>.to_string(),
+<a href=#943 id=943 data-nosnippet>943</a>                });
+<a href=#944 id=944 data-nosnippet>944</a>            }
+<a href=#945 id=945 data-nosnippet>945</a>        }
+<a href=#946 id=946 data-nosnippet>946</a>    }
+<a href=#947 id=947 data-nosnippet>947</a>
+<a href=#948 id=948 data-nosnippet>948</a>    <span class="attr">#[cfg(test)]
+<a href=#949 id=949 data-nosnippet>949</a>    </span><span class="kw">fn </span>rebuild_styles_and_layout(<span class="kw-2">&amp;mut </span><span class="self">self</span>) {
+<a href=#950 id=950 data-nosnippet>950</a>        <span class="kw">let </span>ctx = <span class="self">self</span>.loader.layout_context(<span class="kw-2">&amp;</span><span class="self">self</span>.resources);
+<a href=#951 id=951 data-nosnippet>951</a>        <span class="self">self</span>.layout
+<a href=#952 id=952 data-nosnippet>952</a>            .rebuild_styles_and_layout(ctx, <span class="kw-2">&amp;</span><span class="self">self</span>.loader.linked_css);
 <a href=#953 id=953 data-nosnippet>953</a>    }
 <a href=#954 id=954 data-nosnippet>954</a>
 <a href=#955 id=955 data-nosnippet>955</a>    <span class="attr">#[cfg(test)]
-<a href=#956 id=956 data-nosnippet>956</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>run_test_script(<span class="kw-2">&amp;mut </span><span class="self">self</span>, source: <span class="kw-2">&amp;</span>str, label: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; bool {
-<a href=#957 id=957 data-nosnippet>957</a>        <span class="self">self</span>.script.send(JsTask::RunScript {
-<a href=#958 id=958 data-nosnippet>958</a>            source: source.to_string(),
-<a href=#959 id=959 data-nosnippet>959</a>            label: label.map(str::to_string),
-<a href=#960 id=960 data-nosnippet>960</a>        })
-<a href=#961 id=961 data-nosnippet>961</a>    }
-<a href=#962 id=962 data-nosnippet>962</a>
-<a href=#963 id=963 data-nosnippet>963</a>    <span class="attr">#[cfg(test)]
-<a href=#964 id=964 data-nosnippet>964</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>style_resolution_version(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u64 {
-<a href=#965 id=965 data-nosnippet>965</a>        <span class="self">self</span>.layout.resolved_styles_version
-<a href=#966 id=966 data-nosnippet>966</a>    }
-<a href=#967 id=967 data-nosnippet>967</a>
-<a href=#968 id=968 data-nosnippet>968</a>    <span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>finish_image(<span class="kw-2">&amp;mut </span><span class="self">self</span>, source: String, success: bool) {
-<a href=#969 id=969 data-nosnippet>969</a>        <span class="self">self</span>.script.send(JsTask::FinishImage { source, success });
-<a href=#970 id=970 data-nosnippet>970</a>    }
-<a href=#971 id=971 data-nosnippet>971</a>}
-<a href=#972 id=972 data-nosnippet>972</a>
-<a href=#973 id=973 data-nosnippet>973</a><span class="attr">#[cfg(test)]
-<a href=#974 id=974 data-nosnippet>974</a></span><span class="kw">mod </span>component_tests;
-<a href=#975 id=975 data-nosnippet>975</a><span class="attr">#[cfg(test)]
-<a href=#976 id=976 data-nosnippet>976</a></span><span class="kw">mod </span>tests;
+<a href=#956 id=956 data-nosnippet>956</a>    </span><span class="kw">fn </span>send_script(<span class="kw-2">&amp;mut </span><span class="self">self</span>, source: <span class="kw-2">&amp;</span>str, label: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) {
+<a href=#957 id=957 data-nosnippet>957</a>        <span class="self">self</span>.loader
+<a href=#958 id=958 data-nosnippet>958</a>            .send_script(source, label, <span class="kw-2">&amp;mut </span><span class="self">self</span>.script, <span class="self">self</span>.layout.layout_pending);
+<a href=#959 id=959 data-nosnippet>959</a>    }
+<a href=#960 id=960 data-nosnippet>960</a>
+<a href=#961 id=961 data-nosnippet>961</a>    <span class="attr">#[cfg(test)]
+<a href=#962 id=962 data-nosnippet>962</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>run_test_script(<span class="kw-2">&amp;mut </span><span class="self">self</span>, source: <span class="kw-2">&amp;</span>str, label: <span class="prelude-ty">Option</span>&lt;<span class="kw-2">&amp;</span>str&gt;) -&gt; bool {
+<a href=#963 id=963 data-nosnippet>963</a>        <span class="self">self</span>.script.send(JsTask::RunScript {
+<a href=#964 id=964 data-nosnippet>964</a>            source: source.to_string(),
+<a href=#965 id=965 data-nosnippet>965</a>            label: label.map(str::to_string),
+<a href=#966 id=966 data-nosnippet>966</a>        })
+<a href=#967 id=967 data-nosnippet>967</a>    }
+<a href=#968 id=968 data-nosnippet>968</a>
+<a href=#969 id=969 data-nosnippet>969</a>    <span class="attr">#[cfg(test)]
+<a href=#970 id=970 data-nosnippet>970</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>style_resolution_version(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; u64 {
+<a href=#971 id=971 data-nosnippet>971</a>        <span class="self">self</span>.layout.resolved_styles_version
+<a href=#972 id=972 data-nosnippet>972</a>    }
+<a href=#973 id=973 data-nosnippet>973</a>
+<a href=#974 id=974 data-nosnippet>974</a>    <span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>finish_image(<span class="kw-2">&amp;mut </span><span class="self">self</span>, source: String, success: bool) {
+<a href=#975 id=975 data-nosnippet>975</a>        <span class="self">self</span>.script.send(JsTask::FinishImage { source, success });
+<a href=#976 id=976 data-nosnippet>976</a>    }
+<a href=#977 id=977 data-nosnippet>977</a>}
+<a href=#978 id=978 data-nosnippet>978</a>
+<a href=#979 id=979 data-nosnippet>979</a><span class="attr">#[cfg(test)]
+<a href=#980 id=980 data-nosnippet>980</a></span><span class="kw">mod </span>component_tests;
+<a href=#981 id=981 data-nosnippet>981</a><span class="attr">#[cfg(test)]
+<a href=#982 id=982 data-nosnippet>982</a></span><span class="kw">mod </span>tests;
 </code></pre></div></section></main></body></html>

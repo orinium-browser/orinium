@@ -67,9 +67,9 @@
 <a href=#67 id=67 data-nosnippet>67</a>    </span><span class="kw">pub </span>interaction: Arc&lt;InteractionState&gt;,
 <a href=#68 id=68 data-nosnippet>68</a>    <span class="doccomment">/// Monotonic version of `interaction`; selector match results depend on it.
 <a href=#69 id=69 data-nosnippet>69</a>    </span><span class="kw">pub </span>interaction_version: u64,
-<a href=#70 id=70 data-nosnippet>70</a>    <span class="doccomment">/// Existing custom node instances keyed by snapshot DOM node id, reused
+<a href=#70 id=70 data-nosnippet>70</a>    <span class="doccomment">/// Existing custom node instances keyed by stable DOM node id, reused
 <a href=#71 id=71 data-nosnippet>71</a>    /// across relayouts to preserve component-local UI state.
-<a href=#72 id=72 data-nosnippet>72</a>    </span><span class="kw">pub </span>existing_custom_nodes: HashMap&lt;u32, Arc&lt;<span class="kw">dyn </span>CustomNode&gt;&gt;,
+<a href=#72 id=72 data-nosnippet>72</a>    </span><span class="kw">pub </span>existing_custom_nodes: HashMap&lt;u64, Arc&lt;<span class="kw">dyn </span>CustomNode&gt;&gt;,
 <a href=#73 id=73 data-nosnippet>73</a>    <span class="doccomment">/// Per-element animated style overrides applied on top of cascaded/base styles.
 <a href=#74 id=74 data-nosnippet>74</a>    </span><span class="kw">pub </span>animated_overrides: <span class="kw">crate</span>::engine::animation::AnimatedOverrides,
 <a href=#75 id=75 data-nosnippet>75</a>}
@@ -401,7 +401,7 @@
 <a href=#401 id=401 data-nosnippet>401</a>
 <a href=#402 id=402 data-nosnippet>402</a>    <span class="attr">#[test]
 <a href=#403 id=403 data-nosnippet>403</a>    </span><span class="kw">fn </span>input_edits_are_reported_through_write_back_channel() {
-<a href=#404 id=404 data-nosnippet>404</a>        <span class="kw">let </span>(tx, rx) = mpsc::channel::&lt;(u32, <span class="kw">crate</span>::engine::ui::registry::DomWrite)&gt;();
+<a href=#404 id=404 data-nosnippet>404</a>        <span class="kw">let </span>(tx, rx) = mpsc::channel::&lt;(u64, <span class="kw">crate</span>::engine::ui::registry::DomWrite)&gt;();
 <a href=#405 id=405 data-nosnippet>405</a>        <span class="kw">let </span>processor = LayoutProcessor::new();
 <a href=#406 id=406 data-nosnippet>406</a>        processor.send(sample_task(<span class="prelude-val">Some</span>(tx)));
 <a href=#407 id=407 data-nosnippet>407</a>
