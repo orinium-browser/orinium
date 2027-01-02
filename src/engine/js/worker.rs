@@ -28,6 +28,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 #[cfg(test)]
 use std::thread::ThreadId;
@@ -97,12 +98,14 @@ pub(crate) struct WorkerHost {
     pub(crate) imports: Vec<WorkerImportRequest>,
     pub(crate) shared_port: Option<u64>,
     pub(crate) closed: bool,
+    pub(crate) stop: Arc<AtomicBool>,
 }
 
 /// Handle to a running worker thread.
 pub(crate) struct WorkerRuntime {
     commands: Sender<WorkerCommand>,
     outputs: Receiver<WorkerOutput>,
+    stop: Arc<AtomicBool>,
     #[cfg(test)]
     owner_endpoint: u64,
     worker_endpoint: u64,
@@ -149,10 +152,19 @@ impl WorkerRuntime {
         let _ = owner_endpoint;
         let (command_tx, command_rx) = mpsc::channel();
         let (output_tx, output_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
         let join = thread::Builder::new()
             .name(format!("orinium-worker-{}", config.name))
             .spawn(move || {
-                worker_thread(source, config, worker_endpoint, command_rx, output_tx);
+                worker_thread(
+                    source,
+                    config,
+                    worker_endpoint,
+                    command_rx,
+                    output_tx,
+                    thread_stop,
+                );
             })
             .expect("failed to spawn worker thread");
         #[cfg(test)]
@@ -160,6 +172,7 @@ impl WorkerRuntime {
         Self {
             commands: command_tx,
             outputs: output_rx,
+            stop,
             #[cfg(test)]
             owner_endpoint,
             worker_endpoint,
@@ -200,10 +213,22 @@ impl WorkerRuntime {
         self.outputs.recv_timeout(timeout).ok()
     }
 
-    /// Stops the worker thread and waits for it to end.
+    /// Signals the worker to stop without waiting for the thread.
     pub(crate) fn terminate(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.commands.send(WorkerCommand::Terminate);
+        // The worker thread also releases this endpoint when it exits. Release
+        // is idempotent, and doing it here closes the endpoint immediately.
         message_channel::release_endpoint(self.worker_endpoint);
+        // Detach the thread handle here. Thread reclamation is separate from
+        // VM interruption so a running script or importScripts cannot block
+        // the caller of terminate().
+        self.join.take();
+    }
+
+    /// Waits for the worker thread to finish after termination was requested.
+    #[allow(dead_code)]
+    pub(crate) fn join(&mut self) {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -231,7 +256,7 @@ fn with_worker_host_mut<R>(vm: &VM, f: impl FnOnce(&mut WorkerHost) -> R) -> Opt
 }
 
 fn worker_closed(vm: &VM) -> bool {
-    with_worker_host(vm, |host| host.closed).unwrap_or(true)
+    with_worker_host(vm, |host| host.closed || host.stop.load(Ordering::Relaxed)).unwrap_or(true)
 }
 
 fn report_error(outputs: Option<&Sender<WorkerOutput>>, message: String) {
@@ -279,6 +304,9 @@ fn run_worker_script(
             .map_err(|error| format_js_error(&error))
     };
     if let Err(error) = result {
+        if worker_closed(engine.vm()) {
+            return;
+        }
         let prefix = match &label {
             Some(label) => format!("worker script {label} failed"),
             None => "worker script failed".to_string(),
@@ -297,6 +325,7 @@ fn build_worker_engine(
     script_fetcher: Option<ScriptFetcher>,
     module: bool,
     shared_port: Option<u64>,
+    stop: Arc<AtomicBool>,
 ) -> JSEngine {
     let host = WorkerHost {
         origin,
@@ -313,10 +342,12 @@ fn build_worker_engine(
         imports: Vec::new(),
         shared_port,
         closed: false,
+        stop: Arc::clone(&stop),
     };
     let host: Rc<RefCell<dyn Any>> = Rc::new(RefCell::new(host));
     let mut engine = JSEngine::new();
     engine.set_host(host);
+    engine.vm_mut().set_interrupt_flag(Some(stop));
 
     super::web_apis::console::install_console(&mut engine);
     super::runtime::microtasks::install_microtasks(&mut engine);
@@ -484,6 +515,9 @@ fn worker_import_scripts(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         )
     })?;
     for value in args.iter().skip(1) {
+        if worker_closed(vm) {
+            return Ok(JSValue::undefined());
+        }
         let input = value.to_string();
         let resolved = url::Url::parse(&input)
             .or_else(|_| base.join(&input))
@@ -496,6 +530,9 @@ fn worker_import_scripts(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
             })?;
         let source = load_worker_script(&resolved, &base, fetcher.as_deref())
             .map_err(|message| throw_dom_exception(vm, &message, "NetworkError"))?;
+        if worker_closed(vm) {
+            return Ok(JSValue::undefined());
+        }
         let eval = vm.global_object.borrow().get("eval");
         vm.call(
             eval,
@@ -922,6 +959,9 @@ fn dispatch_worker_callbacks(
             return;
         }
         if let Err(error) = vm.call(callback, this.clone(), vec![event.clone()]) {
+            if worker_closed(vm) {
+                return;
+            }
             report_error(
                 outputs,
                 format!(
@@ -1004,6 +1044,9 @@ fn deliver_worker_messages(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>
 // ---------------------------------------------------------------------------
 
 fn drain_jobs(vm: &mut VM, outputs: Option<&Sender<WorkerOutput>>) {
+    if worker_closed(vm) {
+        return;
+    }
     for _ in 0..50 {
         match vm.run_jobs() {
             Ok(()) => {
@@ -1011,10 +1054,15 @@ fn drain_jobs(vm: &mut VM, outputs: Option<&Sender<WorkerOutput>>) {
                     break;
                 }
             }
-            Err(error) => report_error(
-                outputs,
-                format!("worker microtask failed: {}", format_js_error(&error)),
-            ),
+            Err(error) => {
+                if worker_closed(vm) {
+                    break;
+                }
+                report_error(
+                    outputs,
+                    format!("worker microtask failed: {}", format_js_error(&error)),
+                );
+            }
         }
     }
 }
@@ -1050,6 +1098,9 @@ fn run_due_timers(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>) {
             break;
         };
         if let Err(error) = engine.call(callback, JSValue::undefined(), arguments) {
+            if worker_closed(engine.vm()) {
+                return;
+            }
             report_error(
                 Some(outputs),
                 format!("worker timer callback failed: {}", format_js_error(&error)),
@@ -1124,6 +1175,11 @@ fn process_worker_requests(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>
                 module,
                 shared_port,
             } => {
+                if worker_closed(engine.vm()) {
+                    message_channel::release_endpoint(worker_id);
+                    message_channel::release_endpoint(worker_endpoint);
+                    continue;
+                }
                 let loaded = base
                     .as_ref()
                     .ok_or_else(|| "Worker URL is invalid".to_string())
@@ -1133,6 +1189,11 @@ fn process_worker_requests(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>
                         load_worker_script(&parsed, base, fetcher.as_deref())
                             .map(|source| (source, parsed.to_string()))
                     });
+                if worker_closed(engine.vm()) {
+                    message_channel::release_endpoint(worker_id);
+                    message_channel::release_endpoint(worker_endpoint);
+                    continue;
+                }
                 match loaded {
                     Ok((source, script_url)) => {
                         let runtime = WorkerRuntime::spawn_with_endpoints(
@@ -1274,6 +1335,9 @@ fn settle_worker_import(
         }
     };
     if let Err(error) = engine.call(callback, JSValue::undefined(), vec![value]) {
+        if worker_closed(engine.vm()) {
+            return;
+        }
         report_error(
             Some(outputs),
             format!("worker import callback failed: {}", format_js_error(&error)),
@@ -1309,6 +1373,7 @@ fn worker_thread(
     worker_endpoint: u64,
     commands: Receiver<WorkerCommand>,
     outputs: Sender<WorkerOutput>,
+    stop: Arc<AtomicBool>,
 ) {
     let WorkerConfig {
         origin,
@@ -1326,6 +1391,7 @@ fn worker_thread(
         script_fetcher.clone(),
         module,
         shared_port,
+        Arc::clone(&stop),
     );
     let mut modules = ModuleCache::new();
     run_worker_script(
@@ -1338,7 +1404,9 @@ fn worker_thread(
         &mut modules,
         &outputs,
     );
-    dispatch_shared_connect(&mut engine, &outputs);
+    if !worker_closed(engine.vm()) {
+        dispatch_shared_connect(&mut engine, &outputs);
+    }
 
     while !worker_closed(engine.vm()) {
         pump_worker_tasks(&mut engine, &outputs, &mut modules);

@@ -6226,3 +6226,67 @@ fn message_port_close_unregisters_its_endpoint() {
     assert_eq!(web_apis::message_channel::endpoint_count(), before);
 }
 
+#[test]
+fn worker_terminate_interrupts_running_script() {
+    let (mut runtime, dom) = runtime_from_html(r#"<div id="result"></div>"#);
+    let mut worker = worker::WorkerRuntime::spawn(
+        "postMessage('ready'); while (true) {}".to_string(),
+        "https://example.test".to_string(),
+        "spinning".to_string(),
+    );
+    let owner =
+        web_apis::message_channel::adopt_port(runtime.engine.vm_mut(), worker.owner_endpoint())
+            .unwrap();
+    runtime
+        .engine
+        .vm()
+        .global_object
+        .borrow_mut()
+        .set("__ownerPort".to_string(), owner);
+    runtime.run_script(
+        r#"
+            __ownerPort.onmessage = function (e) {
+                document.getElementById("result").setAttribute("data-ready", String(e.data));
+            };
+            "#,
+        None,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        web_apis::message_channel::run_pending_deliveries(runtime.engine.vm_mut());
+        let ready = dom.get_element_by_id("result").and_then(|node| {
+            node.borrow()
+                .value
+                .get_attr("data-ready")
+                .map(str::to_string)
+        });
+        if ready.as_deref() == Some("ready") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "worker did not start");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let start = std::time::Instant::now();
+    worker.terminate();
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(500),
+        "terminate blocked"
+    );
+    let mut terminated = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        match worker.recv_output_timeout(std::time::Duration::from_millis(50)) {
+            Some(worker::WorkerOutput::Terminated) => {
+                terminated = true;
+                break;
+            }
+            Some(worker::WorkerOutput::Error(message)) => {
+                panic!("terminated worker reported an error: {message}")
+            }
+            None => {}
+        }
+    }
+    assert!(terminated, "running worker script was not interrupted");
+    worker.join();
+}
