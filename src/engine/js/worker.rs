@@ -105,6 +105,7 @@ pub(crate) struct WorkerRuntime {
     outputs: Receiver<WorkerOutput>,
     #[cfg(test)]
     owner_endpoint: u64,
+    worker_endpoint: u64,
     #[cfg(test)]
     thread_id: ThreadId,
     join: Option<JoinHandle<()>>,
@@ -161,6 +162,7 @@ impl WorkerRuntime {
             outputs: output_rx,
             #[cfg(test)]
             owner_endpoint,
+            worker_endpoint,
             #[cfg(test)]
             thread_id,
             join: Some(join),
@@ -201,6 +203,7 @@ impl WorkerRuntime {
     /// Stops the worker thread and waits for it to end.
     pub(crate) fn terminate(&mut self) {
         let _ = self.commands.send(WorkerCommand::Terminate);
+        message_channel::release_endpoint(self.worker_endpoint);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -948,6 +951,9 @@ fn deliver_worker_messages(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>
         ) {
             Ok(data) => data,
             Err(error) => {
+                for port_id in &message.ports {
+                    message_channel::release_endpoint(*port_id);
+                }
                 report_error(
                     Some(outputs),
                     format!(
@@ -1147,6 +1153,8 @@ fn process_worker_requests(engine: &mut JSEngine, outputs: &Sender<WorkerOutput>
                         });
                     }
                     Err(message) => {
+                        message_channel::release_endpoint(worker_id);
+                        message_channel::release_endpoint(worker_endpoint);
                         super::web_apis::worker_api::dispatch_worker_error(
                             engine.vm_mut(),
                             worker_id,
@@ -1356,5 +1364,6 @@ fn worker_thread(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    message_channel::release_endpoint(worker_endpoint);
     let _ = outputs.send(WorkerOutput::Terminated);
 }

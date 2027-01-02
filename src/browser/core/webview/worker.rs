@@ -13,8 +13,8 @@ use crate::engine::js::worker::{ScriptFetcher, WorkerConfig, WorkerOutput, Worke
 #[derive(Default)]
 pub(super) struct WorkerManager {
     workers: HashMap<u64, WorkerRuntime>,
-    /// Worker ids whose script fetch is still in flight or just requested.
-    pending: HashSet<u64>,
+    /// Worker id -> worker endpoint for script fetches still in flight.
+    pending: HashMap<u64, u64>,
     /// Worker ids terminated before their script fetch completed.
     cancelled: HashSet<u64>,
     /// Synchronous loader for worker `importScripts` HTTP requests.
@@ -22,16 +22,19 @@ pub(super) struct WorkerManager {
 }
 
 impl WorkerManager {
-    pub(super) fn track_pending(&mut self, worker_id: u64) {
-        self.pending.insert(worker_id);
+    pub(super) fn track_pending(&mut self, worker_id: u64, worker_endpoint: u64) {
+        self.pending.insert(worker_id, worker_endpoint);
     }
 
     pub(super) fn request_terminate(&mut self, worker_id: u64) {
-        let was_pending = self.pending.remove(&worker_id);
-        if let Some(mut runtime) = self.workers.remove(&worker_id) {
-            runtime.terminate();
-        } else if was_pending {
+        if let Some(worker_endpoint) = self.pending.remove(&worker_id) {
+            message_channel::release_endpoint(worker_id);
+            message_channel::release_endpoint(worker_endpoint);
             self.cancelled.insert(worker_id);
+        }
+        if let Some(mut runtime) = self.workers.remove(&worker_id) {
+            message_channel::release_endpoint(worker_id);
+            runtime.terminate();
         }
     }
 
@@ -74,6 +77,7 @@ impl WorkerManager {
     pub(super) fn on_script_failed(
         &mut self,
         worker_id: u64,
+        worker_endpoint: u64,
         message: String,
         script: &mut ScriptRuntime,
     ) {
@@ -81,6 +85,8 @@ impl WorkerManager {
         if self.cancelled.remove(&worker_id) {
             return;
         }
+        message_channel::release_endpoint(worker_id);
+        message_channel::release_endpoint(worker_endpoint);
         script.send(JsTask::WorkerError {
             worker_id,
             message: format!("Failed to load worker script: {message}"),
@@ -117,8 +123,13 @@ impl WorkerManager {
 
     /// Stops every worker and drops their threads.
     pub(super) fn teardown(&mut self) {
-        self.cancelled.extend(self.pending.drain());
-        for (_, mut runtime) in self.workers.drain() {
+        for (worker_id, worker_endpoint) in self.pending.drain() {
+            message_channel::release_endpoint(worker_id);
+            message_channel::release_endpoint(worker_endpoint);
+            self.cancelled.insert(worker_id);
+        }
+        for (worker_id, mut runtime) in self.workers.drain() {
+            message_channel::release_endpoint(worker_id);
             runtime.terminate();
         }
     }
@@ -149,7 +160,7 @@ impl WebView {
                     shared_port,
                 } => match Url::parse(&url) {
                     Ok(parsed) => {
-                        self.workers.track_pending(worker_id);
+                        self.workers.track_pending(worker_id, worker_endpoint);
                         let kind = FetchKind::WorkerScript {
                             worker_id,
                             worker_endpoint,
@@ -164,6 +175,8 @@ impl WebView {
                         tasks.push(WebViewTask::Fetch { url: parsed, kind });
                     }
                     Err(error) => {
+                        message_channel::release_endpoint(worker_id);
+                        message_channel::release_endpoint(worker_endpoint);
                         self.script.send(JsTask::WorkerError {
                             worker_id,
                             message: format!("Invalid worker script URL: {error}"),

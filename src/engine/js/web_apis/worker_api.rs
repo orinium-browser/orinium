@@ -6,7 +6,9 @@
 //! and thread creation are requested through `JsWorkerRequest`.
 
 use crate::engine::js::JsWorkerRequest;
-use crate::engine::js::common::{is_function, push_worker_request, worker_script_base_url};
+use crate::engine::js::common::{
+    is_function, push_worker_request, with_port_table_mut, worker_script_base_url,
+};
 use crate::engine::js::web_apis::dom::dom_exception::throw_dom_exception;
 use crate::engine::js::web_apis::message_channel::{
     self, dispatch_event_callbacks, init_port_state, object_endpoint_id, port_add_event_listener,
@@ -278,6 +280,16 @@ fn worker_terminate(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         return Ok(JSValue::undefined());
     };
     push_worker_request(vm, JsWorkerRequest::Terminate { worker_id });
+    let _ = with_port_table_mut(vm, |table| {
+        if table
+            .ports
+            .get(&worker_id)
+            .is_some_and(|owned| Rc::ptr_eq(owned, &worker))
+        {
+            table.ports.remove(&worker_id);
+        }
+    });
+    message_channel::release_endpoint(worker_id);
     Ok(JSValue::undefined())
 }
 

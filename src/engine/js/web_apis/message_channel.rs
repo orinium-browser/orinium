@@ -48,6 +48,14 @@ pub(crate) struct PortTable {
     pub(crate) delivery_scheduled: bool,
 }
 
+impl Drop for PortTable {
+    fn drop(&mut self) {
+        for id in self.ports.keys() {
+            release_endpoint(*id);
+        }
+    }
+}
+
 #[derive(Default)]
 struct EndpointState {
     peer: u64,
@@ -72,6 +80,24 @@ fn lock_endpoints() -> std::sync::MutexGuard<'static, HashMap<u64, Endpoint>> {
 
 fn lookup_endpoint(id: u64) -> Option<Endpoint> {
     lock_endpoints().get(&id).cloned()
+}
+
+#[cfg(test)]
+pub(crate) fn endpoint_count() -> usize {
+    lock_endpoints().len()
+}
+
+/// Unregisters endpoint `id` and closes its state. Safe to call repeatedly.
+pub(crate) fn release_endpoint(id: u64) {
+    let Some(endpoint) = lock_endpoints().remove(&id) else {
+        return;
+    };
+    let mut state = endpoint
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.closed = true;
+    state.started = false;
+    state.inbox.clear();
 }
 
 /// Installs the `MessageChannel` constructor on the global scope.
@@ -454,6 +480,9 @@ fn deliver_ports(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
                 Ok(data) => data,
                 Err(error) => {
                     log::warn!("MessagePort message could not be deserialized: {error}");
+                    for port_id in &message.ports {
+                        release_endpoint(*port_id);
+                    }
                     continue;
                 }
             };
@@ -583,6 +612,9 @@ pub(crate) fn post_message_to_peer(
         detach_port_wrapper(vm, wrapper);
     }
     let Some(endpoint) = lookup_endpoint(sender_endpoint) else {
+        for port_id in &transfer_ids {
+            release_endpoint(*port_id);
+        }
         return Err(JSError::InternalError(
             "MessagePort endpoint is not available".to_string(),
         ));
@@ -593,6 +625,7 @@ pub(crate) fn post_message_to_peer(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.peer
     };
+    let mut delivered = false;
     if let Some(peer_endpoint) = lookup_endpoint(peer_id) {
         let mut state = peer_endpoint
             .lock()
@@ -600,8 +633,14 @@ pub(crate) fn post_message_to_peer(
         if !state.closed {
             state.inbox.push_back(PortMessage {
                 data: serialized,
-                ports: transfer_ids,
+                ports: transfer_ids.clone(),
             });
+            delivered = true;
+        }
+    }
+    if !delivered {
+        for port_id in &transfer_ids {
+            release_endpoint(*port_id);
         }
     }
     // A later stage pokes the runtime that owns a remote peer. Schedule now
@@ -677,16 +716,9 @@ fn port_close(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
         return Ok(JSValue::undefined());
     }
     let id = object_port_id(&port);
-    if let Some(endpoint) = lookup_endpoint(id) {
-        let mut state = endpoint
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.closed = true;
-        state.started = false;
-        state.inbox.clear();
-    }
     let wrapper = JSValue::from_object(Rc::clone(&port));
     detach_port_wrapper(vm, &wrapper);
+    release_endpoint(id);
     Ok(JSValue::undefined())
 }
 

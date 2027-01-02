@@ -82,10 +82,18 @@ impl WebView {
             FetchKind::Audio { .. } => {
                 log::warn!("Media fetch failed without aborting page load: {url}");
             }
-            FetchKind::WorkerScript { worker_id, .. } => {
+            FetchKind::WorkerScript {
+                worker_id,
+                worker_endpoint,
+                ..
+            } => {
                 log::warn!("Worker script fetch failed: {url}: {error}");
-                self.workers
-                    .on_script_failed(worker_id, error.to_string(), &mut self.script);
+                self.workers.on_script_failed(
+                    worker_id,
+                    worker_endpoint,
+                    error.to_string(),
+                    &mut self.script,
+                );
             }
             FetchKind::Iframe { dom_id } => {
                 log::warn!("Iframe fetch failed without aborting page load: {url}");

@@ -6210,3 +6210,19 @@ fn host_constructed_encoders_and_views_pass_instanceof() {
         Some("enc:true;dec:true;decNotEnc:false;buf:true;view:true;dv:true;plain:false")
     );
 }
+
+#[test]
+fn message_port_close_unregisters_its_endpoint() {
+    let before = web_apis::message_channel::endpoint_count();
+    let (mut runtime, _dom) = runtime_from_html(r#"<div id="r"></div>"#);
+    runtime.run_script(
+        r#"
+            var ch = new MessageChannel();
+            ch.port1.close();
+            ch.port2.close();
+            "#,
+        None,
+    );
+    assert_eq!(web_apis::message_channel::endpoint_count(), before);
+}
+
