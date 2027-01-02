@@ -23,6 +23,7 @@ use super::{
 };
 use crate::engine::layouter::dom_snapshot::DomSnapshot;
 use crate::engine::permissions::Permissions;
+use crate::engine::ui::custom_node::MediaControlState;
 
 /// What the background JS thread should do next.
 #[derive(Debug)]
@@ -107,6 +108,11 @@ pub enum JsTask {
     DispatchElementEvent {
         dom_id: u64,
         event_type: String,
+    },
+    /// Update the state of a media element reported by the browser side.
+    SetMediaState {
+        dom_id: u64,
+        state: MediaControlState,
     },
     /// Complete image requests after fetching and decoding their resource.
     FinishImage {
@@ -203,6 +209,8 @@ pub struct JsTaskResult {
     pub(crate) dynamic_image_requests: Vec<JsDynamicImageRequest>,
     /// Top-level navigation URLs requested by scripts while running this task.
     pub(crate) navigation_requests: Vec<super::JsNavigation>,
+    /// Playback commands requested by scripts while running this task.
+    pub(crate) media_commands: Vec<super::JsMediaCommand>,
     /// Milliseconds until the JS runtime's next timer deadline, or `None` when
     /// no timers are scheduled. `Some(0)` means a timer is already due.
     pub next_timer_due_in_ms: Option<u64>,
@@ -312,6 +320,7 @@ impl JsProcessor {
                 let dynamic_image_requests = runtime.take_dynamic_image_requests();
                 let worker_requests = runtime.take_worker_requests();
                 let navigation_requests = runtime.take_navigations();
+                let media_commands = runtime.take_media_commands();
                 // A host callback run while collecting (or a reaction queued by
                 // one) can also queue follow-up work; settle once more so the
                 // next task starts from an idle page.
@@ -346,6 +355,7 @@ impl JsProcessor {
                     dynamic_image_requests,
                     worker_requests,
                     navigation_requests,
+                    media_commands,
                     next_timer_due_in_ms: runtime.next_timer_due_in_ms(),
                     version,
                 });
@@ -488,6 +498,10 @@ fn run_task(runtime: &mut JsRuntime, task: JsTask) -> bool {
         JsTask::DispatchElementEvent { dom_id, event_type } => {
             runtime.dispatch_element_event(dom_id, &event_type);
             true
+        }
+        JsTask::SetMediaState { dom_id, state } => {
+            runtime.set_media_state(dom_id, state);
+            false
         }
         JsTask::FinishImage { source, success } => {
             runtime.finish_image(source, success);

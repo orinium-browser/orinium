@@ -391,6 +391,7 @@ pub(super) fn set_reflected_string_property(
     {
         queue_dynamic_image(vm, element);
         queue_iframe_source_if_needed(vm, element);
+        reset_media_element_for_src(vm, element);
     }
     mark_dom_dirty(vm);
     Ok(JSValue::undefined())

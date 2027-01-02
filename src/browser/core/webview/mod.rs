@@ -26,7 +26,7 @@ use crate::engine::{
     js::{
         JsDevToolsRequest, JsDynamicImageRequest, JsDynamicScriptRequest, JsDynamicScriptSource,
         JsDynamicStyleRequest, JsFetchRequest, JsFetchResponse, JsIframeFetchRequest,
-        JsModuleFetchRequest, JsProcessor, JsTask, JsTraceEvent, JsWorkerRequest,
+        JsMediaCommand, JsModuleFetchRequest, JsProcessor, JsTask, JsTraceEvent, JsWorkerRequest,
     },
     layouter::{
         self, InheritedCss, LayoutResult, NodeId,
@@ -37,6 +37,7 @@ use crate::engine::{
     permissions::Permissions,
     renderer_model::Image,
     tree::{NodeRef, TreeNode},
+    ui::custom_node::{MediaControl, MediaControlState},
 };
 use crate::platform::{
     audio::default_audio_sink_factory, renderer::text_measurer::PlatformTextMeasurer,
@@ -202,6 +203,32 @@ type FetchCb = Box<dyn Fn(&Url, FetchKind)>;
 type ConsoleCb = Box<dyn Fn(u32, &str)>;
 type InspectRequestCb = Box<dyn Fn(u64, &str, &str)>;
 
+/// Finds the media control for `snapshot_id` in an info tree.
+fn find_media_control(info: &InfoNode, snapshot_id: NodeId) -> Option<&dyn MediaControl> {
+    if info.dom_id == Some(snapshot_id)
+        && let NodeKind::Custom { node, .. } = &info.kind
+        && let Some(control) = node.media_control()
+    {
+        return Some(control);
+    }
+    info.children
+        .iter()
+        .find_map(|child| find_media_control(child, snapshot_id))
+}
+
+/// Collects every media control in an info tree with its snapshot DOM id.
+fn collect_media_nodes<'a>(info: &'a InfoNode, out: &mut Vec<(NodeId, &'a dyn MediaControl)>) {
+    if let NodeKind::Custom { node, .. } = &info.kind
+        && let Some(control) = node.media_control()
+        && let Some(snapshot_id) = info.dom_id
+    {
+        out.push((snapshot_id, control));
+    }
+    for child in &info.children {
+        collect_media_nodes(child, out);
+    }
+}
+
 /// The public window into a page. State and work are owned by the extracted
 /// [`LayoutEngine`], [`PageLoader`] and [`ResourcePipeline`] components; this
 /// type wires them together and exposes the embedder-facing API.
@@ -216,6 +243,10 @@ pub struct WebView {
     workers: WorkerManager,
     /// Page Worker create/terminate requests waiting for the next tick.
     worker_requests: Vec<JsWorkerRequest>,
+    /// Media playback commands waiting for a laid-out media component.
+    pending_media_commands: Vec<JsMediaCommand>,
+    /// Last media state sent to scripts, keyed by JS-facing DOM id.
+    media_states: HashMap<u64, MediaControlState>,
 
     /// JavaScript execution trace events collected from applied JS results.
     js_trace_events: Vec<JsTraceEvent>,
@@ -291,6 +322,8 @@ impl WebView {
             script: ScriptRuntime::default(),
             workers: WorkerManager::default(),
             worker_requests: Vec::new(),
+            pending_media_commands: Vec::new(),
+            media_states: HashMap::new(),
             js_trace_events: Vec::new(),
             js_trace_active: Vec::new(),
             js_trace_enabled: crate::engine::js::default_trace_enabled(),
@@ -426,6 +459,8 @@ impl WebView {
         let ctx = self.loader.layout_context(&self.resources);
         self.layout.try_apply_layout_results(ctx, &mut self.script);
         self.layout.dispatch_scroll_events(&mut self.script);
+        self.apply_media_commands();
+        self.sync_media_state();
         if !self.layout.layout_pending {
             self.script.release_awaiting_scripts();
             self.resources.finish_decoded_images(&mut self.script);
@@ -442,6 +477,8 @@ impl WebView {
     pub fn on_html_fetched(&mut self, html: String, document_url: Url) {
         self.workers.teardown();
         self.worker_requests.clear();
+        self.pending_media_commands.clear();
+        self.media_states.clear();
         self.loader.load_html(
             html,
             document_url,
@@ -703,6 +740,8 @@ impl WebView {
         self.resources.reset_for_navigation();
         self.layout.reset();
         self.script.teardown();
+        self.pending_media_commands.clear();
+        self.media_states.clear();
         self.reset_js_trace_buffer();
         self.inspector_ids.borrow_mut().clear();
         self.selected_dom_id = None;
@@ -858,6 +897,7 @@ impl WebView {
             self.resources
                 .pending_navigations
                 .extend(result.navigation_requests);
+            self.pending_media_commands.extend(result.media_commands);
 
             let Some(snapshot) = result.dom else {
                 continue;
@@ -903,6 +943,111 @@ impl WebView {
                 .refresh_layout_after_dom_change(ctx, &self.loader.linked_css);
             self.layout.dirty.mark_paint();
         }
+    }
+
+    /// Finds the media control for a JS-facing DOM id in the committed layout.
+    fn media_control_for_js_id(&self, js_dom_id: u64) -> Option<&dyn MediaControl> {
+        let (_, info) = self.layout.layout_and_info.as_ref()?;
+        let snapshot_id =
+            self.layout
+                .layout_dom_refs
+                .iter()
+                .enumerate()
+                .find_map(|(index, weak)| {
+                    let node = weak.upgrade()?;
+                    (self.script.js_dom_id_for_node(&node) == Some(js_dom_id))
+                        .then_some(index as NodeId)
+                })?;
+        find_media_control(info, snapshot_id)
+    }
+
+    /// Applies playback commands from scripts to laid-out media components.
+    ///
+    /// Commands that arrive before layout finishes stay queued; commands for
+    /// elements without a component (detached elements) are dropped.
+    fn apply_media_commands(&mut self) {
+        if self.pending_media_commands.is_empty() {
+            return;
+        }
+        let commands = std::mem::take(&mut self.pending_media_commands);
+        let layout_pending = self.layout.layout_pending;
+        let mut retry = Vec::new();
+        for command in commands {
+            let dom_id = command.dom_id();
+            let Some(control) = self.media_control_for_js_id(dom_id) else {
+                if layout_pending {
+                    retry.push(command);
+                }
+                continue;
+            };
+            let result = match command {
+                JsMediaCommand::Play { .. } => control.play(),
+                JsMediaCommand::Pause { .. } => control.pause(),
+                JsMediaCommand::Seek { time, .. } => control.seek(time),
+                JsMediaCommand::Load { .. } => {
+                    control.load();
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
+                log::warn!("media command failed for element {dom_id}: {error}");
+            }
+        }
+        self.pending_media_commands = retry;
+    }
+
+    /// Sends current playback state and media events back to scripts.
+    fn sync_media_state(&mut self) {
+        let entries: Vec<(u64, MediaControlState)> = {
+            let Some((_, info)) = self.layout.layout_and_info.as_ref() else {
+                return;
+            };
+            let mut media_nodes = Vec::new();
+            collect_media_nodes(info, &mut media_nodes);
+            media_nodes
+                .into_iter()
+                .filter_map(|(snapshot_id, control)| {
+                    let js_dom_id = self
+                        .script
+                        .js_dom_id_for_snapshot(&self.layout.layout_dom_refs, snapshot_id)?;
+                    Some((js_dom_id, control.state()))
+                })
+                .collect()
+        };
+        let layout_pending = self.layout.layout_pending;
+        let mut live_ids = HashSet::new();
+        for (js_dom_id, state) in entries {
+            live_ids.insert(js_dom_id);
+            let previous = self.media_states.get(&js_dom_id).copied();
+            let changed = previous.map_or(true, |p| {
+                p.paused != state.paused
+                    || p.ended != state.ended
+                    || (p.duration - state.duration).abs() > 0.001
+                    || (p.current_time - state.current_time).abs() >= 0.05
+            });
+            let metadata_event =
+                previous.is_some_and(|p| p.duration <= 0.0) && state.duration > 0.0;
+            let ended_event = previous.is_some_and(|p| !p.ended && state.ended);
+            if changed {
+                self.script.send(JsTask::SetMediaState {
+                    dom_id: js_dom_id,
+                    state,
+                });
+            }
+            for (fire, event_type) in [(metadata_event, "loadedmetadata"), (ended_event, "ended")] {
+                if fire {
+                    self.script.send_script(
+                        JsTask::DispatchElementEvent {
+                            dom_id: js_dom_id,
+                            event_type: event_type.to_string(),
+                        },
+                        layout_pending,
+                    );
+                }
+            }
+            self.media_states.insert(js_dom_id, state);
+        }
+        self.media_states.retain(|id, _| live_ids.contains(id));
     }
 
     fn sync_dom_to_worker(&mut self) {

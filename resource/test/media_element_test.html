@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Media element test</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            margin: 16px;
+            line-height: 1.6;
+        }
+        button {
+            margin: 2px 4px 2px 0;
+            padding: 4px 10px;
+        }
+        #state,
+        #events {
+            font-family: monospace;
+            white-space: pre-wrap;
+        }
+        #log {
+            font-family: monospace;
+            white-space: pre-wrap;
+            max-height: 160px;
+            overflow: auto;
+            border: 1px solid #ccc;
+            padding: 6px;
+        }
+    </style>
+</head>
+<body>
+    <h1>Media element test</h1>
+
+    <audio id="player" src="resource:///audio/birds.mp3"></audio>
+
+    <div>
+        <button id="play">play()</button>
+        <button id="pause">pause()</button>
+        <button id="load">load()</button>
+        <button id="seek-start">currentTime = 0</button>
+        <button id="seek-middle">currentTime = duration / 2</button>
+        <button id="seek-end">currentTime = duration</button>
+    </div>
+
+    <h2>State</h2>
+    <div id="state"></div>
+
+    <h2>Events</h2>
+    <div id="events"></div>
+
+    <h2>Log</h2>
+    <div id="log"></div>
+
+    <script>
+        var player = document.getElementById("player");
+        var stateEl = document.getElementById("state");
+        var eventsEl = document.getElementById("events");
+        var logEl = document.getElementById("log");
+        var events = [];
+
+        function log(message) {
+            logEl.textContent += message + "\n";
+        }
+
+        function renderState() {
+            stateEl.textContent =
+                "paused: " + player.paused + "\n" +
+                "ended: " + player.ended + "\n" +
+                "duration: " + player.duration + "\n" +
+                "currentTime: " + player.currentTime + "\n" +
+                "readyState: " + player.readyState + "\n" +
+                "volume: " + player.volume + "\n" +
+                "muted: " + player.muted;
+        }
+
+        ["play", "playing", "pause", "ended", "loadedmetadata"].forEach(function (name) {
+            player.addEventListener(name, function () {
+                events.push(name);
+                eventsEl.textContent = events.join(", ");
+                log("event: " + name);
+                renderState();
+            });
+        });
+
+        document.getElementById("play").addEventListener("click", function () {
+            log("call play()");
+            player.play();
+            renderState();
+        });
+
+        document.getElementById("pause").addEventListener("click", function () {
+            log("call pause()");
+            player.pause();
+            renderState();
+        });
+
+        document.getElementById("load").addEventListener("click", function () {
+            log("call load()");
+            events = [];
+            eventsEl.textContent = "";
+            player.load();
+            renderState();
+        });
+
+        document.getElementById("seek-start").addEventListener("click", function () {
+            player.currentTime = 0;
+            log("seek to 0");
+            renderState();
+        });
+
+        document.getElementById("seek-middle").addEventListener("click", function () {
+            player.currentTime = player.duration / 2;
+            log("seek to duration / 2 (" + player.currentTime + ")");
+            renderState();
+        });
+
+        document.getElementById("seek-end").addEventListener("click", function () {
+            player.currentTime = player.duration;
+            log("seek to duration (" + player.currentTime + ")");
+            renderState();
+        });
+
+        renderState();
+        // Show playback progress while the audio plays.
+        setInterval(renderState, 200);
+    </script>
+</body>
+</html>

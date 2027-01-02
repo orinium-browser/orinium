@@ -75,6 +75,16 @@ For URLs, these official WPT tests passed. The 4 conditional pages of `url/url-s
 - `fetch` and `XMLHttpRequest` are not available inside workers.
 - Worker error events provide `message`. `filename`, `lineno`, `colno`, and `error` are not supported.
 
+## Media element support
+
+- The `<audio>` element and `new Audio(src)` are supported. Playback is controlled with `play()`, `pause()`, and `load()`.
+- `paused`, `ended`, `duration`, `currentTime`, `readyState`, `volume`, and `muted` can be read and written. `play()` and `pause()` fire the `play`, `playing`, and `pause` events. Playback completion and length discovery fire the `ended` and `loadedmetadata` events.
+- Playback uses the audio output of the rendered `<audio>` component. An element that is not in the document (`new Audio(src)` without insertion) cannot play sound.
+- Assigning to `currentTime` moves the playback position. Values past the length are clamped to the length. A position assigned before the source loads is kept and applied by the next `play()`.
+- `volume` and `muted` keep only the value scripts read. Actual volume and muting are not supported.
+- `load()` resets the state, and the next `play()` loads the source again.
+- Events such as `timeupdate`, `seeking`, `seeked`, and `canplay` are not supported. `<video>` playback is not supported. `play()` does not reject its Promise when audio playback fails. It rejects with `NotSupportedError` only when the element has no source.
+
 ## Current limits
 
 - HTTP cookies are managed per origin in memory. Automatic cross-origin transfer and restore after restart are not supported. `document.cookie` and the network storage are still separate.

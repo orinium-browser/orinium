@@ -13,6 +13,7 @@ use crate::engine::js::web_apis::dom::document::IframeDocument;
 use crate::engine::layouter::dom_snapshot::DomSnapshot;
 use crate::engine::permissions::Permissions;
 use crate::engine::tree::NodeRef;
+use crate::engine::ui::custom_node::MediaControlState;
 use pixi_byte::value::jsobject::JSObject;
 use pixi_byte::{JSError, JSValue};
 use std::cell::{Cell, RefCell};
@@ -79,6 +80,53 @@ pub struct JsFetchRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub(crate) use_cookies: bool,
+}
+
+/// Playback state of one HTML media element (`<audio>`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaElementState {
+    pub paused: bool,
+    pub ended: bool,
+    pub duration: f64,
+    pub current_time: f64,
+    pub ready_state: u8,
+    pub volume: f64,
+    pub muted: bool,
+}
+
+impl Default for MediaElementState {
+    fn default() -> Self {
+        Self {
+            paused: true,
+            ended: false,
+            duration: 0.0,
+            current_time: 0.0,
+            ready_state: 0,
+            volume: 1.0,
+            muted: false,
+        }
+    }
+}
+
+/// A playback request queued by a script for the browser-side media component.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsMediaCommand {
+    Play { dom_id: u64 },
+    Pause { dom_id: u64 },
+    Seek { dom_id: u64, time: f64 },
+    Load { dom_id: u64 },
+}
+
+impl JsMediaCommand {
+    /// JS-facing DOM id of the media element this command targets.
+    pub fn dom_id(&self) -> u64 {
+        match self {
+            Self::Play { dom_id }
+            | Self::Pause { dom_id }
+            | Self::Seek { dom_id, .. }
+            | Self::Load { dom_id } => *dom_id,
+        }
+    }
 }
 
 /// A document navigation. The body is kept out of the URL and history.
@@ -261,6 +309,10 @@ pub struct JsHost {
     pub(crate) storage: StorageHost,
     pub(crate) devtools: DevToolsHost,
     pub(crate) fetch: FetchHost,
+    /// Media element state keyed by JS-facing DOM id.
+    pub(crate) media_elements: HashMap<u64, MediaElementState>,
+    /// Playback commands queued by scripts since the last drain.
+    pub(crate) media_commands: Vec<JsMediaCommand>,
     /// Live `MessagePort` wrappers owned by this runtime, keyed by endpoint id.
     pub(crate) ports: web_apis::message_channel::PortTable,
     pub(crate) timers: TimerHost,
@@ -468,6 +520,8 @@ impl JsRuntime {
             storage: StorageHost::default(),
             devtools: DevToolsHost::default(),
             fetch: FetchHost::default(),
+            media_elements: HashMap::new(),
+            media_commands: Vec::new(),
             ports: Default::default(),
             timers: TimerHost::default(),
             dom,
@@ -1755,6 +1809,27 @@ impl JsRuntime {
             std::mem::take(&mut host.fetch.requests)
         })
         .unwrap_or_default()
+    }
+
+    /// Takes playback commands queued by scripts since the previous call.
+    pub(crate) fn take_media_commands(&mut self) -> Vec<JsMediaCommand> {
+        with_host_mut(self.engine.vm(), |host| {
+            std::mem::take(&mut host.media_commands)
+        })
+        .unwrap_or_default()
+    }
+
+    /// Applies playback state reported by the browser-side media component.
+    /// Script-owned `volume` and `muted` values stay unchanged.
+    pub(crate) fn set_media_state(&mut self, dom_id: u64, source: MediaControlState) {
+        with_host_mut(self.engine.vm(), |host| {
+            let state = host.media_elements.entry(dom_id).or_default();
+            state.paused = source.paused;
+            state.ended = source.ended;
+            state.duration = source.duration;
+            state.current_time = source.current_time;
+            state.ready_state = u8::from(source.duration > 0.0);
+        });
     }
 
     /// Drain navigations for URL-only embedders. A POST must never be

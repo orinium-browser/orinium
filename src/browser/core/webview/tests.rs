@@ -3448,3 +3448,190 @@ fn worker_child_error_fires_error_event() {
         "the parent worker thread to terminate",
     );
 }
+
+#[derive(Default)]
+struct RecordingSinkState {
+    calls: Vec<&'static str>,
+    finished: bool,
+    current: f32,
+    duration: f32,
+    seek_positions: Vec<f32>,
+}
+
+struct RecordingMediaSink {
+    state: Arc<std::sync::Mutex<RecordingSinkState>>,
+}
+
+impl crate::engine::bridge::audio::AudioSink for RecordingMediaSink {
+    fn preload(&self, _data: &[u8]) -> Result<(), crate::engine::bridge::audio::AudioError> {
+        self.state.lock().unwrap().calls.push("preload");
+        Ok(())
+    }
+
+    fn play(
+        &self,
+        _source: &str,
+        _data: Option<&[u8]>,
+    ) -> Result<(), crate::engine::bridge::audio::AudioError> {
+        self.state.lock().unwrap().calls.push("play");
+        Ok(())
+    }
+
+    fn pause(&self) -> Result<(), crate::engine::bridge::audio::AudioError> {
+        self.state.lock().unwrap().calls.push("pause");
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), crate::engine::bridge::audio::AudioError> {
+        self.state.lock().unwrap().calls.push("resume");
+        Ok(())
+    }
+
+    fn seek(&self, seconds: f32) -> Result<(), crate::engine::bridge::audio::AudioError> {
+        let mut state = self.state.lock().unwrap();
+        state.calls.push("seek");
+        state.seek_positions.push(seconds);
+        let duration = state.duration;
+        state.current = if duration > 0.0 {
+            seconds.min(duration)
+        } else {
+            seconds
+        };
+        Ok(())
+    }
+
+    fn current_seconds(&self) -> f32 {
+        self.state.lock().unwrap().current
+    }
+
+    fn duration_seconds(&self) -> f32 {
+        self.state.lock().unwrap().duration
+    }
+
+    fn is_finished(&self) -> bool {
+        self.state.lock().unwrap().finished
+    }
+}
+
+struct RecordingMediaSinkFactory {
+    state: Arc<std::sync::Mutex<RecordingSinkState>>,
+}
+
+impl AudioSinkFactory for RecordingMediaSinkFactory {
+    fn create(&self) -> Arc<dyn crate::engine::bridge::audio::AudioSink> {
+        Arc::new(RecordingMediaSink {
+            state: Arc::clone(&self.state),
+        })
+    }
+}
+
+fn media_attribute(webview: &WebView, name: &str) -> Option<String> {
+    webview.document_info().and_then(|info| {
+        info.dom
+            .get_element_by_id("result")
+            .and_then(|node| node.borrow().value.get_attr(name).map(str::to_string))
+    })
+}
+
+#[test]
+fn script_current_time_assignment_seeks_the_audio_component() {
+    let state = Arc::new(std::sync::Mutex::new(RecordingSinkState {
+        duration: 1.5,
+        ..Default::default()
+    }));
+    let mut webview = WebView::default();
+    webview.layout.audio_sinks = Arc::new(RecordingMediaSinkFactory {
+        state: Arc::clone(&state),
+    });
+    webview.on_html_fetched(
+        r#"<html><body>
+            <audio id="a" src="song.mp3"></audio>
+            <div id="result"></div>
+            <script>
+                var a = document.getElementById("a");
+                a.addEventListener("loadedmetadata", function () {
+                    a.currentTime = 0.75;
+                });
+                a.play();
+            </script>
+        </body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    pump_until(
+        &mut webview,
+        |_| state.lock().unwrap().calls.contains(&"play"),
+        "script play() to reach the audio component",
+    );
+    pump_until(
+        &mut webview,
+        |_| {
+            let state = state.lock().unwrap();
+            state.seek_positions == vec![0.75] && (state.current - 0.75).abs() < 0.001
+        },
+        "script currentTime assignment to seek the audio component",
+    );
+    webview.run_test_script(
+        "document.getElementById('result').setAttribute('data-time', String(document.getElementById('a').currentTime));",
+        Some("read currentTime"),
+    );
+    pump_until(
+        &mut webview,
+        |wv| media_attribute(wv, "data-time").as_deref() == Some("0.75"),
+        "the sought position to be visible to the script",
+    );
+}
+
+#[test]
+fn script_media_playback_reaches_the_audio_component_and_syncs_state() {
+    let state = Arc::new(std::sync::Mutex::new(RecordingSinkState {
+        duration: 1.5,
+        ..Default::default()
+    }));
+    let mut webview = WebView::default();
+    webview.layout.audio_sinks = Arc::new(RecordingMediaSinkFactory {
+        state: Arc::clone(&state),
+    });
+    webview.on_html_fetched(
+        r#"<html><body>
+            <audio id="a" src="song.mp3"></audio>
+            <div id="result"></div>
+            <script>
+                var a = document.getElementById("a");
+                a.addEventListener("loadedmetadata", function () {
+                    document.getElementById("result").setAttribute("data-meta", String(a.duration));
+                });
+                a.addEventListener("ended", function () {
+                    document.getElementById("result").setAttribute("data-ended", "yes");
+                });
+                a.play();
+            </script>
+        </body></html>"#
+            .to_string(),
+        Url::parse("https://example.test/").unwrap(),
+    );
+    pump_until(
+        &mut webview,
+        |_| state.lock().unwrap().calls.contains(&"play"),
+        "script play() to reach the audio component",
+    );
+    pump_until(
+        &mut webview,
+        |wv| media_attribute(wv, "data-meta").as_deref() == Some("1.5"),
+        "loadedmetadata and duration to reach the script",
+    );
+
+    {
+        let mut state = state.lock().unwrap();
+        state.finished = true;
+        state.current = state.duration;
+    }
+    pump_until(
+        &mut webview,
+        |wv| {
+            let _ = wv.needs_redraw();
+            media_attribute(wv, "data-ended").as_deref() == Some("yes")
+        },
+        "the ended event to reach the script",
+    );
+}

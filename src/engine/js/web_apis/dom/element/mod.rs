@@ -39,6 +39,7 @@ mod events;
 mod forms;
 mod geometry;
 mod iframe;
+mod media;
 mod node_ops;
 mod nodes;
 mod slots;
@@ -51,6 +52,7 @@ use self::events::*;
 use self::forms::*;
 use self::geometry::*;
 use self::iframe::*;
+use self::media::*;
 use self::node_ops::*;
 use self::nodes::*;
 use self::slots::*;
@@ -197,11 +199,42 @@ pub(crate) fn make_element_interface() -> (Rc<RefCell<JSObject>>, Rc<RefCell<JSO
         "defer".to_string(),
         accessor_property(get_element_defer, set_element_defer),
     );
+    prototype.define_property(
+        "paused".to_string(),
+        read_only_accessor_property(get_media_paused),
+    );
+    prototype.define_property(
+        "ended".to_string(),
+        read_only_accessor_property(get_media_ended),
+    );
+    prototype.define_property(
+        "duration".to_string(),
+        read_only_accessor_property(get_media_duration),
+    );
+    prototype.define_property(
+        "readyState".to_string(),
+        read_only_accessor_property(get_media_ready_state),
+    );
+    prototype.define_property(
+        "currentTime".to_string(),
+        accessor_property(get_media_current_time, set_media_current_time),
+    );
+    prototype.define_property(
+        "volume".to_string(),
+        accessor_property(get_media_volume, set_media_volume),
+    );
+    prototype.define_property(
+        "muted".to_string(),
+        accessor_property(get_media_muted, set_media_muted),
+    );
     prototype.set(
         "play".to_string(),
         JSValue::from_native_function(element_media_play),
     );
-    prototype.set("pause".to_string(), JSValue::from_native_function(noop));
+    prototype.set(
+        "pause".to_string(),
+        JSValue::from_native_function(element_media_pause),
+    );
     prototype.set(
         "load".to_string(),
         JSValue::from_native_function(element_media_load),
@@ -527,19 +560,6 @@ pub(crate) fn configurable_accessor_property(
         getter: Some(JSValue::from_native_function(getter)),
         setter: Some(JSValue::from_native_function(setter)),
     }
-}
-
-fn element_media_load(vm: &mut VM, args: Vec<JSValue>) -> JSResult<JSValue> {
-    if dom_node(vm, args.first().unwrap_or(&UNDEFINED)).is_none() {
-        return Err(JSError::TypeError(
-            "load called on incompatible receiver".to_string(),
-        ));
-    }
-    Ok(JSValue::undefined())
-}
-
-fn element_media_play(vm: &mut VM, _args: Vec<JSValue>) -> JSResult<JSValue> {
-    resolved_promise(vm, JSValue::undefined())
 }
 
 const CANVAS_NODE_ID: &str = "__orinium_canvas_node_id";

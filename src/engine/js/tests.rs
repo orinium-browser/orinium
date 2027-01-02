@@ -6183,6 +6183,64 @@ fn relative_time_format_implements_format_and_parts() {
 }
 
 #[test]
+fn media_element_state_methods_and_events() {
+    let (mut runtime, dom) =
+        runtime_from_html(r#"<audio id="a" src="song.mp3"></audio><div id="result"></div>"#);
+    runtime.run_script(
+        r##"
+            var a = document.getElementById("a");
+            var events = [];
+            ["play", "playing", "pause", "ended", "loadedmetadata"].forEach(function (name) {
+                a.addEventListener(name, function () { events.push(name); });
+            });
+            var out = [];
+            out.push("default:" + a.paused + ":" + a.ended + ":" + a.duration + ":" + a.currentTime + ":" + a.readyState + ":" + a.volume + ":" + a.muted);
+            a.volume = 1.5;
+            out.push("volumeHigh:" + a.volume);
+            a.volume = -0.25;
+            out.push("volumeLow:" + a.volume);
+            a.muted = true;
+            out.push("muted:" + a.muted);
+            a.currentTime = 5;
+            out.push("time:" + a.currentTime);
+            var promise = a.play();
+            out.push("play:" + (typeof promise.then) + ":" + a.paused + ":" + events.join(","));
+            a.pause();
+            out.push("pause:" + a.paused + ":" + events.join(","));
+            a.pause();
+            out.push("pauseAgain:" + events.join(","));
+            a.load();
+            out.push("load:" + a.paused + ":" + a.ended + ":" + a.currentTime + ":" + a.readyState);
+            document.getElementById("result").setAttribute("data-media", out.join("|"));
+
+            var silent = document.createElement("audio");
+            silent.play().then(
+                function () { window.__orinium_media_error = "resolved"; },
+                function (error) { window.__orinium_media_error = error && error.name; }
+            );
+            "##,
+        None,
+    );
+    runtime.run_script(
+        r##"
+            document.getElementById("result").setAttribute("data-empty-play", String(window.__orinium_media_error));
+            "##,
+        None,
+    );
+    let result = dom.get_element_by_id("result").unwrap();
+    assert_eq!(
+        result.borrow().value.get_attr("data-media"),
+        Some(
+            "default:true:false:0:0:0:1:false|volumeHigh:1|volumeLow:0|muted:true|time:5|play:function:false:play,playing|pause:true:play,playing,pause|pauseAgain:play,playing,pause|load:true:false:0:0"
+        )
+    );
+    assert_eq!(
+        result.borrow().value.get_attr("data-empty-play"),
+        Some("NotSupportedError")
+    );
+}
+
+#[test]
 fn host_constructed_encoders_and_views_pass_instanceof() {
     let (mut runtime, dom) = runtime_from_html(r#"<div id="r"></div>"#);
     runtime.run_script(
