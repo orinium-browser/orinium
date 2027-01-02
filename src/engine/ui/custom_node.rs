@@ -67,6 +67,33 @@ impl ContentSize {
     }
 }
 
+/// Snapshot of a media control's playback state, read by the browser layer to
+/// keep script-visible properties in sync.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaControlState {
+    pub paused: bool,
+    pub ended: bool,
+    pub current_time: f64,
+    pub duration: f64,
+}
+
+/// Transport controls exposed by a replaced media element (`<audio>`).
+///
+/// Scripts drive playback through the DOM, and the DOM reaches the rendered
+/// component through this interface on the UI thread.
+pub trait MediaControl: Send + Sync {
+    /// Starts or resumes playback.
+    fn play(&self) -> Result<(), String>;
+    /// Pauses playback, keeping the current position.
+    fn pause(&self) -> Result<(), String>;
+    /// Moves the playback position to `seconds`.
+    fn seek(&self, seconds: f64) -> Result<(), String>;
+    /// Resets playback so the next `play` loads the source again.
+    fn load(&self);
+    /// Current playback state.
+    fn state(&self) -> MediaControlState;
+}
+
 /// Trait for custom/replaced elements that produce their own draw commands.
 ///
 /// # Coordinate System
@@ -226,6 +253,11 @@ pub trait CustomNode: std::fmt::Debug + Send + Sync + 'static {
 
     /// Current value for editable/stateful nodes.
     fn value(&self) -> Option<String> {
+        None
+    }
+
+    /// Transport controls for media elements, if this node is one.
+    fn media_control(&self) -> Option<&dyn MediaControl> {
         None
     }
 

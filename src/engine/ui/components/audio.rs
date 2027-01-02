@@ -9,7 +9,9 @@ use ui_layout::Style;
 use crate::engine::bridge::audio::AudioSink;
 use crate::engine::layouter::types::{Color, TextFlowStyle, TextStyle};
 use crate::engine::renderer_model::{Brush, DrawCommand, FillRule, Image, Paint, rect_path};
-use crate::engine::ui::custom_node::{ContentSize, CustomNode, PointerEvent};
+use crate::engine::ui::custom_node::{
+    ContentSize, CustomNode, MediaControl, MediaControlState, PointerEvent,
+};
 
 const PLAYER_WIDTH: f32 = 170.0;
 const PLAYER_HEIGHT: f32 = 32.0;
@@ -36,6 +38,7 @@ pub struct AudioComponent {
     hovered: AtomicBool,
     pressed: AtomicBool,
     dirty: AtomicBool,
+    pending_seek: Mutex<Option<f32>>,
     last_timer_repaint: Mutex<Instant>,
 }
 
@@ -78,6 +81,7 @@ impl AudioComponent {
             hovered: AtomicBool::new(false),
             pressed: AtomicBool::new(false),
             dirty: AtomicBool::new(true),
+            pending_seek: Mutex::new(None),
             last_timer_repaint: Mutex::new(Instant::now()),
         }
     }
@@ -88,22 +92,13 @@ impl AudioComponent {
             return;
         }
 
-        let result = if !self.loaded.load(Ordering::Relaxed) || self.sink.is_finished() {
-            self.sink.play(&self.source, self.data.as_deref())
-        } else if self.playing.load(Ordering::Relaxed) {
-            self.sink.pause()
+        let result = if self.playing.load(Ordering::Relaxed) {
+            self.pause()
         } else {
-            self.sink.resume()
+            self.play()
         };
-
-        match result {
-            Ok(()) => {
-                if !self.loaded.load(Ordering::Relaxed) || self.sink.is_finished() {
-                    self.loaded.store(true, Ordering::Relaxed);
-                }
-                self.playing.fetch_xor(true, Ordering::Relaxed);
-            }
-            Err(error) => log::error!("Failed to toggle <audio> playback: {error}"),
+        if let Err(error) = result {
+            log::error!("Failed to toggle <audio> playback: {error}");
         }
         self.dirty.store(true, Ordering::Relaxed);
     }
@@ -251,6 +246,98 @@ impl CustomNode for AudioComponent {
     fn label(&self) -> Option<String> {
         Some("Audio player".to_string())
     }
+
+    fn media_control(&self) -> Option<&dyn MediaControl> {
+        Some(self)
+    }
+}
+
+impl MediaControl for AudioComponent {
+    fn play(&self) -> Result<(), String> {
+        if self.source.is_empty() {
+            return Err("media element has no source".to_string());
+        }
+        let mut result = if !self.loaded.load(Ordering::Relaxed) || self.sink.is_finished() {
+            let result = self.sink.play(&self.source, self.data.as_deref());
+            if result.is_ok() {
+                self.loaded.store(true, Ordering::Relaxed);
+            }
+            result
+        } else {
+            self.sink.resume()
+        };
+        if result.is_ok() {
+            let pending = self
+                .pending_seek
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(seconds) = pending {
+                result = self.sink.seek(seconds);
+            }
+        }
+        match result {
+            Ok(()) => {
+                self.playing.store(true, Ordering::Relaxed);
+                self.dirty.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn pause(&self) -> Result<(), String> {
+        self.playing.store(false, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
+        self.sink.pause().map_err(|error| error.to_string())
+    }
+
+    fn seek(&self, seconds: f64) -> Result<(), String> {
+        if !seconds.is_finite() {
+            return Ok(());
+        }
+        let seconds = seconds.max(0.0);
+        if !self.loaded.load(Ordering::Relaxed) {
+            *self.pending_seek.lock().unwrap_or_else(|e| e.into_inner()) = Some(seconds as f32);
+            return Ok(());
+        }
+        let duration = self.sink.duration_seconds();
+        let target = if duration > 0.0 {
+            seconds.min(f64::from(duration))
+        } else {
+            seconds
+        };
+        self.sink
+            .seek(target as f32)
+            .map_err(|error| error.to_string())?;
+        self.dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn load(&self) {
+        self.loaded.store(false, Ordering::Relaxed);
+        self.playing.store(false, Ordering::Relaxed);
+        *self.pending_seek.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    fn state(&self) -> MediaControlState {
+        self.update_finished_state();
+        let playing = self.playing.load(Ordering::Relaxed);
+        let loaded = self.loaded.load(Ordering::Relaxed);
+        let duration = f64::from(self.sink.duration_seconds());
+        let pending_seek = *self.pending_seek.lock().unwrap_or_else(|e| e.into_inner());
+        MediaControlState {
+            paused: !playing,
+            ended: !playing && loaded && self.sink.is_finished() && duration > 0.0,
+            current_time: if loaded {
+                f64::from(self.sink.current_seconds())
+            } else {
+                f64::from(pending_seek.unwrap_or(0.0))
+            },
+            duration: if loaded { duration } else { 0.0 },
+        }
+    }
 }
 
 fn solid_fill(path: crate::engine::renderer_model::Path, color: Color) -> DrawCommand {
@@ -327,15 +414,6 @@ mod tests {
         assert!(component.on_pointer_event(PointerEvent::Down { x: 10.0, y: 10.0 }));
     }
 
-    #[test]
-    fn playback_without_a_source_is_refused() {
-        let component = component("");
-        component.toggle_playback();
-        // No sink call can succeed without a media source, so the widget
-        // never enters the playing state.
-        assert!(!component.playing.load(Ordering::Relaxed));
-    }
-}
     struct RecordingSink {
         calls: Mutex<Vec<&'static str>>,
         finished: AtomicBool,
@@ -395,3 +473,78 @@ mod tests {
             self.finished.load(Ordering::Relaxed)
         }
     }
+
+    #[test]
+    fn media_control_drives_the_sink_and_reports_state() {
+        let sink = Arc::new(RecordingSink::default());
+        let component =
+            AudioComponent::new("song.mp3", None, Arc::clone(&sink) as Arc<dyn AudioSink>);
+        let control = component
+            .media_control()
+            .expect("audio exposes media control");
+
+        let initial = control.state();
+        assert!(initial.paused);
+        assert!(!initial.ended);
+        assert_eq!(initial.current_time, 0.0);
+        assert_eq!(initial.duration, 0.0);
+
+        control.play().expect("first play starts the source");
+        assert_eq!(*sink.calls.lock().unwrap(), vec!["play"]);
+        assert!(!control.state().paused);
+        assert_eq!(control.state().current_time, 1.5);
+        assert_eq!(control.state().duration, 3.0);
+
+        control.pause().expect("pause keeps the position");
+        assert_eq!(*sink.calls.lock().unwrap(), vec!["play", "pause"]);
+        assert!(control.state().paused);
+
+        control.play().expect("play resumes a loaded source");
+        assert_eq!(*sink.calls.lock().unwrap(), vec!["play", "pause", "resume"]);
+        assert!(!control.state().paused);
+
+        sink.finished.store(true, Ordering::Relaxed);
+        control.pause().expect("pause at the end");
+        assert!(control.state().ended);
+
+        control.load();
+        assert!(control.state().paused);
+        assert!(!control.state().ended);
+        control.play().expect("play after load reloads the source");
+        assert_eq!(
+            *sink.calls.lock().unwrap(),
+            vec!["play", "pause", "resume", "pause", "play"]
+        );
+    }
+
+    #[test]
+    fn media_control_seeks_the_sink() {
+        let sink = Arc::new(RecordingSink::default());
+        let component =
+            AudioComponent::new("song.mp3", None, Arc::clone(&sink) as Arc<dyn AudioSink>);
+        let control = component
+            .media_control()
+            .expect("audio exposes media control");
+
+        control.seek(2.5).expect("seek before load is kept");
+        assert_eq!(control.state().current_time, 2.5);
+        control.play().expect("play applies the kept position");
+        assert_eq!(*sink.calls.lock().unwrap(), vec!["play", "seek"]);
+        assert_eq!(control.state().current_time, 2.5);
+
+        control
+            .seek(10.0)
+            .expect("seek clamps to the decoded duration");
+        assert_eq!(control.state().current_time, 3.0);
+        assert_eq!(*sink.calls.lock().unwrap(), vec!["play", "seek", "seek"]);
+    }
+
+    #[test]
+    fn playback_without_a_source_is_refused() {
+        let component = component("");
+        component.toggle_playback();
+        // No sink call can succeed without a media source, so the widget
+        // never enters the playing state.
+        assert!(!component.playing.load(Ordering::Relaxed));
+    }
+}
