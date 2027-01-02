@@ -7,6 +7,9 @@
 use std::cell::{Cell, RefCell};
 use std::fmt::{self, Debug, Display, Formatter};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_NODE_STABLE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Alias for a reference-counted tree node
 pub type NodeRef<T> = Rc<RefCell<TreeNode<T>>>;
@@ -41,6 +44,9 @@ pub struct TreeNode<T> {
     /// creator keeps `ownerDocument` correct for detached nodes and for nodes
     /// that are later adopted into a different document.
     owner_document: Cell<Option<u64>>,
+    /// Process-wide stable identity used by layout to preserve component
+    /// state across snapshots and DOM insertions.
+    stable_id: u64,
 }
 
 impl<T> Drop for TreeNode<T> {
@@ -59,13 +65,30 @@ impl<T> Drop for TreeNode<T> {
 impl<T> TreeNode<T> {
     /// Create a new node wrapped in Rc<RefCell<_>>
     pub fn new(value: T) -> NodeRef<T> {
+        Self::with_stable_id(value, NEXT_NODE_STABLE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Creates a node with an explicit stable id, used when a snapshot is
+    /// rebuilt into a live tree.
+    pub fn with_stable_id(value: T, stable_id: u64) -> NodeRef<T> {
+        let stable_id = if stable_id == 0 {
+            NEXT_NODE_STABLE_ID.fetch_add(1, Ordering::Relaxed)
+        } else {
+            stable_id
+        };
         Rc::new(RefCell::new(Self {
             value,
             parent: None,
             children: Vec::new(),
             form_state: Cell::new(FormState::default()),
             owner_document: Cell::new(None),
+            stable_id,
         }))
+    }
+
+    /// Stable identity of this node across layout snapshots.
+    pub fn stable_id(&self) -> u64 {
+        self.stable_id
     }
 
     /// The DOM id of the document that created this node, if known.
@@ -258,6 +281,7 @@ impl<T> TreeNode<T> {
             // A clone is adopted by the document that imports it, but keeping
             // the source's owner is the better default until then.
             owner_document: Cell::new(self.owner_document.get()),
+            stable_id: NEXT_NODE_STABLE_ID.fetch_add(1, Ordering::Relaxed),
         }));
 
         if deep {

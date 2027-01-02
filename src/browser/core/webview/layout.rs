@@ -35,6 +35,12 @@ pub(super) struct LayoutEngine {
     pub(super) positioned_layout: Option<(u64, (f32, f32))>,
     pub(super) geometry: GeometryHub,
     pub(super) layout_dom_refs: Vec<Weak<RefCell<TreeNode<HtmlNodeType>>>>,
+    /// Stable node id -> live node, used by write-backs that must survive DOM
+    /// insertions shifting snapshot indexes.
+    pub(super) layout_node_refs: HashMap<u64, Weak<RefCell<TreeNode<HtmlNodeType>>>>,
+    /// Reusable custom nodes from the most recently applied layout, keyed by
+    /// stable node id.
+    reusable_custom_nodes: HashMap<u64, Arc<dyn crate::engine::ui::custom_node::CustomNode>>,
     pub(super) interaction_state: Arc<InteractionState>,
     pub(super) interaction_version: u64,
     pub(super) snapshot_cache: Option<SnapshotCache>,
@@ -51,8 +57,8 @@ pub(super) struct LayoutEngine {
     pub(super) animation_visible: bool,
     pub(super) latest_animation_inputs: crate::engine::animation::AnimationInputs,
 
-    pub(super) write_back_tx: mpsc::Sender<(u32, crate::engine::ui::registry::DomWrite)>,
-    pub(super) write_back_rx: mpsc::Receiver<(u32, crate::engine::ui::registry::DomWrite)>,
+    pub(super) write_back_tx: mpsc::Sender<(u64, crate::engine::ui::registry::DomWrite)>,
+    pub(super) write_back_rx: mpsc::Receiver<(u64, crate::engine::ui::registry::DomWrite)>,
 
     pub(super) pending_fragment_scroll: Option<String>,
     pub(super) fragment_ready_version: Option<u64>,
@@ -78,6 +84,8 @@ impl LayoutEngine {
             positioned_layout: None,
             geometry: GeometryHub::default(),
             layout_dom_refs: Vec::new(),
+            layout_node_refs: HashMap::new(),
+            reusable_custom_nodes: HashMap::new(),
             interaction_state: Arc::new(InteractionState::default()),
             interaction_version: 0,
             snapshot_cache: None,
@@ -109,6 +117,8 @@ impl LayoutEngine {
         self.positioned_layout = None;
         self.geometry.reset();
         self.layout_dom_refs.clear();
+        self.layout_node_refs.clear();
+        self.reusable_custom_nodes.clear();
         self.interaction_state = Arc::new(InteractionState::default());
         self.interaction_version = 0;
         self.snapshot_cache = None;
@@ -326,7 +336,13 @@ impl LayoutEngine {
 
         let media_environment =
             layouter::css_resolver::MediaEnvironment::new(self.viewport, self.system_color_scheme);
-        let existing_custom_nodes = self.collect_custom_nodes();
+        let existing_custom_nodes = self.reusable_custom_nodes.clone();
+        let layout_node_refs = snapshot
+            .nodes()
+            .iter()
+            .zip(&dom_refs)
+            .map(|(node, weak)| (node.stable_id, weak.clone()))
+            .collect();
         let task = layouter::LayoutTask {
             snapshot,
             root,
@@ -356,34 +372,33 @@ impl LayoutEngine {
             animated_overrides: self.animated_overrides.clone(),
         };
         self.layout_animated_overrides = self.animated_overrides.clone();
+        self.layout_node_refs = layout_node_refs;
         self.layout_dom_refs = dom_refs;
         self.layout_requested_version = self.layout_processor.send(task);
         self.layout_pending = true;
     }
 
     fn collect_custom_nodes(
-        &self,
-    ) -> std::collections::HashMap<u32, Arc<dyn crate::engine::ui::custom_node::CustomNode>> {
+        info: &InfoNode,
+        snapshot: &DomSnapshot,
+    ) -> HashMap<u64, Arc<dyn crate::engine::ui::custom_node::CustomNode>> {
         fn walk(
             info: &InfoNode,
-            out: &mut std::collections::HashMap<
-                u32,
-                Arc<dyn crate::engine::ui::custom_node::CustomNode>,
-            >,
+            snapshot: &DomSnapshot,
+            out: &mut HashMap<u64, Arc<dyn crate::engine::ui::custom_node::CustomNode>>,
         ) {
             if let NodeKind::Custom { node, .. } = &info.kind
                 && let Some(dom_id) = info.dom_id
             {
-                out.entry(dom_id).or_insert_with(|| Arc::clone(node));
+                out.entry(snapshot.node(dom_id).stable_id)
+                    .or_insert_with(|| Arc::clone(node));
             }
             for child in &info.children {
-                walk(child, out);
+                walk(child, snapshot, out);
             }
         }
-        let mut out = std::collections::HashMap::new();
-        if let Some((_, info)) = &self.layout_and_info {
-            walk(info, &mut out);
-        }
+        let mut out = HashMap::new();
+        walk(info, snapshot, &mut out);
         out
     }
 
@@ -411,6 +426,9 @@ impl LayoutEngine {
                 apply_scroll_offsets(&mut info, &scroll_offsets);
             }
 
+            if let Some(cache) = &self.snapshot_cache {
+                self.reusable_custom_nodes = Self::collect_custom_nodes(&info, &cache.snapshot);
+            }
             self.layout_and_info = Some((layout, info));
             self.latest_animation_inputs = animation_inputs;
             self.layout_applied_version = version;
@@ -686,14 +704,12 @@ impl LayoutEngine {
 
     /// Applies form-control write-backs to the live DOM and requests layout
     /// when anything changed. Returns `(applied, form_submit_node_ids)`.
-    pub(super) fn apply_write_backs(&mut self, ctx: LayoutContext<'_>) -> (bool, Vec<u32>) {
+    pub(super) fn apply_write_backs(&mut self, ctx: LayoutContext<'_>) -> (bool, Vec<u64>) {
         use crate::engine::ui::registry::DomWrite;
         let mut applied = false;
-        let mut submits: Vec<u32> = Vec::new();
+        let mut submits: Vec<u64> = Vec::new();
         while let Ok((node_id, write)) = self.write_back_rx.try_recv() {
-            if let Some(weak) = self.layout_dom_refs.get(node_id as usize)
-                && let Some(node) = weak.upgrade()
-            {
+            if let Some(node) = self.layout_node_refs.get(&node_id).and_then(Weak::upgrade) {
                 match write {
                     DomWrite::Value(value) => node.borrow_mut().value.set_attr("value", value),
                     DomWrite::Checked(checked) => {

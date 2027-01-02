@@ -35,7 +35,7 @@ pub enum DomWrite {
     Submit,
 }
 
-pub type DomWriteBack = mpsc::Sender<(u32, DomWrite)>;
+pub type DomWriteBack = mpsc::Sender<(u64, DomWrite)>;
 
 /// Context handed to a [`CustomNodeFactory`] to construct a component.
 pub struct CustomNodeContext<'a> {
@@ -61,8 +61,8 @@ pub struct CustomNodeContext<'a> {
     pub audio: &'a HashMap<String, Arc<[u8]>>,
     /// Attribute accessor.
     pub get_attr: &'a dyn Fn(&str) -> Option<String>,
-    /// Channel + snapshot node id for value write-back (bidirectional sync).
-    pub write_back: Option<(DomWriteBack, u32)>,
+    /// Channel + stable node id for value write-back (bidirectional sync).
+    pub write_back: Option<(DomWriteBack, u64)>,
     /// Dom snapshot.
     pub dom_snapshot: &'a DomSnapshot,
     /// The node id.
@@ -313,7 +313,8 @@ impl CustomNodeFactory for InputTextFactory {
                 .kind
                 .tag_name()
                 .is_some_and(|tag| tag.eq_ignore_ascii_case("form"))
-        });
+        })
+        .map(|id| ctx.dom_snapshot.node(id).stable_id);
 
         let mut input = if let Some(cb) = on_value_change {
             InputTextComponent::with_on_change(value, placeholder, Arc::clone(&ctx.measurer), cb)

@@ -38,6 +38,9 @@ pub struct SnapNode {
     /// was taken: the `value` content attribute or the live property value if
     /// the user/script mutated it.
     pub value: Option<String>,
+    /// Stable node identity used to match snapshot nodes with live nodes and
+    /// preserve UI component state across DOM insertions.
+    pub stable_id: u64,
 }
 
 /// An owned snapshot of a DOM subtree.
@@ -106,6 +109,7 @@ impl DomSnapshot {
                 dom_id: dom_id(&node),
                 checked: crate::engine::html::parser::checkedness(&node),
                 value: borrowed.value.get_attr("value").map(str::to_owned),
+                stable_id: borrowed.stable_id(),
             });
             pending.extend(
                 borrowed
@@ -148,7 +152,7 @@ impl DomSnapshot {
         let mut nodes = Vec::with_capacity(self.nodes.len());
         let mut dom_ids = HashMap::new();
         for snap in &self.nodes {
-            let node = TreeNode::new(snap.kind.clone());
+            let node = TreeNode::with_stable_id(snap.kind.clone(), snap.stable_id);
             if let Some(parent) = snap.parent {
                 TreeNode::add_child(&nodes[parent as usize], Rc::clone(&node));
             }

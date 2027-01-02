@@ -891,6 +891,7 @@ impl WebView {
                 );
                 self.layout.snapshot_cache = None;
                 self.layout.layout_dom_refs.clear();
+                self.layout.layout_node_refs.clear();
                 self.layout.interaction_state = Arc::new(InteractionState::default());
                 self.layout.interaction_version = 0;
                 style_sources_changed
@@ -925,10 +926,15 @@ impl WebView {
                 return;
             }
             for node_id in submits {
-                let Some(js_dom_id) = self
-                    .script
-                    .js_dom_id_for_snapshot(&self.layout.layout_dom_refs, node_id)
+                let Some(node) = self
+                    .layout
+                    .layout_node_refs
+                    .get(&node_id)
+                    .and_then(Weak::upgrade)
                 else {
+                    continue;
+                };
+                let Some(js_dom_id) = self.script.js_dom_id_for_node(&node) else {
                     continue;
                 };
                 self.script.send(JsTask::DispatchElementEvent {

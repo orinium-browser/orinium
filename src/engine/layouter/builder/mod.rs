@@ -441,7 +441,7 @@ pub fn build_layout_and_info_from_snapshot(
     write_back_sender: Option<DomWriteBack>,
     match_cache: Option<&mut SelectorMatchCache>,
     interaction: &InteractionState,
-    existing_custom_nodes: &HashMap<u32, Arc<dyn CustomNode>>,
+    existing_custom_nodes: &HashMap<u64, Arc<dyn CustomNode>>,
     animated_overrides: &HashMap<NodeId, HashMap<String, SeparatedCssValues>>,
 ) -> (
     LayoutNode,
@@ -485,7 +485,7 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
     write_back_sender: Option<DomWriteBack>,
     mut match_cache: Option<&mut SelectorMatchCache>,
     interaction: &InteractionState,
-    existing_custom_nodes: &HashMap<u32, Arc<dyn CustomNode>>,
+    existing_custom_nodes: &HashMap<u64, Arc<dyn CustomNode>>,
     animated_overrides: &HashMap<NodeId, HashMap<String, SeparatedCssValues>>,
     viewport: (f32, f32),
 ) -> (
@@ -1146,8 +1146,9 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
                 // An image captures the decoded resource available at creation.
                 // Reusing it would keep the placeholder (or a previous src)
                 // even after the image cache has changed.
+                let stable_id = snapshot.node(stack[top_idx].dom).stable_id;
                 let reused = existing_custom_nodes
-                    .get(&stack[top_idx].dom)
+                    .get(&stable_id)
                     .filter(|_| tag != "img")
                     .cloned();
                 if let Some(node) = &reused {
@@ -1186,7 +1187,7 @@ pub fn build_layout_and_info_from_snapshot_with_viewport(
                             get_attr: &|name| html_node.get_attr(name).map(str::to_string),
                             write_back: write_back_sender
                                 .as_ref()
-                                .map(|sender| (sender.clone(), stack[top_idx].dom)),
+                                .map(|sender| (sender.clone(), stable_id)),
                             dom_snapshot: snapshot,
                             dom_id: stack[top_idx].dom,
                         })

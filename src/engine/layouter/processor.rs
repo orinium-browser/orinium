@@ -67,9 +67,9 @@ pub struct LayoutTask {
     pub interaction: Arc<InteractionState>,
     /// Monotonic version of `interaction`; selector match results depend on it.
     pub interaction_version: u64,
-    /// Existing custom node instances keyed by snapshot DOM node id, reused
+    /// Existing custom node instances keyed by stable DOM node id, reused
     /// across relayouts to preserve component-local UI state.
-    pub existing_custom_nodes: HashMap<u32, Arc<dyn CustomNode>>,
+    pub existing_custom_nodes: HashMap<u64, Arc<dyn CustomNode>>,
     /// Per-element animated style overrides applied on top of cascaded/base styles.
     pub animated_overrides: crate::engine::animation::AnimatedOverrides,
 }
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn input_edits_are_reported_through_write_back_channel() {
-        let (tx, rx) = mpsc::channel::<(u32, crate::engine::ui::registry::DomWrite)>();
+        let (tx, rx) = mpsc::channel::<(u64, crate::engine::ui::registry::DomWrite)>();
         let processor = LayoutProcessor::new();
         processor.send(sample_task(Some(tx)));
 
